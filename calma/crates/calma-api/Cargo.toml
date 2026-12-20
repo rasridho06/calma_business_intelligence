@@ -5,3 +5,22 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+axum = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+tracing = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+calma-core = { workspace = true }
+calma-store = { workspace = true }
+calma-auth = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+tower = { workspace = true }
+tempfile = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }

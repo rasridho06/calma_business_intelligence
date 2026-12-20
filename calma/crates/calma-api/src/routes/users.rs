@@ -1,0 +1,178 @@
+//! User administration: list, create and update users (admin only, `FR-4`).
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::Json;
+use calma_auth::{hash_password, normalize_email};
+use calma_store::{SessionRepo, User, UserRepo, UserRole};
+use serde::Deserialize;
+use uuid::Uuid;
+
+use crate::middleware::{conflict, not_found, require_role, validation, AuthUser, ValidJson};
+use crate::routes::auth::MIN_PASSWORD_LEN;
+use crate::routes::UserDto;
+use crate::state::{now_rfc3339, AppState};
+use crate::{ApiFailure, ApiResult};
+
+/// The body of `POST /api/v1/users`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateUserRequest {
+    /// Email address (normalized before use).
+    pub email: String,
+    /// Display name.
+    pub name: String,
+    /// The password of the new user.
+    pub password: String,
+    /// `admin`, `editor` or `viewer`.
+    pub role: String,
+}
+
+/// The body of `PATCH /api/v1/users/{id}`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateUserRequest {
+    /// A new role, if it should change.
+    pub role: Option<String>,
+    /// A new disabled flag, if it should change.
+    pub disabled: Option<bool>,
+}
+
+/// List all users (admin only).
+pub async fn list_users(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> ApiResult<Json<Vec<UserDto>>> {
+    require_role(auth.user.role, &[UserRole::Admin])?;
+
+    let users = state.store().list_users().await.map_err(ApiFailure::from)?;
+    Ok(Json(users.iter().map(UserDto::from).collect()))
+}
+
+/// Create a user (admin only).
+pub async fn create_user(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    body: ValidJson<CreateUserRequest>,
+) -> ApiResult<(StatusCode, Json<UserDto>)> {
+    require_role(auth.user.role, &[UserRole::Admin])?;
+
+    let body = body.0;
+    let email = normalize_email(&body.email);
+    if email.is_empty() {
+        return Err(validation("the email address must not be empty"));
+    }
+    if body.password.chars().count() < MIN_PASSWORD_LEN {
+        return Err(validation(
+            "the password must be at least 8 characters long",
+        ));
+    }
+    let name = body.name.trim().to_string();
+    if name.is_empty() {
+        return Err(validation("the name must not be empty"));
+    }
+    let role: UserRole = body.role.parse().map_err(ApiFailure::from)?;
+
+    // The email is normalized, so a case or whitespace variant cannot create
+    // a duplicate account (Review Focus #2).
+    if state
+        .store()
+        .get_user_by_email(&email)
+        .await
+        .map_err(ApiFailure::from)?
+        .is_some()
+    {
+        return Err(conflict("a user with this email address already exists"));
+    }
+
+    let password_hash = hash_password(&body.password).map_err(ApiFailure::from)?;
+    let now = now_rfc3339();
+    let user = User {
+        id: Uuid::new_v4().to_string(),
+        email,
+        name,
+        password_hash,
+        role,
+        disabled: false,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+
+    state
+        .store()
+        .create_user(&user)
+        .await
+        .map_err(ApiFailure::from)?;
+    crate::routes::auth::insert_audit(
+        &state,
+        Some(&auth.user.id),
+        "user.create",
+        "user",
+        Some(&user.id),
+        Some(serde_json::json!({ "role": user.role.as_str() })),
+    )
+    .await?;
+
+    Ok((StatusCode::CREATED, Json(UserDto::from(&user))))
+}
+
+/// Update a user (admin only).
+///
+/// Disabling a user immediately revokes every session of that user, so an
+/// already issued cookie stops working at once (Review Focus #4).
+pub async fn update_user(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    body: ValidJson<UpdateUserRequest>,
+) -> ApiResult<Json<UserDto>> {
+    require_role(auth.user.role, &[UserRole::Admin])?;
+
+    let body = body.0;
+    let mut user = state
+        .store()
+        .get_user_by_id(&id)
+        .await
+        .map_err(ApiFailure::from)?
+        .ok_or_else(|| not_found("the user does not exist"))?;
+
+    if let Some(role) = &body.role {
+        user.role = role
+            .parse::<UserRole>()
+            .map_err(|err: calma_core::ApiError| ApiFailure::from(err))?;
+    }
+    if let Some(disabled) = body.disabled {
+        user.disabled = disabled;
+    }
+    user.updated_at = now_rfc3339();
+
+    state
+        .store()
+        .update_user(&user)
+        .await
+        .map_err(ApiFailure::from)?;
+
+    if user.disabled {
+        let revoked = state
+            .store()
+            .revoke_user_sessions(&user.id)
+            .await
+            .map_err(ApiFailure::from)?;
+        tracing::info!(user_id = %user.id, revoked_sessions = revoked, "disabled user: sessions revoked");
+    }
+
+    crate::routes::auth::insert_audit(
+        &state,
+        Some(&auth.user.id),
+        "user.update",
+        "user",
+        Some(&user.id),
+        Some(serde_json::json!({
+            "role": user.role.as_str(),
+            "disabled": user.disabled,
+        })),
+    )
+    .await?;
+
+    Ok(Json(UserDto::from(&user)))
+}

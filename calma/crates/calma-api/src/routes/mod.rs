@@ -1,0 +1,114 @@
+//! The `/api/v1` routes of the Calma control plane.
+
+pub mod auth;
+pub mod connectors;
+pub mod dashboards;
+pub mod health;
+pub mod rbac_stubs;
+pub mod users;
+
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, patch, post};
+use axum::Router;
+use calma_core::{ApiError, ErrorCode};
+use calma_store::User;
+
+use crate::middleware::request_logging;
+use crate::state::AppState;
+use crate::ApiFailure;
+
+/// The public representation of a user (`UserDto` in the spec).
+///
+/// The password hash is never part of this DTO (`NFR-1`).
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserDto {
+    /// Stable identifier of the user.
+    pub id: String,
+    /// Normalized email address.
+    pub email: String,
+    /// Display name.
+    pub name: String,
+    /// `admin`, `editor` or `viewer`.
+    pub role: String,
+    /// Whether the account is disabled.
+    pub disabled: bool,
+    /// Creation timestamp (RFC 3339).
+    pub created_at: String,
+}
+
+impl From<&User> for UserDto {
+    fn from(user: &User) -> Self {
+        Self {
+            id: user.id.clone(),
+            email: user.email.clone(),
+            name: user.name.clone(),
+            role: user.role.as_str().to_string(),
+            disabled: user.disabled,
+            created_at: user.created_at.clone(),
+        }
+    }
+}
+
+/// Build the Calma API router.
+///
+/// The router is nested below `/api` so that
+///
+/// * every `/api/v1/...` route is served by the control plane, and
+/// * an unmatched `/api/...` path is answered with the JSON error envelope
+///   (`404 NOT_FOUND`, never `index.html` — Review Focus #5),
+///
+/// while every other path stays untouched so that the CLI can serve the
+/// embedded SPA there.
+pub fn build_api_router(state: AppState) -> Router {
+    // The role guards run before the request body is parsed, so a forbidden
+    // caller always receives `403 FORBIDDEN` (`AC-4`).
+    let admin_routes = Router::new()
+        .route("/v1/users", get(users::list_users).post(users::create_user))
+        .route("/v1/users/{id}", patch(users::update_user))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::middleware::guard_admin,
+        ));
+
+    let writer_routes = Router::new()
+        .route(
+            "/v1/connectors",
+            get(connectors::list_connectors).post(connectors::create_connector),
+        )
+        .route("/v1/query/execute", post(rbac_stubs::query_execute))
+        .route("/v1/sync-pipelines", post(rbac_stubs::sync_pipelines))
+        .route(
+            "/v1/commits",
+            get(rbac_stubs::list_commits).post(rbac_stubs::create_commit),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::middleware::guard_writer,
+        ));
+
+    let api = Router::new()
+        .route("/v1/health", get(health::health))
+        .route("/v1/auth/bootstrap", post(auth::bootstrap))
+        .route("/v1/auth/login", post(auth::login))
+        .route("/v1/auth/logout", post(auth::logout))
+        .route("/v1/auth/me", get(auth::me))
+        .route("/v1/dashboards", get(dashboards::list_dashboards))
+        .merge(admin_routes)
+        .merge(writer_routes)
+        .with_state(state)
+        .layer(axum::middleware::from_fn(request_logging))
+        .fallback(api_not_found);
+
+    Router::new().nest("/api", api)
+}
+
+/// The JSON `404 NOT_FOUND` answer for an unmatched `/api/...` path.
+async fn api_not_found() -> Response {
+    ApiFailure::from(ApiError::new(
+        404,
+        ErrorCode::NotFound,
+        "the requested API resource does not exist",
+    ))
+    .into_response()
+}
