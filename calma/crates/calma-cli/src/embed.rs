@@ -1,0 +1,135 @@
+//! The embedded single-page application (`NFR-5`, `NFR-8`).
+//!
+//! The compiled SPA (`calma/web/dist`) is embedded into the binary at build
+//! time with `rust-embed`, so a release build has **no** runtime dependency
+//! on Node.js, npm or any asset directory on disk.
+//!
+//! Two rules govern the routing of the embedded assets (Review Focus #5):
+//!
+//! * an unknown `/api/...` path MUST answer with the JSON `404 NOT_FOUND`
+//!   envelope — never with `index.html`;
+//! * a missing file below `/assets/` MUST answer with `404` as well, because
+//!   handing `index.html` to a JavaScript request would answer a module
+//!   request with HTML and leave the page blank.
+//!
+//! Every other unmatched path is a client-side route of the SPA and is
+//! answered with the embedded `index.html`.
+
+use std::time::Instant;
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::{header, HeaderValue};
+use axum::response::{IntoResponse, Response};
+use calma_api::ApiFailure;
+use calma_core::{ApiError, ErrorCode};
+use rust_embed::{EmbeddedFile, RustEmbed};
+
+/// The built SPA, embedded into the binary.
+///
+/// The folder is relative to the crate root, i.e. `calma/web/dist`.
+#[derive(RustEmbed)]
+#[folder = "../../web/dist/"]
+#[allow(dead_code)]
+pub struct WebAssets;
+
+/// The SPA shell — the entry point of every client-side route.
+const INDEX_HTML: &str = "index.html";
+
+/// The directory that holds the content-hashed build artifacts.
+const ASSET_DIR: &str = "assets/";
+
+/// Serve the embedded SPA for every path that the API router did not match.
+pub async fn spa_handler(request: Request) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    let started = Instant::now();
+
+    let response = serve_path(&path);
+
+    // The API router logs its own requests; the SPA fallback logs its own
+    // requests here so that every HTTP request shows up in the structured
+    // JSON log (`NFR-6`).
+    tracing::info!(
+        request_id = %uuid::Uuid::new_v4(),
+        user_id = "-",
+        method = %method,
+        path = %path,
+        status = response.status().as_u16(),
+        duration_ms = started.elapsed().as_millis() as u64,
+        "http_request"
+    );
+
+    response
+}
+
+/// Resolve a path against the embedded assets.
+fn serve_path(path: &str) -> Response {
+    // An API path never escapes the JSON error envelope — even if it reaches
+    // this fallback (Review Focus #5).
+    if path == "/api" || path.starts_with("/api/") {
+        return not_found_response(&format!(
+            "the requested API resource '{path}' does not exist"
+        ));
+    }
+
+    let trimmed = path.trim_start_matches('/');
+    let asset_path = if trimmed.is_empty() {
+        INDEX_HTML
+    } else {
+        trimmed
+    };
+
+    if let Some(file) = WebAssets::get(asset_path) {
+        return asset_response(asset_path, &file);
+    }
+
+    // A missing build artifact is a genuine 404: answering with `index.html`
+    // would hand HTML to a JavaScript or CSS request.
+    if trimmed.starts_with(ASSET_DIR) || looks_like_a_file(trimmed) {
+        return not_found_response(&format!("the requested resource '{path}' does not exist"));
+    }
+
+    // Everything else is a client-side route of the SPA: serve the shell.
+    match WebAssets::get(INDEX_HTML) {
+        Some(file) => asset_response(INDEX_HTML, &file),
+        None => not_found_response("the embedded SPA is missing from this binary"),
+    }
+}
+
+/// Whether the last path segment looks like a file name (i.e. it has an
+/// extension) rather than a client-side route.
+fn looks_like_a_file(path: &str) -> bool {
+    let segment = path.rsplit('/').next().unwrap_or_default();
+    match segment.rfind('.') {
+        // A dot-file (`.well-known/…`) is a path, not an extension.
+        Some(index) => index > 0,
+        None => false,
+    }
+}
+
+/// Render an embedded file with its media type.
+fn asset_response(path: &str, file: &EmbeddedFile) -> Response {
+    let mime = mime_guess::from_path(path).first_or_octet_stream();
+
+    let mut response = Response::new(Body::from(file.data.to_vec()));
+    if let Ok(value) = HeaderValue::from_str(mime.as_ref()) {
+        response.headers_mut().insert(header::CONTENT_TYPE, value);
+    }
+
+    // The build artifacts carry a content hash in their name, so they can be
+    // cached forever.
+    if path.starts_with(ASSET_DIR) {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
+        );
+    }
+
+    response
+}
+
+/// The JSON `404 NOT_FOUND` envelope of the Calma error contract.
+fn not_found_response(message: &str) -> Response {
+    ApiFailure::from(ApiError::new(404, ErrorCode::NotFound, message)).into_response()
+}

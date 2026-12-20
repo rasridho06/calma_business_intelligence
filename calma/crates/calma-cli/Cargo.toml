@@ -9,3 +9,28 @@ name = "calma"
 path = "src/main.rs"
 
 [dependencies]
+calma-core = { workspace = true }
+calma-store = { workspace = true }
+calma-auth = { workspace = true }
+calma-api = { workspace = true }
+
+axum = { workspace = true }
+tokio = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+rust-embed = { workspace = true }
+mime_guess = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true }
+tokio = { workspace = true }
+sqlx = { workspace = true }
+tempfile = { workspace = true }
