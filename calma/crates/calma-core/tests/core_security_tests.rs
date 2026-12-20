@@ -277,6 +277,7 @@ fn error_code_and_api_error_serialize_to_spec_envelope() {
         (ErrorCode::SchemaDrift, "SCHEMA_DRIFT"),
         (ErrorCode::RateLimited, "RATE_LIMITED"),
         (ErrorCode::UpstreamError, "UPSTREAM_ERROR"),
+        (ErrorCode::InternalError, "INTERNAL_ERROR"),
     ];
     for (variant, expected) in cases {
         let json = serde_json::to_value(variant).unwrap();

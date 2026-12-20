@@ -104,14 +104,18 @@ impl LoginRateLimiter {
 }
 
 /// Drop timestamps that fell out of the sliding window and empty buckets.
+///
+/// An entry is expired as soon as it is `window_secs` old, so the effective
+/// window is exactly `window_secs` and not `window_secs + 1`.
 fn prune<K: std::hash::Hash + Eq>(
     buckets: &mut HashMap<K, VecDeque<Instant>>,
     now: Instant,
     window_secs: u64,
 ) {
+    let window = std::time::Duration::from_secs(window_secs);
     buckets.retain(|_, deque| {
         while let Some(oldest) = deque.front() {
-            if now.saturating_duration_since(*oldest).as_secs() > window_secs {
+            if now.saturating_duration_since(*oldest) >= window {
                 deque.pop_front();
             } else {
                 break;
@@ -124,12 +128,13 @@ fn prune<K: std::hash::Hash + Eq>(
 /// Seconds until the oldest recorded failure leaves the window (at least 1).
 fn retry_after(deque: &VecDeque<Instant>, now: Instant, window_secs: u64) -> Option<u64> {
     deque.front().map(|oldest| {
-        let elapsed = now.saturating_duration_since(*oldest).as_secs_f64();
-        let remaining = window_secs as f64 - elapsed;
-        if remaining <= 0.0 {
+        let elapsed = now.saturating_duration_since(*oldest);
+        let remaining = std::time::Duration::from_secs(window_secs).saturating_sub(elapsed);
+        let secs = remaining.as_secs_f64().ceil();
+        if secs < 1.0 {
             1
         } else {
-            remaining.ceil() as u64
+            secs as u64
         }
     })
 }

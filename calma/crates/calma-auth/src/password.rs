@@ -24,7 +24,7 @@ fn argon2_hasher() -> Result<Argon2<'static>, ApiError> {
     let params = Params::new(M_COST_KIB, T_COST, P_COST, None).map_err(|_| {
         ApiError::new(
             500,
-            ErrorCode::ValidationError,
+            ErrorCode::InternalError,
             "argon2id parameters are not usable",
         )
     })?;
@@ -42,7 +42,7 @@ pub fn hash_password(password: &str) -> Result<String, ApiError> {
     let salt = SaltString::encode_b64(&salt_bytes).map_err(|_| {
         ApiError::new(
             500,
-            ErrorCode::ValidationError,
+            ErrorCode::InternalError,
             "argon2id salt could not be encoded",
         )
     })?;
@@ -52,7 +52,7 @@ pub fn hash_password(password: &str) -> Result<String, ApiError> {
         .map_err(|_| {
             ApiError::new(
                 500,
-                ErrorCode::ValidationError,
+                ErrorCode::InternalError,
                 "argon2id password hashing failed",
             )
         })?;

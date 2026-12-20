@@ -18,10 +18,21 @@ const TOKEN_BYTES: usize = 32;
 /// `raw_cookie_value` is the value placed in the `HttpOnly` cookie; it must
 /// never be logged. `token_sha256` is the lowercase hex SHA-256 digest of
 /// `raw_cookie_value` and is the value stored in `sessions.id`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IssuedToken {
     pub raw_cookie_value: String,
     pub token_sha256: String,
+}
+
+/// The raw cookie value is a bearer credential and must never reach a log
+/// sink, so `Debug` redacts it. The SHA-256 digest is safe to show.
+impl std::fmt::Debug for IssuedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssuedToken")
+            .field("raw_cookie_value", &"[REDACTED]")
+            .field("token_sha256", &self.token_sha256)
+            .finish()
+    }
 }
 
 /// Issue a new opaque session token.

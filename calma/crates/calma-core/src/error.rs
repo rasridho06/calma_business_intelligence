@@ -19,6 +19,7 @@ pub enum ErrorCode {
     SchemaDrift,
     RateLimited,
     UpstreamError,
+    InternalError,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

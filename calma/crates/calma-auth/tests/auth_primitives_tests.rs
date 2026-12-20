@@ -12,6 +12,7 @@ use calma_core::ErrorCode;
 use calma_store::UserRole;
 use http::header::{ORIGIN, REFERER};
 use http::{HeaderMap, HeaderValue, Method};
+use sha2::{Digest, Sha256};
 
 const WINDOW_SECS: u64 = 900;
 
@@ -81,12 +82,46 @@ fn opaque_session_token_is_random_and_sha256_hashed() {
             .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
         "the stored id must be lowercase hex"
     );
+
+    // The stored id is pinned to an independently computed SHA-256 digest —
+    // a shape-only check would also be satisfied by an identity function.
+    let mut hasher = Sha256::new();
+    hasher.update(first.raw_cookie_value.as_bytes());
+    let expected_digest = hex::encode(hasher.finalize());
+    assert_eq!(
+        first.token_sha256, expected_digest,
+        "the stored id must be the lowercase hex SHA-256 of the raw cookie value"
+    );
+    assert_ne!(
+        first.token_sha256, first.raw_cookie_value,
+        "the stored id must not be the raw cookie value"
+    );
+
     assert_eq!(SESSION_COOKIE_NAME, "calma_session");
 
     assert_eq!(
         normalize_email("  Ops@Example.COM  "),
         "ops@example.com",
         "emails must be trimmed and lowercased (Review Focus #2)"
+    );
+}
+
+#[test]
+fn issued_token_debug_redacts_the_raw_cookie_value() {
+    let token: IssuedToken = generate_session_token();
+    let rendered = format!("{token:?}");
+
+    assert!(
+        !rendered.contains(&token.raw_cookie_value),
+        "the Debug output must not contain the raw bearer token, got: {rendered}"
+    );
+    assert!(
+        rendered.contains("[REDACTED]"),
+        "the Debug output must mark the raw cookie value as redacted, got: {rendered}"
+    );
+    assert!(
+        rendered.contains(&token.token_sha256),
+        "the Debug output may keep the SHA-256 digest, got: {rendered}"
     );
 }
 
@@ -132,6 +167,31 @@ fn rate_limiter_blocks_sixth_failure_by_email_or_ip_case_insensitive() {
     assert!(
         limiter.check("ops@example.com", other_ip, now).is_ok(),
         "clear_email must reset the email counter"
+    );
+}
+
+#[test]
+fn rate_limiter_window_expires_exactly_at_window_boundary() {
+    let limiter = LoginRateLimiter::new(1, WINDOW_SECS);
+    let now = Instant::now();
+    let attacker_ip = ip(3);
+
+    limiter.record_failure("ops@example.com", attacker_ip, now);
+
+    // One second before the window elapses the failure still blocks.
+    let just_inside = now + Duration::from_secs(WINDOW_SECS - 1);
+    let retry_after = limiter
+        .check("ops@example.com", attacker_ip, just_inside)
+        .expect_err("a failure inside the window must still block");
+    assert!(retry_after > 0, "Retry-After must be positive");
+
+    // Exactly `window_secs` later the failure has expired.
+    let exactly_at = now + Duration::from_secs(WINDOW_SECS);
+    assert!(
+        limiter
+            .check("ops@example.com", attacker_ip, exactly_at)
+            .is_ok(),
+        "a failure recorded exactly window_secs ago must no longer block"
     );
 }
 
@@ -201,6 +261,71 @@ fn csrf_blocks_missing_or_foreign_origin_on_mutating_methods() {
 }
 
 #[test]
+fn csrf_origin_parser_rejects_malformed_authorities() {
+    let allowed = vec!["https://app.example.com".to_string()];
+
+    // Malformed `Origin` headers must be rejected instead of being
+    // truncated into a possibly-foreign authority.
+    for malformed in [
+        "http://localhost:8080#@evil.example",
+        "http://localhost:8080/../evil",
+        "http://localhost:8080, https://evil.example",
+        "http://user@localhost:8080",
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(ORIGIN, HeaderValue::from_str(malformed).unwrap());
+        let err = verify_csrf_origin(&Method::POST, &headers, Some("localhost:8080"), &allowed)
+            .expect_err("a malformed Origin must be rejected");
+        assert_eq!(err.status, 403, "expected HTTP 403 for Origin {malformed}");
+        assert_eq!(err.code, ErrorCode::Forbidden, "expected FORBIDDEN");
+    }
+
+    // An invalid `Origin` must not fall back to a valid `Referer`.
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        ORIGIN,
+        HeaderValue::from_static("http://localhost:8080#@evil.example"),
+    );
+    headers.insert(
+        REFERER,
+        HeaderValue::from_static("http://localhost:8080/connectors"),
+    );
+    let err = verify_csrf_origin(&Method::POST, &headers, Some("localhost:8080"), &allowed)
+        .expect_err("an invalid Origin must not fall back to the Referer");
+    assert_eq!(err.status, 403, "expected HTTP 403 for an invalid Origin");
+
+    // The host is compared case-insensitively.
+    let mut headers = HeaderMap::new();
+    headers.insert(ORIGIN, HeaderValue::from_static("http://LOCALHOST:8080"));
+    assert!(
+        verify_csrf_origin(&Method::POST, &headers, Some("localhost:8080"), &allowed).is_ok(),
+        "the host must be compared case-insensitively"
+    );
+
+    // An omitted default port equals the explicit default port.
+    let mut headers = HeaderMap::new();
+    headers.insert(ORIGIN, HeaderValue::from_static("http://localhost"));
+    assert!(
+        verify_csrf_origin(&Method::POST, &headers, Some("localhost:80"), &allowed).is_ok(),
+        "http://localhost must equal the server authority localhost:80"
+    );
+    let err = verify_csrf_origin(&Method::POST, &headers, Some("localhost:8080"), &allowed)
+        .expect_err("http://localhost must not match the server authority localhost:8080");
+    assert_eq!(err.status, 403, "expected HTTP 403 for a different port");
+
+    // A `Referer` may carry a path and a query.
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        REFERER,
+        HeaderValue::from_static("http://localhost:8080/connectors?x=1"),
+    );
+    assert!(
+        verify_csrf_origin(&Method::POST, &headers, Some("localhost:8080"), &allowed).is_ok(),
+        "a same-origin Referer with a path and query must pass"
+    );
+}
+
+#[test]
 fn rbac_enforces_role_matrix() {
     let err = require_role(UserRole::Viewer, &[UserRole::Admin, UserRole::Editor])
         .expect_err("a viewer must not pass an admin/editor matrix");
@@ -215,4 +340,10 @@ fn rbac_enforces_role_matrix() {
         require_role(UserRole::Editor, &[UserRole::Admin, UserRole::Editor]).is_ok(),
         "an editor must pass the admin/editor matrix"
     );
+
+    // An empty allowlist must deny every role.
+    let err =
+        require_role(UserRole::Admin, &[]).expect_err("an empty allowlist must deny an admin");
+    assert_eq!(err.status, 403, "expected HTTP 403 for an empty allowlist");
+    assert_eq!(err.code, ErrorCode::Forbidden, "expected FORBIDDEN");
 }
