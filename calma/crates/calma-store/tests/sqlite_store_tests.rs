@@ -268,7 +268,17 @@ async fn online_backup_vacuum_into_passes_integrity_check() {
     backup.close().await;
 
     // Review Focus #5: refuse to overwrite an existing target file.
-    let size_before = std::fs::metadata(&dest).unwrap().len();
+    // The destination is seeded with a distinctive sentinel so that a rewrite
+    // of the same length is still detected (byte-for-byte comparison).
+    let sentinel = b"DO-NOT-OVERWRITE-THIS-BACKUP-SENTINEL";
+    std::fs::write(&dest, sentinel).expect("sentinel must be written to the target");
+    let bytes_before = std::fs::read(&dest).expect("target bytes must be readable");
+    assert_eq!(
+        bytes_before.as_slice(),
+        sentinel,
+        "sentinel must be in place before the second backup"
+    );
+
     let err = store
         .backup_to(&dest)
         .await
@@ -278,10 +288,54 @@ async fn online_backup_vacuum_into_passes_integrity_check() {
         ErrorCode::ValidationError,
         "expected ValidationError, got {err:?}"
     );
+    let bytes_after = std::fs::read(&dest).expect("target bytes must be readable");
     assert_eq!(
-        std::fs::metadata(&dest).unwrap().len(),
-        size_before,
+        bytes_after, bytes_before,
         "existing backup file must not be overwritten"
+    );
+    assert_eq!(
+        bytes_after.as_slice(),
+        sentinel,
+        "existing backup file must keep its original content"
+    );
+
+    store.close().await;
+}
+
+#[tokio::test]
+async fn check_constraint_violation_maps_to_validation_error() {
+    // A CHECK violation (e.g. `connectors.type` outside the allowed domain) is
+    // caller input, so it must surface as a 400 ValidationError and never as a
+    // 500 UpstreamError.
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+
+    let user = sample_user("user-1", "ops@example.com");
+    store
+        .create_user(&user)
+        .await
+        .expect("user must be created");
+
+    let mut connector = sample_connector("conn-1", "user-1");
+    connector.connector_type = "mysql".to_string();
+
+    let err = store
+        .create_connector(&connector)
+        .await
+        .expect_err("a connector with an unsupported type must be rejected");
+    assert_eq!(
+        err.code,
+        ErrorCode::ValidationError,
+        "expected ValidationError, got {err:?}"
+    );
+    assert_eq!(err.status, 400, "expected HTTP 400, got {err:?}");
+    assert!(
+        store
+            .list_connectors()
+            .await
+            .expect("list must succeed")
+            .is_empty(),
+        "the rejected connector must not be stored"
     );
 
     store.close().await;

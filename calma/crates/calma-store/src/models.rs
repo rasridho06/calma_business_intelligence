@@ -51,6 +51,10 @@ pub struct User {
     pub id: String,
     pub email: String,
     pub name: String,
+    /// Never serialized: the argon2id PHC string must not leak into an HTTP
+    /// response (`NFR-1`). `default` keeps `Deserialize` working when the
+    /// field is absent from the payload.
+    #[serde(skip_serializing, default)]
     pub password_hash: String,
     pub role: UserRole,
     pub disabled: bool,
@@ -93,8 +97,13 @@ pub struct ConnectorRecord {
     pub database_name: Option<String>,
     pub schema_name: Option<String>,
     pub username: Option<String>,
+    /// Secret material is never serialized (`NFR-1`); it stays readable in
+    /// Rust and in the DB layer.
+    #[serde(skip_serializing, default)]
     pub password_ciphertext: Option<Vec<u8>>,
+    #[serde(skip_serializing, default)]
     pub password_nonce: Option<Vec<u8>>,
+    #[serde(skip_serializing, default)]
     pub key_id: Option<String>,
     pub tls: bool,
     pub status: String,

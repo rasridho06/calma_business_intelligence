@@ -29,11 +29,35 @@ fn db_error(err: sqlx::Error) -> ApiError {
         sqlx::Error::Database(db) if db.is_foreign_key_violation() => {
             ApiError::new(409, ErrorCode::Conflict, "referenced record does not exist")
         }
+        // A SQLite CHECK violation (e.g. `role IN (...)`, `type IN (...)`) means
+        // the caller supplied a value outside the allowed domain, so it is a
+        // validation error rather than an upstream failure.
+        sqlx::Error::Database(db) if db.is_check_violation() => ApiError::new(
+            400,
+            ErrorCode::ValidationError,
+            format!("constraint violation: {err}"),
+        ),
         _ => ApiError::new(
             500,
             ErrorCode::UpstreamError,
             format!("database error: {err}"),
         ),
+    }
+}
+
+/// Creates a directory (and its missing parents) with restrictive permissions
+/// (`0o700` on Unix) so backups are not world-readable.
+fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
     }
 }
 
@@ -115,7 +139,7 @@ impl SqliteStore {
 
         if let Some(parent) = output.parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {
-                std::fs::create_dir_all(parent).map_err(|err| {
+                create_private_dir_all(parent).map_err(|err| {
                     ApiError::new(
                         500,
                         ErrorCode::UpstreamError,
