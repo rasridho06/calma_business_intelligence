@@ -1,0 +1,50 @@
+# Dev-only local PostgreSQL 16 and ClickHouse 24.8 LTS stack (NFR-9).
+# Image versions match calma/ci/versions.toml.
+#
+# Direct DBeaver connectivity (alongside CALMA_DATA_DIR/calma.db SQLite):
+#   - PostgreSQL : jdbc:postgresql://localhost:5432/calma_source (user: calma, password: calma_dev)
+#   - ClickHouse : jdbc:clickhouse://localhost:8123/calma_analytics (user: calma, password: calma_dev)
+#   - Native TCP : localhost:9000 (ClickHouse)
+#
+# NOTE: Production single-binary execution does NOT depend on Docker (NFR-5).
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: calma-dev-postgres
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: calma
+      POSTGRES_PASSWORD: calma_dev
+      POSTGRES_DB: calma_source
+    volumes:
+      - calma_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U calma -d calma_source"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8
+    container_name: calma-dev-clickhouse
+    ports:
+      - "8123:8123"
+      - "9000:9000"
+    environment:
+      CLICKHOUSE_USER: calma
+      CLICKHOUSE_PASSWORD: calma_dev
+      CLICKHOUSE_DB: calma_analytics
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes:
+      - calma_ch_data:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  calma_pg_data:
+  calma_ch_data:

@@ -1,0 +1,112 @@
+name: Calma CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+      - "feature/**"
+      - "rebuild-**"
+  pull_request:
+
+jobs:
+  spec-validate:
+    name: Spec & Versions Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify pinned versions manifest
+        run: |
+          python3 - <<'PY'
+          import pathlib, tomllib
+
+          versions_path = pathlib.Path("calma/ci/versions.toml")
+          assert versions_path.is_file(), "calma/ci/versions.toml is missing"
+          data = tomllib.loads(versions_path.read_text(encoding="utf-8"))
+          images = data.get("images", {})
+          assert images.get("postgres") == "postgres:16-alpine", f"unexpected postgres pin: {images}"
+          assert images.get("clickhouse") == "clickhouse/clickhouse-server:24.8", f"unexpected clickhouse pin: {images}"
+          print("Verified calma/ci/versions.toml:", images)
+          PY
+
+      - name: Validate approved spec markdown
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, subprocess, sys
+
+          spec_path = pathlib.Path("docs/superpowers/specs/2026-12-19-calma-spec-01-foundation-vertical-slice-v2.md")
+          assert spec_path.is_file(), f"missing spec: {spec_path}"
+          validator = os.environ.get(
+              "SPEC_VALIDATOR_PATH",
+              os.path.expanduser("~/.gemini/config/skills/spec-driven-workflow/scripts/spec_validator.py"),
+          )
+          if pathlib.Path(validator).is_file():
+              subprocess.run([sys.executable, validator, "--file", str(spec_path), "--strict"], check=True)
+          else:
+              text = spec_path.read_text(encoding="utf-8")
+              for marker in ("## Functional Requirements", "## Non-Functional Requirements", "## Acceptance Criteria"):
+                  assert marker in text, f"spec missing section: {marker}"
+              print("spec_validator.py not present on runner; basic spec structure check passed.")
+          PY
+
+  web-build:
+    name: Web Typecheck & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: calma/web/package-lock.json
+
+      - name: Install, typecheck, and build SPA
+        run: cd calma/web && npm ci && npx tsc --noEmit && npm run build
+
+      - name: Upload web dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: calma-web-dist
+          path: calma/web/dist
+          if-no-files-found: error
+
+  rust-checks:
+    name: Rust Format, Clippy, Test & Audit
+    needs: [spec-validate, web-build]
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: calma
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download web dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: calma-web-dist
+          path: calma/web/dist
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: calma
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Security audit (NFR-7)
+        run: cargo audit
