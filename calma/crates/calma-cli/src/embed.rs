@@ -14,6 +14,9 @@
 //!
 //! Every other unmatched path is a client-side route of the SPA and is
 //! answered with the embedded `index.html`.
+//!
+//! The build order is enforced by the build script of this crate: the
+//! binary cannot be compiled before the SPA has been built (see `build.rs`).
 
 use std::time::Instant;
 
@@ -43,15 +46,22 @@ const ASSET_DIR: &str = "assets/";
 pub async fn spa_handler(request: Request) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_string();
+    // The SPA fallback replaces the fallback of the API router *after* the
+    // request-logging middleware was applied, so the middleware never sees
+    // an SPA request. The request id is therefore assigned here, echoed to
+    // the client in the `x-request-id` header and used in the structured
+    // log line, so that the log and the response agree (`NFR-6`).
+    let request_id = request_id_of(&request);
     let started = Instant::now();
 
-    let response = serve_path(&path);
+    let mut response = serve_path(&path);
 
-    // The API router logs its own requests; the SPA fallback logs its own
-    // requests here so that every HTTP request shows up in the structured
-    // JSON log (`NFR-6`).
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        response.headers_mut().insert("x-request-id", value);
+    }
+
     tracing::info!(
-        request_id = %uuid::Uuid::new_v4(),
+        request_id = %request_id,
         user_id = "-",
         method = %method,
         path = %path,
@@ -61,6 +71,21 @@ pub async fn spa_handler(request: Request) -> Response {
     );
 
     response
+}
+
+/// The id of the current request: the propagated `x-request-id` of the
+/// client or a fresh UUID.
+///
+/// The rules are the ones of the API request-logging middleware: a header
+/// that is empty or longer than 128 characters is ignored.
+fn request_id_of(request: &Request) -> String {
+    request
+        .headers()
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+        .filter(|value| !value.is_empty() && value.len() <= 128)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
 }
 
 /// Resolve a path against the embedded assets.

@@ -2,6 +2,7 @@
 //! shutdown, the first-run bootstrap and the operational backup
 //! (`FR-1`, `FR-3`, `FR-5`, `AC-1`, `AC-2`, `AC-3`, `NFR-11`).
 
+use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
@@ -130,6 +131,11 @@ pub async fn serve(role: Role, port: Option<u16>, shutdown: ShutdownSignal) -> R
 
             // The API router owns every `/api/...` path (including its JSON
             // `404`); the embedded SPA answers everything else.
+            //
+            // The fallback is replaced *after* the request-logging middleware
+            // was applied, so the SPA traffic is **not** logged by the API
+            // middleware: the SPA handler assigns the request id, echoes it
+            // to the client and logs it itself (`NFR-6`).
             let app: Router = build_api_router(state).fallback(embed::spa_handler);
 
             let listener = tokio::net::TcpListener::bind((LISTEN_ADDRESS, config.port))
@@ -155,28 +161,73 @@ pub async fn serve(role: Role, port: Option<u16>, shutdown: ShutdownSignal) -> R
 
 /// Serve the application until `SIGTERM`/`SIGINT` arrives.
 ///
-/// The drain is bounded by `shutdown_timeout_secs` (10 s by default), after
-/// which the server is torn down and the metadata store is closed cleanly
-/// (`NFR-11`).
+/// The server runs **indefinitely**: the shutdown budget
+/// (`shutdown_timeout_secs`, 10 s by default) bounds only the *drain* that
+/// follows the termination signal, never the uptime (`NFR-11`).
+///
+/// The exit code of the process is `0` for a graceful shutdown (the drain
+/// finished within the budget) and `1` for a drain timeout — an abnormal
+/// path that is only reachable **after** a termination signal arrived.
 async fn serve_with_graceful_shutdown(
     listener: tokio::net::TcpListener,
     app: Router,
     shutdown_timeout_secs: u64,
     shutdown: ShutdownSignal,
 ) -> Result<(), String> {
+    // The trigger of the graceful shutdown. It is resolved only when the
+    // termination signal arrives, so the server keeps serving until then.
+    let (drain_tx, drain_rx) = tokio::sync::oneshot::channel::<()>();
+
     // The `ConnectInfo` is mandatory: without it the per-IP login rate limit
     // would put every client into the `127.0.0.1` bucket (`EC-12`).
+    //
+    // `axum` returns an `IntoFuture` here, not a `Future`: the server
+    // future is polled in place — next to the signal future — and never
+    // spawned into its own task.
     let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown.wait());
+    .with_graceful_shutdown(async move {
+        let _ = drain_rx.await;
+    })
+    .into_future();
+    tokio::pin!(server);
 
-    match tokio::time::timeout(Duration::from_secs(shutdown_timeout_secs), server).await {
-        Ok(result) => result.map_err(|err| format!("the HTTP server failed: {err}")),
-        Err(_) => Err(format!(
-            "the graceful shutdown did not finish within {shutdown_timeout_secs} seconds"
-        )),
+    let signal = shutdown.wait();
+    tokio::pin!(signal);
+
+    // The server and the termination signal are polled concurrently: while
+    // the process waits for the signal, the server must keep accepting
+    // connections. Awaiting the signal *before* the server would stall the
+    // whole runtime and the server would never answer a request.
+    enum Trigger {
+        /// The server stopped on its own (an accept error).
+        Server(std::io::Result<()>),
+        /// A termination signal arrived.
+        Signal,
+    }
+
+    let trigger = tokio::select! {
+        result = &mut server => Trigger::Server(result),
+        _ = &mut signal => Trigger::Signal,
+    };
+
+    match trigger {
+        Trigger::Server(result) => result.map_err(|err| format!("the HTTP server failed: {err}")),
+        Trigger::Signal => {
+            // The signal arrived: only now does the drain budget start.
+            let _ = drain_tx.send(());
+
+            match tokio::time::timeout(Duration::from_secs(shutdown_timeout_secs), &mut server)
+                .await
+            {
+                Ok(result) => result.map_err(|err| format!("the HTTP server failed: {err}")),
+                Err(_) => Err(format!(
+                    "the graceful shutdown did not finish within {shutdown_timeout_secs} seconds"
+                )),
+            }
+        }
     }
 }
 

@@ -26,6 +26,15 @@ const MASTER_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef012345
 /// How long a server may take to become ready.
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The default shutdown budget of the server (`CALMA_SHUTDOWN_TIMEOUT_SECS`).
+const SHUTDOWN_TIMEOUT_SECS: u64 = 10;
+
+/// How long the server is observed after the shutdown budget has elapsed.
+const SURVIVAL_WINDOW: Duration = Duration::from_secs(12);
+
+/// How long the port is probed while a failing start is still alive.
+const PORT_PROBE_WINDOW: Duration = Duration::from_millis(1500);
+
 // ---------------------------------------------------------------------------
 // AC-1: single-binary startup, embedded SPA, backup and graceful SIGTERM
 // ---------------------------------------------------------------------------
@@ -119,6 +128,14 @@ async fn ac_01_single_binary_startup_spa_backup_and_graceful_sigterm() {
         asset_type.contains("javascript"),
         "the embedded asset '{asset_url}' must be served as JavaScript, got '{asset_type}'"
     );
+    // The served asset must be the **embedded** copy (the debug build embeds
+    // the assets as well), not a file that is read from disk at runtime.
+    let asset_body = asset.bytes().await.expect("the embedded asset");
+    assert_eq!(
+        asset_body.as_ref(),
+        embedded_asset_bytes(&asset_url).as_slice(),
+        "the served asset must be the embedded copy of '{asset_url}'"
+    );
 
     // -- a missing build artifact is a 404, not HTML ------------------------
     let missing_asset = client
@@ -205,63 +222,271 @@ async fn ac_01_single_binary_startup_spa_backup_and_graceful_sigterm() {
 }
 
 // ---------------------------------------------------------------------------
+// NFR-11: the shutdown budget bounds the *drain*, never the uptime
+// ---------------------------------------------------------------------------
+
+/// The server must survive **longer** than the shutdown budget and must
+/// still exit with `0` when the signal arrives afterwards.
+///
+/// Before the fix the whole lifetime of the server was wrapped in the
+/// 10 s shutdown timeout, so the process died on its own — this test fails
+/// against that code.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_survives_the_shutdown_timeout_and_drains_on_sigterm() {
+    let temp = TempDir::new().expect("create the temporary data directory");
+    let port = free_port();
+
+    let mut server = Server::spawn(
+        &["serve", "--role", "all", "--port", &port.to_string()],
+        &base_env(temp.path()),
+    );
+    let client = http_client();
+
+    wait_for_health(&client, port)
+        .await
+        .expect("the server must become ready");
+
+    // -- the server outlives the shutdown budget --------------------------
+    tokio::time::sleep(SURVIVAL_WINDOW).await;
+
+    assert!(
+        server.is_running(),
+        "the server must still be alive after {SURVIVAL_WINDOW:?} — the shutdown budget must \
+         bound the drain, not the uptime"
+    );
+
+    let health = client
+        .get(format!("http://127.0.0.1:{port}/api/v1/health"))
+        .send()
+        .await
+        .expect("GET /api/v1/health after the shutdown budget");
+    assert_eq!(
+        health.status(),
+        200,
+        "the server must still serve after {SURVIVAL_WINDOW:?}"
+    );
+
+    // -- the drain budget applies only after the signal --------------------
+    let started = Instant::now();
+    let exit_code = server.sigterm_and_wait(Duration::from_secs(SHUTDOWN_TIMEOUT_SECS));
+    assert_eq!(
+        exit_code,
+        Some(0),
+        "a graceful shutdown must exit with code 0"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(SHUTDOWN_TIMEOUT_SECS),
+        "the drain must finish within the shutdown budget"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// NFR-6: the SPA responses carry the request id of their log line
+// ---------------------------------------------------------------------------
+
+/// The SPA fallback is not wrapped by the request-logging middleware of the
+/// API router, so it must assign the request id itself, echo it to the
+/// client and log exactly the same id — once per request.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_spa_responses_carry_the_request_id_of_their_log_line() {
+    let temp = TempDir::new().expect("create the temporary data directory");
+    let port = free_port();
+
+    let mut env = base_env(temp.path());
+    // The access log is written on stderr at the `info` level.
+    for entry in env.iter_mut() {
+        if entry.0 == "CALMA_LOG" {
+            entry.1 = "info".to_string();
+        }
+    }
+
+    let mut server = Server::spawn(
+        &["serve", "--role", "all", "--port", &port.to_string()],
+        &env,
+    );
+    let client = http_client();
+
+    wait_for_health(&client, port)
+        .await
+        .expect("the server must become ready");
+
+    // -- the SPA shell ------------------------------------------------------
+    let root = client
+        .get(format!("http://127.0.0.1:{port}/"))
+        .send()
+        .await
+        .expect("GET /");
+    assert_eq!(root.status(), 200);
+    let spa_request_id = root
+        .headers()
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+        .expect("GET / must carry an x-request-id header");
+    assert!(
+        !spa_request_id.is_empty(),
+        "the request id must not be empty"
+    );
+
+    // -- the API health ------------------------------------------------------
+    let health = client
+        .get(format!("http://127.0.0.1:{port}/api/v1/health"))
+        .send()
+        .await
+        .expect("GET /api/v1/health");
+    assert_eq!(health.status(), 200);
+    let api_request_id = health
+        .headers()
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+        .expect("GET /api/v1/health must carry an x-request-id header");
+
+    // -- the log lines -------------------------------------------------------
+    let logs = wait_for_log_lines(
+        &server,
+        &[spa_request_id.as_str(), api_request_id.as_str()],
+        Duration::from_secs(10),
+    )
+    .await;
+    let spa_lines: Vec<_> = logs
+        .iter()
+        .filter(|line| line.request_id == spa_request_id)
+        .collect();
+    assert_eq!(
+        spa_lines.len(),
+        1,
+        "the SPA request must be logged exactly once, got: {logs:?}"
+    );
+    assert_eq!(spa_lines[0].path, "/");
+    assert_eq!(spa_lines[0].method, "GET");
+    assert_eq!(spa_lines[0].status, 200);
+
+    let api_lines: Vec<_> = logs
+        .iter()
+        .filter(|line| line.request_id == api_request_id)
+        .collect();
+    assert_eq!(
+        api_lines.len(),
+        1,
+        "the API request must be logged exactly once, got: {logs:?}"
+    );
+    assert_eq!(api_lines[0].path, "/api/v1/health");
+    assert_eq!(api_lines[0].method, "GET");
+    assert_eq!(api_lines[0].status, 200);
+
+    assert_eq!(
+        server.sigterm_and_wait(Duration::from_secs(SHUTDOWN_TIMEOUT_SECS)),
+        Some(0),
+        "SIGTERM must exit with code 0"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // AC-2: a fail-closed production start exits non-zero without binding
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ac_02_prod_fail_closed_exits_nonzero_without_binding() {
     let temp = TempDir::new().expect("create the temporary data directory");
-    let port = free_port();
 
     // -- case 1: no master key ---------------------------------------------
     let mut env = base_env(temp.path());
     env.retain(|(key, _)| key != "CALMA_MASTER_KEY");
     env.push(("CALMA_ENV".to_string(), "production".to_string()));
 
-    let started = Instant::now();
-    let output = run_cli(
-        &["serve", "--role", "all", "--port", &port.to_string()],
-        &env,
-    );
-    assert!(
-        !output.status.success(),
-        "a production start without a master key must fail"
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "the fail-closed start must abort quickly"
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("CALMA_MASTER_KEY"),
-        "the error must name the missing variable, got: {stderr}"
-    );
-    assert_port_not_bound(port).await;
+    assert_fails_without_binding(&env, "CALMA_MASTER_KEY").await;
 
     // -- case 2: no host allowlist -----------------------------------------
     let mut env = base_env(temp.path());
     env.retain(|(key, _)| key != "CALMA_CONNECTOR_HOST_ALLOWLIST");
     env.push(("CALMA_ENV".to_string(), "production".to_string()));
 
-    let started = Instant::now();
-    let output = run_cli(
+    assert_fails_without_binding(&env, "CALMA_CONNECTOR_HOST_ALLOWLIST").await;
+}
+
+/// A fail-closed start must exit non-zero **without ever binding** the HTTP
+/// port.
+///
+/// The port is probed while the process is still alive: a probe that
+/// succeeded would prove that the port was bound.
+async fn assert_fails_without_binding(env: &[(String, String)], expected_error: &str) {
+    // -- case A: the port is refused for the whole lifetime of the process -
+    let port = free_port();
+    let mut server = Server::spawn(
         &["serve", "--role", "all", "--port", &port.to_string()],
-        &env,
+        env,
     );
+
+    let deadline = Instant::now() + PORT_PROBE_WINDOW;
+    let mut probed_while_alive = false;
+    while Instant::now() < deadline {
+        let alive = server.is_running();
+
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            panic!("the HTTP port {port} must not be bound");
+        }
+
+        if alive {
+            probed_while_alive = true;
+        }
+
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
     assert!(
-        !output.status.success(),
-        "a production start without a host allowlist must fail"
+        probed_while_alive,
+        "the port must be probed while the process is alive — otherwise the assertion is vacuous"
+    );
+
+    // -- the process must exit non-zero with an explicit message -----------
+    let started = Instant::now();
+    let exit_code = server.wait_for_exit(Duration::from_secs(10));
+    assert!(
+        exit_code.is_some_and(|code| code != 0),
+        "a fail-closed start must exit non-zero, got: {exit_code:?}"
     );
     assert!(
         started.elapsed() < Duration::from_secs(10),
         "the fail-closed start must abort quickly"
     );
+
+    let stderr = server.stderr();
+    assert!(
+        stderr.contains(expected_error),
+        "the error must name '{expected_error}', got: {stderr}"
+    );
+
+    // -- case B: the port is not even *attempted* before the validation ----
+    // The port is occupied by this test, so a premature bind would fail
+    // with a bind error instead of the configuration error.
+    let occupied = TcpListener::bind("127.0.0.1:0").expect("bind the occupied probe port");
+    let occupied_port = occupied
+        .local_addr()
+        .expect("read the occupied probe port")
+        .port();
+
+    let output = run_cli(
+        &[
+            "serve",
+            "--role",
+            "all",
+            "--port",
+            &occupied_port.to_string(),
+        ],
+        env,
+    );
+    assert!(!output.status.success(), "a fail-closed start must fail");
+
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("CALMA_CONNECTOR_HOST_ALLOWLIST"),
-        "the error must name the missing variable, got: {stderr}"
+        stderr.contains(expected_error),
+        "the error must name '{expected_error}', got: {stderr}"
     );
-    assert_port_not_bound(port).await;
+    assert!(
+        !stderr.contains("failed to bind"),
+        "the HTTP port must not be bound before the configuration is validated, got: {stderr}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -478,6 +703,32 @@ impl Server {
             .unwrap_or_default()
     }
 
+    /// Whether the process is still running.
+    fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Wait for the process to exit and return its exit code.
+    ///
+    /// `None` is returned when the process did not exit within the timeout
+    /// (it is killed in that case).
+    fn wait_for_exit(&mut self, timeout: Duration) -> Option<i32> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return status.code(),
+                Ok(None) => {}
+                Err(_) => return None,
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     /// Send `SIGTERM` and wait for the process to exit.
     ///
     /// `kill -TERM <pid>` is used because the test must not depend on an
@@ -616,6 +867,74 @@ fn content_type(response: &reqwest::Response) -> String {
         .to_string()
 }
 
+/// One access-log line of the structured JSON log (`NFR-6`).
+#[derive(Debug, Clone)]
+struct LogLine {
+    request_id: String,
+    method: String,
+    path: String,
+    status: u16,
+}
+
+/// The value of a field of a structured log line.
+///
+/// The `tracing-subscriber` JSON formatter nests the fields of the event
+/// under `fields`; the top level is used as a fallback.
+fn log_field<'a>(value: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+    value
+        .get("fields")
+        .and_then(|fields| fields.get(name))
+        .or_else(|| value.get(name))
+}
+
+/// Parse the access-log lines of the structured log on stderr.
+fn parse_log_lines(stderr: &str) -> Vec<LogLine> {
+    stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|value| {
+            log_field(value, "message").and_then(|value| value.as_str()) == Some("http_request")
+        })
+        .map(|value| LogLine {
+            request_id: log_field(&value, "request_id")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            method: log_field(&value, "method")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            path: log_field(&value, "path")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            status: log_field(&value, "status")
+                .and_then(|value| value.as_u64())
+                .unwrap_or_default() as u16,
+        })
+        .collect()
+}
+
+/// Wait until the access log contains a line with the given request id.
+/// Wait until the access log contains a line for every given request id.
+async fn wait_for_log_lines(
+    server: &Server,
+    request_ids: &[&str],
+    timeout: Duration,
+) -> Vec<LogLine> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let lines = parse_log_lines(&server.stderr());
+        let complete = request_ids
+            .iter()
+            .all(|id| lines.iter().any(|line| line.request_id == *id));
+        if complete || Instant::now() >= deadline {
+            return lines;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// The asset URL that the built `index.html` references.
 ///
 /// It proves that the embedded assets are served under the **absolute** paths
@@ -636,6 +955,19 @@ fn embedded_asset_url() -> String {
         .unwrap_or_else(|| panic!("the asset URL must be quoted: {html}"));
 
     format!("/assets/{}", &rest[..end])
+}
+
+/// The bytes of the built asset that the SPA references.
+///
+/// The debug build embeds the assets as well (`debug-embed`), so the served
+/// asset and the built file must be identical.
+fn embedded_asset_bytes(asset_url: &str) -> Vec<u8> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/dist")
+        .join(asset_url.trim_start_matches('/'));
+
+    std::fs::read(&path)
+        .unwrap_or_else(|err| panic!("read the built asset ({}): {err}", path.display()))
 }
 
 /// Run `PRAGMA integrity_check` on a SQLite file.
