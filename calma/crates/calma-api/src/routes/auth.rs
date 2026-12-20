@@ -155,9 +155,12 @@ pub async fn bootstrap(
 /// 1. the email is normalized,
 /// 2. the rate limiter is consulted **before** the credentials, so a blocked
 ///    caller gets `429 RATE_LIMITED` even with the correct password,
-/// 3. the user is loaded and a disabled account is rejected,
-/// 4. the password is verified,
-/// 5. on success the rate-limit bucket is cleared and a session is issued.
+/// 3. an empty email is rejected with `400 VALIDATION_ERROR` — but the
+///    attempt is counted, so a caller cannot probe the endpoint with invalid
+///    input without hitting the limit,
+/// 4. the user is loaded and a disabled account is rejected,
+/// 5. the password is verified,
+/// 6. on success the rate-limit bucket is cleared and a session is issued.
 pub async fn login(
     State(state): State<AppState>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -165,11 +168,6 @@ pub async fn login(
 ) -> ApiResult<Response> {
     let body = body.0;
     let email = normalize_email(&body.email);
-    if email.is_empty() {
-        return Err(crate::middleware::validation(
-            "the email address must not be empty",
-        ));
-    }
 
     let ip = client_ip(&connect_info);
     let now = Instant::now();
@@ -181,6 +179,14 @@ pub async fn login(
             "too many failed login attempts",
         ))
         .retry_after(retry_after));
+    }
+
+    if email.is_empty() {
+        // The attempt counts: an invalid request must not be a free attempt.
+        state.rate_limiter().record_failure(&email, ip, now);
+        return Err(crate::middleware::validation(
+            "the email address must not be empty",
+        ));
     }
 
     let user = state

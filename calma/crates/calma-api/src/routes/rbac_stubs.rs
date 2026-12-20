@@ -45,5 +45,5 @@ pub async fn create_commit(auth: AuthUser) -> ApiResult<Response> {
 
 /// The explicit "not implemented yet" answer.
 fn not_implemented(message: &str) -> Response {
-    ApiFailure::from(ApiError::new(501, ErrorCode::InternalError, message)).into_response()
+    ApiFailure::from(ApiError::new(501, ErrorCode::NotImplemented, message)).into_response()
 }

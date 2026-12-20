@@ -256,7 +256,9 @@ interface ApiError {
       | 'SECRET_DECRYPTION_FAILED'
       | 'SCHEMA_DRIFT'
       | 'RATE_LIMITED'
-      | 'UPSTREAM_ERROR';
+      | 'UPSTREAM_ERROR'
+      | 'NOT_IMPLEMENTED'
+      | 'METHOD_NOT_ALLOWED';
     message: string;
     details?: Record<string, unknown>;
   };
@@ -741,3 +743,20 @@ interface BlameResponse {
 - OS-11: **Endpoint pembatalan run sync** — Spec 01 mengandalkan timeout dan pemulihan lease FR-19. Pembatalan eksplisit hadir bersama orkestrator Spec 03.
 - OS-12: **Command rotasi master key** — `key_id` disimpan sejak hari pertama (FR-3). Command re-enkripsi `calma rotate-master-key` ditunda.
 - OS-13: **Persistensi draft di sisi server** — state Undo/Redo yang belum disimpan hanya hidup di sesi browser. Editor WAJIB memberi peringatan pada `beforeunload` saat ada perubahan yang belum di-commit.
+
+---
+
+## Amendment (2026-12-20, Milestone M1)
+
+The `ApiError.code` union above gained two codes: `NOT_IMPLEMENTED` and
+`METHOD_NOT_ALLOWED`.
+
+- `NOT_IMPLEMENTED` is required because the Milestone M2–M4 route stubs
+  answer `501` while their feature is not implemented yet.
+- `METHOD_NOT_ALLOWED` is required because axum answers a method mismatch
+  (`405`) on an existing route.
+
+Both answers stay inside the single error envelope
+(`{"error": {"code", "message", "details"?}}`) so that a client can classify
+every failure of the API with the same code list. No other part of this spec
+changes.

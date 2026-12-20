@@ -277,6 +277,8 @@ fn error_code_and_api_error_serialize_to_spec_envelope() {
         (ErrorCode::SchemaDrift, "SCHEMA_DRIFT"),
         (ErrorCode::RateLimited, "RATE_LIMITED"),
         (ErrorCode::UpstreamError, "UPSTREAM_ERROR"),
+        (ErrorCode::NotImplemented, "NOT_IMPLEMENTED"),
+        (ErrorCode::MethodNotAllowed, "METHOD_NOT_ALLOWED"),
         (ErrorCode::InternalError, "INTERNAL_ERROR"),
     ];
     for (variant, expected) in cases {

@@ -7,6 +7,7 @@ pub mod health;
 pub mod rbac_stubs;
 pub mod users;
 
+use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::Router;
@@ -97,10 +98,19 @@ pub fn build_api_router(state: AppState) -> Router {
         .merge(admin_routes)
         .merge(writer_routes)
         .with_state(state)
-        .layer(axum::middleware::from_fn(request_logging))
+        // A method mismatch on an existing route answers with the error
+        // envelope instead of an empty body (`405 METHOD_NOT_ALLOWED`).
+        .method_not_allowed_fallback(method_not_allowed)
         .fallback(api_not_found);
 
-    Router::new().nest("/api", api)
+    // The logging middleware is applied to the OUTER router: it therefore
+    // covers the fallbacks as well (an unmatched `/api/...` path is logged
+    // and carries an `x-request-id` header — `NFR-6`) and it sees the
+    // client-visible path (`/api/v1/...`, not the nested `/v1/...`).
+    Router::new()
+        .nest("/api", api)
+        .fallback(outer_fallback)
+        .layer(axum::middleware::from_fn(request_logging))
 }
 
 /// The JSON `404 NOT_FOUND` answer for an unmatched `/api/...` path.
@@ -111,4 +121,29 @@ async fn api_not_found() -> Response {
         "the requested API resource does not exist",
     ))
     .into_response()
+}
+
+/// The JSON `405 METHOD_NOT_ALLOWED` answer for a method mismatch.
+async fn method_not_allowed() -> Response {
+    ApiFailure::from(ApiError::new(
+        405,
+        ErrorCode::MethodNotAllowed,
+        "the HTTP method is not allowed on this resource",
+    ))
+    .into_response()
+}
+
+/// The fallback of the outer router.
+///
+/// Every path that starts with `/api` answers with the JSON error envelope
+/// (`404 NOT_FOUND`), so that no API path can ever escape the envelope —
+/// not even `/api/` or `/api/v2/...` (Review Focus #5). Every other path
+/// keeps the default `404` answer; a later milestone replaces that branch
+/// with the SPA handler.
+async fn outer_fallback(uri: Uri) -> Response {
+    if uri.path().starts_with("/api") {
+        return api_not_found().await;
+    }
+
+    StatusCode::NOT_FOUND.into_response()
 }

@@ -120,6 +120,12 @@ pub async fn create_user(
 ///
 /// Disabling a user immediately revokes every session of that user, so an
 /// already issued cookie stops working at once (Review Focus #4).
+///
+/// Two lockout guards answer `409 CONFLICT`:
+///
+/// * an administrator must not disable or demote their **own** account, and
+/// * the **last** remaining enabled administrator must not be disabled or
+///   demoted — otherwise the control plane could no longer be administered.
 pub async fn update_user(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -136,14 +142,41 @@ pub async fn update_user(
         .map_err(ApiFailure::from)?
         .ok_or_else(|| not_found("the user does not exist"))?;
 
-    if let Some(role) = &body.role {
-        user.role = role
+    let new_role = match &body.role {
+        Some(role) => role
             .parse::<UserRole>()
-            .map_err(|err: calma_core::ApiError| ApiFailure::from(err))?;
+            .map_err(|err: calma_core::ApiError| ApiFailure::from(err))?,
+        None => user.role,
+    };
+    let new_disabled = body.disabled.unwrap_or(user.disabled);
+
+    // Last-administrator protection: the account would lose the admin role
+    // or be disabled while no other enabled admin is left.
+    let loses_admin = user.role == UserRole::Admin
+        && !user.disabled
+        && (new_disabled || new_role != UserRole::Admin);
+    if loses_admin {
+        let others = state.store().list_users().await.map_err(ApiFailure::from)?;
+        let remaining = others
+            .iter()
+            .filter(|other| other.id != user.id && other.role == UserRole::Admin && !other.disabled)
+            .count();
+        if remaining == 0 {
+            return Err(conflict(
+                "the last enabled administrator must not be disabled or demoted",
+            ));
+        }
     }
-    if let Some(disabled) = body.disabled {
-        user.disabled = disabled;
+
+    // Self-protection: an administrator must not lock themselves out.
+    if user.id == auth.user.id && (new_disabled || new_role != UserRole::Admin) {
+        return Err(conflict(
+            "an administrator must not disable or demote their own account",
+        ));
     }
+
+    user.role = new_role;
+    user.disabled = new_disabled;
     user.updated_at = now_rfc3339();
 
     state

@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use axum::extract::{ConnectInfo, Extension, FromRequestParts, Request, State};
+use axum::extract::{ConnectInfo, Extension, FromRequestParts, OriginalUri, Request, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, Method};
 use axum::middleware::Next;
@@ -345,7 +345,13 @@ pub async fn request_logging(mut request: Request, next: Next) -> Response {
     request.extensions_mut().insert(context.clone());
 
     let method = request.method().clone();
-    let path = request.uri().path().to_string();
+    // The client-visible path: a nested router strips its prefix before the
+    // middleware sees the request, so the original URI is preferred.
+    let path = request
+        .extensions()
+        .get::<OriginalUri>()
+        .map(|original| original.0.path().to_string())
+        .unwrap_or_else(|| request.uri().path().to_string());
     let started = Instant::now();
 
     let mut response = next.run(request).await;

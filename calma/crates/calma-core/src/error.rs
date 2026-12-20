@@ -19,6 +19,11 @@ pub enum ErrorCode {
     SchemaDrift,
     RateLimited,
     UpstreamError,
+    /// The route exists, but the feature is not implemented yet (the
+    /// Milestone M2–M4 stubs answer `501`).
+    NotImplemented,
+    /// The path exists, but not for the requested HTTP method (`405`).
+    MethodNotAllowed,
     InternalError,
 }
 

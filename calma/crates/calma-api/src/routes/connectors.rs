@@ -1,6 +1,8 @@
 //! Connector routes: list and create connectors with encrypted secrets
 //! (`FR-3`, `FR-6`, `AC-2`).
 
+use std::net::IpAddr;
+
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
@@ -235,11 +237,21 @@ pub async fn create_connector(
     Ok((StatusCode::CREATED, Json(ConnectorDto::from(&record))))
 }
 
+/// Whether **every** resolved address of a host is allowed.
+///
+/// A host that resolves to an allowed *and* a forbidden address is rejected
+/// as well (DNS rebinding): the resolved address set must be non-empty and
+/// fully covered by the allowlist.
+pub fn every_address_allowed(allowlist: &calma_core::HostAllowlist, addresses: &[IpAddr]) -> bool {
+    !addresses.is_empty() && addresses.iter().all(|ip| allowlist.allows_ip(*ip))
+}
+
 /// Reject a connector whose host is not covered by the allowlist.
 ///
 /// When `CALMA_CONNECTOR_HOST_ALLOWLIST` is configured, the host is resolved
-/// and every resolved address must be allowed. A host that is not allowed is
-/// rejected with `400 VALIDATION_ERROR` — it is never silently accepted
+/// and **every** resolved address must be allowed. A host that resolves to a
+/// single forbidden address — or to a mix of allowed and forbidden addresses
+/// — is rejected with `400 VALIDATION_ERROR`; it is never silently accepted
 /// (`FR-6`, `EC-13`).
 async fn ensure_host_allowed(
     config: &calma_core::AppConfig,
@@ -269,14 +281,10 @@ async fn ensure_host_allowed(
         ))
     })?;
 
-    let mut allowed = false;
-    for address in addresses {
-        if allowlist.allows_ip(address.ip()) {
-            allowed = true;
-        }
-    }
-
-    if !allowed {
+    // Every resolved address must be allowed — a host that resolves to an
+    // allowed *and* a forbidden address is rejected as well (DNS rebinding).
+    let resolved: Vec<IpAddr> = addresses.map(|address| address.ip()).collect();
+    if !every_address_allowed(allowlist, &resolved) {
         return Err(ApiFailure::from(ApiError::new(
             400,
             ErrorCode::ValidationError,
