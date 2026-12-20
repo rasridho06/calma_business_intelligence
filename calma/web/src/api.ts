@@ -12,12 +12,24 @@ const API_BASE = "/api/v1";
 /** The roles the backend can assign (`UserRole` in the spec). */
 export type UserRole = "admin" | "editor" | "viewer";
 
+/**
+ * The role of a user as it arrives from the API.
+ *
+ * The backend types `UserDto.role` as a plain `String`, so an unknown role
+ * must never crash the UI: it is carried through as its raw string and the
+ * UI renders it verbatim while hiding role-gated panels.
+ */
+export type UserRoleValue = UserRole | (string & {});
+
+/** The roles the backend is expected to assign. */
+const KNOWN_ROLES: ReadonlySet<string> = new Set<UserRole>(["admin", "editor", "viewer"]);
+
 /** The public representation of a user (`UserDto` in the spec). */
 export interface UserDto {
   id: string;
   email: string;
   name: string;
-  role: UserRole;
+  role: UserRoleValue;
   disabled: boolean;
   createdAt: string;
 }
@@ -135,6 +147,32 @@ async function toApiError(response: Response): Promise<ApiError> {
   return new ApiError(code, message, response.status, details);
 }
 
+/**
+ * Normalise the wire representation of a user into a {@link UserDto}.
+ *
+ * The backend serialises `role` as a plain string, so an unexpected value is
+ * kept verbatim instead of being forced into the {@link UserRole} union.
+ */
+function toUserDto(raw: unknown): UserDto {
+  const source = (
+    typeof raw === "object" && raw !== null ? raw : {}
+  ) as Record<string, unknown>;
+  const rawRole = typeof source.role === "string" ? source.role.trim() : "";
+  const normalized = rawRole.toLowerCase();
+  return {
+    id: typeof source.id === "string" ? source.id : "",
+    email: typeof source.email === "string" ? source.email : "",
+    name: typeof source.name === "string" ? source.name : "",
+    role: KNOWN_ROLES.has(normalized)
+      ? (normalized as UserRole)
+      : rawRole.length > 0
+        ? rawRole
+        : "unknown",
+    disabled: source.disabled === true,
+    createdAt: typeof source.createdAt === "string" ? source.createdAt : "",
+  };
+}
+
 /** `GET /api/v1/health` → `{ status, db, version }`. */
 export function health(): Promise<HealthDto> {
   return request<HealthDto>("/health", { method: "GET" });
@@ -142,7 +180,7 @@ export function health(): Promise<HealthDto> {
 
 /** `GET /api/v1/auth/me` → the current `UserDto`; rejects with `401`. */
 export function me(): Promise<UserDto> {
-  return request<UserDto>("/auth/me", { method: "GET" });
+  return request<unknown>("/auth/me", { method: "GET" }).then(toUserDto);
 }
 
 /**
@@ -151,7 +189,7 @@ export function me(): Promise<UserDto> {
  * The wire body is `{ bootstrapToken, name, email, password }`.
  */
 export function bootstrap(payload: BootstrapPayload): Promise<UserDto> {
-  return request<UserDto>("/auth/bootstrap", {
+  return request<unknown>("/auth/bootstrap", {
     method: "POST",
     body: JSON.stringify({
       bootstrapToken: payload.bootstrapToken,
@@ -159,7 +197,7 @@ export function bootstrap(payload: BootstrapPayload): Promise<UserDto> {
       email: payload.email,
       password: payload.password,
     }),
-  });
+  }).then(toUserDto);
 }
 
 /**
@@ -168,13 +206,13 @@ export function bootstrap(payload: BootstrapPayload): Promise<UserDto> {
  * The wire body is `{ email, password }`.
  */
 export function login(payload: LoginPayload): Promise<UserDto> {
-  return request<UserDto>("/auth/login", {
+  return request<unknown>("/auth/login", {
     method: "POST",
     body: JSON.stringify({
       email: payload.email,
       password: payload.password,
     }),
-  });
+  }).then(toUserDto);
 }
 
 /** `POST /api/v1/auth/logout` — revokes the session and clears the cookie. */
@@ -184,5 +222,7 @@ export function logout(): Promise<void> {
 
 /** `GET /api/v1/users` → every user (administrators only). */
 export function listUsers(): Promise<UserDto[]> {
-  return request<UserDto[]>("/users", { method: "GET" });
+  return request<unknown[]>("/users", { method: "GET" }).then((rows) =>
+    Array.isArray(rows) ? rows.map(toUserDto) : [],
+  );
 }

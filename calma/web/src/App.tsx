@@ -10,7 +10,7 @@ import {
   logout,
   me,
 } from "./api";
-import type { BootstrapPayload, HealthDto, UserDto, UserRole } from "./api";
+import type { BootstrapPayload, HealthDto, UserDto, UserRole, UserRoleValue } from "./api";
 
 /** How often the health probe is refreshed (milliseconds). */
 const HEALTH_POLL_MS = 15_000;
@@ -29,15 +29,18 @@ function errorMessage(error: unknown): string {
 }
 
 /** The role badge of the top bar. */
-function RoleBadge({ role }: { role: UserRole }): React.JSX.Element {
-  const palette: Record<UserRole, string> = {
+function RoleBadge({ role }: { role: UserRoleValue }): React.JSX.Element {
+  const palette: Partial<Record<UserRole, string>> = {
     admin: "bg-indigo-100 text-indigo-800 ring-indigo-300",
     editor: "bg-emerald-100 text-emerald-800 ring-emerald-300",
     viewer: "bg-slate-100 text-slate-700 ring-slate-300",
   };
+  // An unknown role (the backend types `role` as a plain string) is rendered
+  // verbatim with the neutral palette instead of crashing the shell.
+  const tone = palette[role as UserRole] ?? "bg-slate-100 text-slate-700 ring-slate-300";
   return (
     <span
-      className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold uppercase tracking-wide ring-1 ${palette[role]}`}
+      className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold uppercase tracking-wide ring-1 ${tone}`}
     >
       {role}
     </span>
@@ -105,7 +108,6 @@ function SignInForm({
       onSubmit={(event) => {
         void onSubmit(event);
       }}
-      noValidate
     >
       <div className="flex flex-col gap-1">
         <label className="text-sm font-medium text-slate-700" htmlFor="signin-email">
@@ -194,7 +196,6 @@ function BootstrapForm({
       onSubmit={(event) => {
         void onSubmit(event);
       }}
-      noValidate
     >
       <p className="text-sm text-slate-600">
         The bootstrap creates the first administrator. The token is printed by the server on
@@ -392,6 +393,7 @@ export function App(): React.JSX.Element {
   const [probe, setProbe] = useState<HealthDto | null>(null);
   const [showBootstrap, setShowBootstrap] = useState(false);
   const [sessionError, setSessionError] = useState<string | null>(null);
+  const [signOutError, setSignOutError] = useState<string | null>(null);
 
   const refreshHealth = useCallback(async () => {
     try {
@@ -439,10 +441,15 @@ export function App(): React.JSX.Element {
   }, [refreshHealth]);
 
   async function onSignOut(): Promise<void> {
+    setSignOutError(null);
     try {
       await logout();
-    } catch {
-      // The session is dropped locally even if the server call fails.
+    } catch (cause) {
+      // The session cookie is still live when the logout call fails (for
+      // example `403 FORBIDDEN` from the CSRF origin guard), so the local
+      // session must stay untouched and the reason has to be shown.
+      setSignOutError(errorMessage(cause));
+      return;
     }
     setUser(null);
     setSessionState("anonymous");
@@ -491,6 +498,7 @@ export function App(): React.JSX.Element {
             {showBootstrap ? (
               <BootstrapForm
                 onBootstrapped={(created) => {
+                  setSignOutError(null);
                   setUser(created);
                   setSessionState("authenticated");
                 }}
@@ -498,6 +506,7 @@ export function App(): React.JSX.Element {
             ) : (
               <SignInForm
                 onSignedIn={(signedIn) => {
+                  setSignOutError(null);
                   setUser(signedIn);
                   setSessionState("authenticated");
                 }}
@@ -543,6 +552,15 @@ export function App(): React.JSX.Element {
         </div>
       </header>
       <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 px-6 py-8">
+        {signOutError !== null && (
+          <p
+            role="alert"
+            aria-live="assertive"
+            className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700"
+          >
+            {signOutError}
+          </p>
+        )}
         <section className="rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
           <h1 className="text-base font-semibold text-slate-900">Welcome, {user.name}</h1>
           <p className="mt-1 text-sm text-slate-600">

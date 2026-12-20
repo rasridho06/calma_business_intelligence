@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build && node --input-type=module -e \"import { writeFileSync } from 'node:fs'; writeFileSync('dist/.gitkeep', '')\"",
+    "build": "tsc --noEmit && vite build; status=$?; node --input-type=module -e \"import { mkdirSync, writeFileSync } from 'node:fs'; mkdirSync('dist', { recursive: true }); writeFileSync('dist/.gitkeep', '')\"; exit $status",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview"
   },
