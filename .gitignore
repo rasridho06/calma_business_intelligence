@@ -12,3 +12,6 @@ calma/target/
 calma/web/node_modules/
 calma/web/dist/*
 !calma/web/dist/.gitkeep
+
+# Local curl probe artifacts — never tracked
+cookies.txt

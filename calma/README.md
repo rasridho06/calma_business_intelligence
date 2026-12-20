@@ -1,0 +1,282 @@
+# Calma
+
+Calma is the **single-binary control plane** of the Lentera BI platform
+(Spec 01, Milestone M1). One executable serves the JSON API, the embedded
+single-page application and the operational commands — there is no separate
+frontend server, no external service dependency and no runtime dependency on
+Node.js.
+
+This document is the operator/developer guide for Milestone M1. Everything
+below is checked against the source of this branch
+(`calma/crates/calma-{core,store,auth,api,cli}`).
+
+---
+
+## 1. What is in the box
+
+| Command | Purpose |
+|---|---|
+| `calma serve` | Runs the HTTP API, the embedded SPA and (role `all`) the worker. |
+| `calma bootstrap-admin` | Creates the very first administrator account (only while the `users` table is empty). |
+| `calma backup --output <path>` | Writes a consistent online backup of the SQLite metadata store. |
+
+The binary never panics, never prints a secret and always exits with a
+non-zero code and a message on stderr when a command fails.
+
+### `calma serve`
+
+```console
+$ export CALMA_ENV=production
+$ export CALMA_MASTER_KEY="$(openssl rand -hex 32)"
+$ export CALMA_CONNECTOR_HOST_ALLOWLIST="10.20.0.0/16,db.internal"
+$ export CALMA_ALLOWED_ORIGINS="https://calma.example.com"
+$ export CALMA_DATA_DIR=/var/lib/calma
+$ calma serve --role all --port 8080
+{"timestamp":"...","level":"INFO","fields":{"message":"calma is listening","role":"all","port":8080,...}}
+```
+
+* `--role all` (default) — API + SPA + worker in one process.
+* `--role api` — API + SPA only, no worker.
+* `--role worker` — worker only; **no HTTP port is bound** at all.
+* `--port <port>` — overrides `CALMA_PORT` for this process only.
+
+The server binds `0.0.0.0` (all interfaces) on the configured port.
+
+### `calma bootstrap-admin`
+
+```console
+$ calma bootstrap-admin --email ops@example.com --password 'StrongPass!2026' --name 'Ops Person'
+calma: administrator 'ops@example.com' created
+```
+
+The command refuses to run when the `users` table is not empty — an existing
+administrator is never overwritten. The password is stored as an
+argon2id hash; the plaintext is never written to the database, a log line or
+an error message. The minimum password length is 8 characters (the same
+minimum the HTTP bootstrap endpoint enforces).
+
+### `calma backup --output <path>`
+
+```console
+$ calma backup --output /var/backups/calma-2026-12-20.db
+calma: backup written to '/var/backups/calma-2026-12-20.db'
+```
+
+---
+
+## 2. Environment variable reference
+
+| Variable | Required | Default | Meaning |
+|---|---|---|---|
+| `CALMA_ENV` | no | `development` | `development`/`test` or `production`. In `production` the master key and the host allowlist are mandatory and the process exits before it binds the port. |
+| `CALMA_MASTER_KEY` | in `production` | — | The 32-byte root secret: **base64** or **64-character hex**. Generate one with `openssl rand -hex 32`. |
+| `CALMA_CONNECTOR_HOST_ALLOWLIST` | in `production` | — | Comma-separated list of the hosts a connector may point at: an **IP address**, a **CIDR block** or a **hostname**. Must be non-empty in production. |
+| `CALMA_ALLOWED_ORIGINS` | no | empty | Comma-separated list of extra origins accepted by the CSRF guard (see section 3). |
+| `CALMA_DATA_DIR` | no | `./data` | The directory that holds `calma.db` (and the development `master.key`). |
+| `CALMA_BOOTSTRAP_TOKEN` | no | — | The one-time token of the first-run bootstrap. When set, it is **never printed**; when unset, the server prints a generated token once. |
+| `CALMA_PORT` | no | `8080` | The TCP port of the HTTP server. `calma serve --port` overrides it. |
+| `CALMA_SESSION_TTL_SECS` | no | `43200` | The lifetime of a session cookie. |
+| `CALMA_SHUTDOWN_TIMEOUT_SECS` | no | `10` | The drain budget of the graceful shutdown. |
+| `CALMA_LOG` / `RUST_LOG` | no | `info` | The `tracing` filter of the JSON log sink. `CALMA_LOG` wins over `RUST_LOG`. |
+
+### `CALMA_MASTER_KEY`
+
+The key must decode to **exactly 32 bytes**. Two encodings are accepted:
+
+```console
+# 64 hex characters (32 bytes)
+$ export CALMA_MASTER_KEY="$(openssl rand -hex 32)"
+
+# or base64
+$ export CALMA_MASTER_KEY="$(openssl rand -base64 32)"
+```
+
+Any other value is rejected and the process exits non-zero. In `development`
+mode an unset key is not an error: Calma generates one and stores it as
+`<CALMA_DATA_DIR>/master.key` (mode `0600`) with a warning in the log. In
+`production` an unset key is a hard error.
+
+### `CALMA_CONNECTOR_HOST_ALLOWLIST`
+
+```console
+$ export CALMA_CONNECTOR_HOST_ALLOWLIST="10.20.0.0/16,192.168.1.10,db.internal"
+```
+
+* `10.20.0.0/16` — a CIDR block.
+* `192.168.1.10` — a single IP address.
+* `db.internal` — a hostname.
+
+Every **resolved address** of a connector host must be covered by the
+allowlist; a host that resolves to a forbidden address is rejected with
+`400 VALIDATION_ERROR`.
+In `development` mode an unset allowlist permits every connector host (with
+a warning); in `production` it is mandatory and must be non-empty.
+
+---
+
+## 3. Deployment behind a hostname or TLS — READ THIS
+
+The CSRF guard of the mutating, cookie-authenticated endpoints accepts **only**
+these origins:
+
+* `http://localhost:<port>`
+* `http://127.0.0.1:<port>`
+* every origin listed in `CALMA_ALLOWED_ORIGINS`
+
+The guard deliberately does **not** trust the `Host` header of the request,
+so a request that arrives at `http://host:8080` (or `https://host`) is
+**rejected with `403 FORBIDDEN`** — on *every* mutating request — until
+`CALMA_ALLOWED_ORIGINS` is set. The behaviour is safe (the guard fails
+closed) and intentional, but it is invisible to the operator unless it is
+configured.
+
+The only mutating endpoints that are **not** behind the guard are the
+unauthenticated ones: the login (`POST /api/v1/auth/login`) and the
+first-run bootstrap (`POST /api/v1/auth/bootstrap`).
+
+**Therefore: for any hostname other than `localhost`/`127.0.0.1` — including
+every `https://` deployment — you MUST set `CALMA_ALLOWED_ORIGINS` to the
+exact origin the browser uses.**
+
+```console
+# the browser opens https://calma.example.com
+$ export CALMA_ALLOWED_ORIGINS="https://calma.example.com"
+
+# a non-default port must be part of the origin
+$ export CALMA_ALLOWED_ORIGINS="https://calma.example.com:8443"
+
+# several origins, comma separated
+$ export CALMA_ALLOWED_ORIGINS="https://calma.example.com,https://calma.example.com:8443"
+```
+
+Format rules for an entry: `scheme://host[:port]`, **no trailing slash**,
+no path, no query, no fragment. The scheme must match the scheme the
+browser uses — `https://calma.example.com` does *not* cover
+`http://calma.example.com`. Without a matching entry every mutating
+request answers:
+
+```json
+{ "error": { "code": "FORBIDDEN", "message": "cross-origin request rejected" } }
+```
+
+---
+
+## 4. Production checklist
+
+1. `CALMA_ENV=production`.
+2. `CALMA_MASTER_KEY` is a valid 32-byte key (base64 or 64-char hex).
+3. `CALMA_CONNECTOR_HOST_ALLOWLIST` is set and non-empty.
+4. `CALMA_ALLOWED_ORIGINS` lists every origin the browser really uses
+   (section 3) — otherwise every mutating request answers `403`.
+5. `CALMA_DATA_DIR` points at a persistent, writable directory.
+6. The build order of section 5 was respected.
+
+The configuration is validated **before** the HTTP port is bound: a
+production start without a valid master key or without a non-empty host
+allowlist **exits with a non-zero code and never opens a socket**
+(fail-closed).
+
+```console
+$ CALMA_ENV=production calma serve
+calma: configuration error: CALMA_MASTER_KEY must be set to a 32-byte key (base64 or 64-char hex) when CALMA_ENV=production
+$ echo $?
+1
+```
+
+---
+
+## 5. Build order — the SPA is embedded
+
+The binary embeds the built SPA (`calma/web/dist`) at compile time, so the
+SPA **must** be built before the Rust binary is compiled. The build script
+of the CLI crate (`calma/crates/calma-cli/build.rs`) fails the build with an
+actionable message when `calma/web/dist/index.html` is missing, so a binary
+without a UI can never be produced by accident.
+
+```console
+$ cd calma/web && npm install && npm run build
+$ cd .. && cargo build --release
+```
+
+(`npm ci` instead of `npm install` when the committed
+`calma/web/package-lock.json` is used — that is what CI does.)
+
+The resulting binary is self-contained: it needs no Node.js, no asset
+directory and no network access at runtime.
+
+---
+
+## 6. First-run bootstrap
+
+There are two ways to obtain the one-time bootstrap token:
+
+1. **Configured:** set `CALMA_BOOTSTRAP_TOKEN` before the first start. The
+   token is then **never printed** by the server — it is only used for the
+   SHA-256 digest that the server keeps in memory.
+2. **Generated:** leave `CALMA_BOOTSTRAP_TOKEN` unset and start the server
+   against an **empty** `users` table. The server prints the token to
+   **stdout exactly once**:
+
+   ```console
+   $ calma serve
+   calma: first-run bootstrap token (printed once): 9f2c...
+   ```
+
+   The plain token exists only in that line; the server keeps only its
+   SHA-256 digest. If the `users` table is already populated, the bootstrap
+   is disabled entirely and no token is printed.
+
+The token is consumed by `POST /api/v1/auth/bootstrap` (or by
+`calma bootstrap-admin`, which creates the first administrator directly from
+the command line).
+
+---
+
+## 7. Backup semantics
+
+`calma backup --output <path>` performs an **online** SQLite `VACUUM INTO`
+snapshot of `<CALMA_DATA_DIR>/calma.db`. The snapshot is consistent and safe
+while `calma serve` is running and writing to the WAL.
+
+* An **existing** target file is never overwritten: the command fails with
+  `backup refused: backup target already exists: <path>`.
+* The parent directory is created when it is missing (mode `0700`).
+* The written file passes `PRAGMA integrity_check` (verified by the store
+  and CLI test suites).
+
+---
+
+## 8. Operational notes
+
+* **Logs:** structured **JSON on stderr** (stdout stays reserved for the
+  one-time bootstrap token). The filter is `CALMA_LOG`, then `RUST_LOG`,
+  then `info` by default.
+* **Correlation:** every response carries an `x-request-id` header, and the
+  same id appears in the access log line (`http_request`). Send your own
+  `x-request-id` (max 128 characters) and it is propagated into the log.
+* **Graceful shutdown:** `SIGTERM` and `SIGINT` start the drain. The drain
+  budget is `CALMA_SHUTDOWN_TIMEOUT_SECS` (default `10` s) and it bounds
+  **only the drain**, never the uptime. When the drain finishes, the
+  metadata store is closed cleanly; if the drain exceeds the budget, the
+  process exits with a non-zero code.
+* **Errors:** every failure is reported inside the single error envelope
+  `{"error": {"code", "message", "details"?}}` with a `SCREAMING_SNAKE_CASE`
+  code, so a client can classify every failure of the API with the same
+  code list.
+
+---
+
+## 9. Repository layout
+
+```
+calma/
+  crates/calma-core/   config, host allowlist, AES-256-GCM crypto, error envelope
+  crates/calma-store/  SQLite (WAL) metadata store and the repository traits
+  crates/calma-auth/   argon2id hashing, sessions, CSRF origin guard, RBAC
+  crates/calma-api/    the HTTP API: routes, DTOs, middleware
+  crates/calma-cli/    the binary: serve / bootstrap-admin / backup, embedded SPA
+  web/                 the Vite + React SPA that is embedded into the binary
+```
+
+The specs of the platform live in `../docs/superpowers/specs/`, the plan and
+the ledger of this milestone in `../.superpowers/sdd/`.

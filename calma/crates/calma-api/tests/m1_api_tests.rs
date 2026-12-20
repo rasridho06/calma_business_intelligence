@@ -20,7 +20,7 @@ use axum::Router;
 use calma_api::routes::connectors::every_address_allowed;
 use calma_api::{build_api_router, hash_bootstrap_token, AppState};
 use calma_auth::{hash_session_token, LoginRateLimiter};
-use calma_core::{AppConfig, HostAllowlist, SecretCipher};
+use calma_core::{AppConfig, EncryptedSecret, ErrorCode, HostAllowlist, SecretCipher};
 use calma_store::{AuditRepo, SqliteStore, UserRepo};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -386,21 +386,58 @@ async fn ac_02_connector_encrypts_password_and_omits_plaintext_in_api() {
     );
 
     // The database must hold ciphertext, a 12-byte nonce and the key id.
-    let row: (Vec<u8>, Vec<u8>, Option<String>) = sqlx::query_as(
-        "SELECT password_ciphertext, password_nonce, key_id FROM connectors WHERE name = 'pg-main'",
+    let row: (String, Vec<u8>, Vec<u8>, Option<String>) = sqlx::query_as(
+        "SELECT id, password_ciphertext, password_nonce, key_id FROM connectors WHERE name = 'pg-main'",
     )
     .fetch_one(app.state.store().pool())
     .await
     .expect("the connector row must exist");
-    assert_eq!(row.1.len(), 12, "the nonce must be 12 bytes long");
+    assert_eq!(row.2.len(), 12, "the nonce must be 12 bytes long");
     assert!(
-        row.2.as_deref().map(|key| !key.is_empty()).unwrap_or(false),
+        row.3.as_deref().map(|key| !key.is_empty()).unwrap_or(false),
         "the key id must not be empty"
     );
     assert_ne!(
-        row.0,
+        row.1,
         b"s3cr3t-pg-pass".to_vec(),
         "the stored value must be ciphertext"
+    );
+
+    // The connector id is bound as AEAD associated data: the ciphertext
+    // decrypts with its own connector id and with nothing else.
+    let connector_id = row.0.clone();
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&row.2);
+    let secret = EncryptedSecret {
+        ciphertext: row.1.clone(),
+        nonce,
+        key_id: row.3.clone().expect("the key id must exist"),
+    };
+    let plaintext = app
+        .state
+        .cipher()
+        .decrypt(&connector_id, &secret)
+        .expect("the ciphertext must decrypt with its own connector id");
+    assert_eq!(
+        plaintext.expose(),
+        "s3cr3t-pg-pass",
+        "the decrypted secret must be the original password"
+    );
+
+    let foreign_id = "00000000-0000-0000-0000-000000000000";
+    let error = app
+        .state
+        .cipher()
+        .decrypt(foreign_id, &secret)
+        .expect_err("a ciphertext must not decrypt with a different connector id");
+    assert_eq!(
+        error.code,
+        ErrorCode::SecretDecryptionFailed,
+        "a wrong associated data must be a decryption failure"
+    );
+    assert!(
+        !error.message.contains("s3cr3t-pg-pass"),
+        "the failure must not leak the plaintext: {error}"
     );
 
     // The plaintext must not appear anywhere in the database files.
@@ -826,6 +863,18 @@ async fn disabled_user_sessions_revoked_immediately() {
         response.text()
     );
     assert_eq!(response.json()["disabled"], serde_json::json!(true));
+
+    // The session rows of the disabled user must be GONE — not merely
+    // rejected by the authenticator.
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id = ?1")
+        .bind(&editor_id)
+        .fetch_one(app.state.store().pool())
+        .await
+        .expect("the sessions must be countable");
+    assert_eq!(
+        remaining, 0,
+        "the sessions of a disabled user must be deleted from the store"
+    );
 
     // The existing session cookie stops working immediately.
     let response = app

@@ -258,7 +258,8 @@ interface ApiError {
       | 'RATE_LIMITED'
       | 'UPSTREAM_ERROR'
       | 'NOT_IMPLEMENTED'
-      | 'METHOD_NOT_ALLOWED';
+      | 'METHOD_NOT_ALLOWED'
+      | 'INTERNAL_ERROR';
     message: string;
     details?: Record<string, unknown>;
   };
@@ -748,15 +749,18 @@ interface BlameResponse {
 
 ## Amendment (2026-12-20, Milestone M1)
 
-The `ApiError.code` union above gained two codes: `NOT_IMPLEMENTED` and
-`METHOD_NOT_ALLOWED`.
+The `ApiError.code` union above gained three codes: `NOT_IMPLEMENTED`,
+`METHOD_NOT_ALLOWED` and `INTERNAL_ERROR`.
 
 - `NOT_IMPLEMENTED` is required because the Milestone M2–M4 route stubs
   answer `501` while their feature is not implemented yet.
 - `METHOD_NOT_ALLOWED` is required because axum answers a method mismatch
   (`405`) on an existing route.
+- `INTERNAL_ERROR` is required because an internal failure — for example a
+  password-hashing failure — must not be reported as a client-side
+  validation error: the caller cannot correct it, so the code must say so.
 
-Both answers stay inside the single error envelope
+All three answers stay inside the single error envelope
 (`{"error": {"code", "message", "details"?}}`) so that a client can classify
 every failure of the API with the same code list. No other part of this spec
 changes.
