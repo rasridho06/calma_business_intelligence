@@ -1,14 +1,15 @@
 # Calma
 
-Calma is the **single-binary control plane** of the Lentera BI platform
-(Spec 01, Milestone M1). One executable serves the JSON API, the embedded
-single-page application and the operational commands — there is no separate
-frontend server, no external service dependency and no runtime dependency on
-Node.js.
+Calma is the **single-binary control plane and query plane** of the Lentera BI
+platform (Spec 01, Milestones M1–M2). One executable serves the JSON API, the
+embedded single-page application, the guarded read-only connector engines
+(PostgreSQL, ClickHouse, local CSV/Parquet via Apache DataFusion), and the
+operational commands — there is no separate frontend server, no external
+service dependency and no runtime dependency on Node.js.
 
-This document is the operator/developer guide for Milestone M1. Everything
+This document is the operator/developer guide for Milestones M1–M2. Everything
 below is checked against the source of this branch
-(`calma/crates/calma-{core,store,auth,api,cli}`).
+(`calma/crates/calma-{core,store,auth,connector,api,cli}`).
 
 ---
 
@@ -77,6 +78,10 @@ calma: backup written to '/var/backups/calma-2026-12-20.db'
 | `CALMA_PORT` | no | `8080` | The TCP port of the HTTP server. `calma serve --port` overrides it. |
 | `CALMA_SESSION_TTL_SECS` | no | `43200` | The lifetime of a session cookie. |
 | `CALMA_SHUTDOWN_TIMEOUT_SECS` | no | `10` | The drain budget of the graceful shutdown. |
+| `CALMA_QUERY_TIMEOUT_MS` | no | `30000` | Default per-query execution timeout in milliseconds (hard ceiling: `60000`). |
+| `CALMA_QUERY_MAX_ROWS` | no | `10000` | Default maximum rows returned per query (hard ceiling: `50000`). |
+| `CALMA_QUERY_MAX_BYTES` | no | `5242880` | Default maximum transferred bytes per query — 5 MiB (hard ceiling: `20971520` / 20 MiB). |
+| `CALMA_MAX_UPLOAD_BYTES` | no | `209715200` | Maximum CSV/Parquet upload size in bytes — default 200 MiB (`FR-8`). |
 | `CALMA_LOG` / `RUST_LOG` | no | `info` | The `tracing` filter of the JSON log sink. `CALMA_LOG` wins over `RUST_LOG`. |
 
 ### `CALMA_MASTER_KEY`
@@ -266,16 +271,38 @@ while `calma serve` is running and writing to the WAL.
 
 ---
 
+## 8a. Guarded Read-Only Query Plane & Connectors (Milestone M2)
+
+### Supported connector engines
+
+| Type | Protocol | Prerequisites |
+|---|---|---|
+| `postgres` | Native PostgreSQL wire protocol (`sqlx`, `rustls`) | Recommended: a read-only database role (`GRANT SELECT`). Calma additionally runs every query inside `BEGIN TRANSACTION READ ONLY` with `SET LOCAL statement_timeout`. |
+| `clickhouse` | HTTP(S) (`8123` / `8443`), `FORMAT ArrowStream`, credentials strictly in `X-ClickHouse-User` / `X-ClickHouse-Key` headers (never in the URL) | Recommended: a read-only ClickHouse user. Calma sends `readonly=2`, `max_execution_time`, `max_result_rows`, `max_result_bytes`, and disables HTTP redirects to block SSRF. |
+| `local_file` | Embedded Apache DataFusion over materialized Parquet files under `<CALMA_DATA_DIR>/parquet/<connector_id>/` | No external server required. Only the connector's own registered Parquet files are mounted in its DataFusion session. |
+
+### Defense-in-depth read-only guarantees (`FR-10`, `FR-10a`)
+
+1. **Fail-closed AST parsing:** every SQL statement is parsed with the connector's own `sqlparser` dialect (`PostgreSqlDialect`, `ClickHouseDialect`, `GenericDialect`). Unparsable SQL, multi-statement `;` scripts, DDL/DML, `SELECT INTO`, row-locking clauses (`FOR UPDATE`), data-modifying CTEs, and `EXPLAIN ANALYZE` / `EXPLAIN (ANALYZE)` are rejected with `400 QUERY_NOT_READ_ONLY` before reaching any database.
+2. **Function denylist:** side-effecting and SSRF functions (`pg_read_file`, `pg_ls_dir`, `lo_import`/`lo_export`, `dblink*`, `set_config`, `nextval`/`setval`, ClickHouse `url`, `s3`, `hdfs`, `file`, `remote`, `mysql`, `postgresql`, `jdbc`, `odbc`, `executable`, DataFusion `read_csv`/`read_parquet`) are blocked at the AST guard.
+3. **Table access control:** discovered tables default to `isQueryable = true`; admins can toggle `PATCH /api/v1/connectors/:id/tables/:tableId`. Non-admin queries targeting a disabled or undiscovered table fail closed with `403 FORBIDDEN`.
+4. **Hard server ceilings (`NFR-4`):** client-provided `timeoutMs`, `maxRows`, and `maxBytes` are always clamped down to the configured server values and hard ceilings (`60000 ms`, `50000 rows`, `20 MiB`). Streaming stops on cap breach with `408 QUERY_TIMEOUT` or `413 BYTE_LIMIT_EXCEEDED`.
+5. **Upload limits (`FR-8`, `EC-4`):** `POST /api/v1/connectors/upload` streams uploads directly to server-generated UUID paths under `<CALMA_DATA_DIR>/uploads/` (client filenames never enter filesystem paths), aborts with `413 BYTE_LIMIT_EXCEEDED` and removes partial files if `CALMA_MAX_UPLOAD_BYTES` is exceeded, and returns `400 VALIDATION_ERROR` with line numbers on malformed UTF-8 / CSV files.
+6. **Connect-time SSRF allowlist (`EC-13`):** `CALMA_CONNECTOR_HOST_ALLOWLIST` is verified at connector creation AND re-verified on every resolved DNS address immediately before opening a socket.
+
+---
+
 ## 9. Repository layout
 
 ```
 calma/
-  crates/calma-core/   config, host allowlist, AES-256-GCM crypto, error envelope
-  crates/calma-store/  SQLite (WAL) metadata store and the repository traits
-  crates/calma-auth/   argon2id hashing, sessions, CSRF origin guard, RBAC
-  crates/calma-api/    the HTTP API: routes, DTOs, middleware
-  crates/calma-cli/    the binary: serve / bootstrap-admin / backup, embedded SPA
-  web/                 the Vite + React SPA that is embedded into the binary
+  crates/calma-core/       config, query caps, host allowlist, AES-256-GCM crypto, error envelope
+  crates/calma-store/      SQLite (WAL) metadata store, discovered tables, and repository traits
+  crates/calma-auth/       argon2id hashing, sessions, CSRF origin guard, RBAC
+  crates/calma-connector/  PostgreSQL, ClickHouse, DataFusion engines, redaction, and SQL AST guard
+  crates/calma-api/        the HTTP API: routes, DTOs, middleware, multipart upload, query plane
+  crates/calma-cli/        the binary: serve / bootstrap-admin / backup, embedded SPA
+  web/                     the Vite + React SPA that is embedded into the binary
 ```
 
 The specs of the platform live in `../docs/superpowers/specs/`, the plan and
