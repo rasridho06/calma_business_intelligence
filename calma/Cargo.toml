@@ -59,3 +59,12 @@ sqlparser = { version = "0.63", features = ["visitor"] }
 testcontainers = "0.29"
 testcontainers-modules = { version = "0.16", features = ["postgres", "clickhouse"] }
 
+# Keep stack-trace line numbers for workspace crates while stripping heavy
+# DWARF debuginfo from third-party dependencies (e.g. DataFusion / Arrow) so
+# local `target/` stays compact and linking uses far less RAM.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
