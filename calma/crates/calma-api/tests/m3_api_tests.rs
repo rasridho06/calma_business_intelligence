@@ -658,6 +658,24 @@ async fn defaults_and_deletes_propagated_match_mode_and_cursor_type() {
         .await;
     assert_eq!(full_detail.status, StatusCode::OK, "{}", full_detail.text());
     assert_eq!(full_detail.json()["deletesPropagated"], json!(true));
+
+    // PATCH full_snapshot -> incremental (timestamp) without cursorLookbackSeconds defaults to 300.
+    let switched = app
+        .send(authed_json(
+            "PATCH",
+            &format!("/api/v1/sync-pipelines/{full_id}"),
+            &admin_cookie,
+            json!({
+                "mode": "incremental",
+                "cursorColumn": "updated_at",
+                "cursorType": "timestamp",
+            }),
+        ))
+        .await;
+    assert_eq!(switched.status, StatusCode::OK, "{}", switched.text());
+    assert_eq!(switched.json()["mode"], json!("incremental"));
+    assert_eq!(switched.json()["cursorLookbackSeconds"], json!(300));
+    assert_eq!(switched.json()["deletesPropagated"], json!(false));
 }
 
 #[tokio::test]

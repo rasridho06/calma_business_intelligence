@@ -415,6 +415,12 @@ pub async fn update_sync_pipeline(
             if let Some(ct) = explicit_cursor_type {
                 updated.cursor_type = Some(ct);
             }
+            if existing.mode == SyncMode::FullSnapshot
+                && updated.cursor_type == Some(CursorType::Timestamp)
+                && req.cursor_lookback_seconds.is_none()
+            {
+                updated.cursor_lookback_seconds = DEFAULT_TIMESTAMP_LOOKBACK_SECONDS;
+            }
         }
     } else {
         if let Some(cc) = explicit_cursor_col {
@@ -477,6 +483,15 @@ pub async fn update_sync_pipeline(
             check_target,
         )
         .await?;
+    }
+
+    if state
+        .store()
+        .has_active_sync_run(&id)
+        .await
+        .map_err(ApiFailure::from)?
+    {
+        return Err(sync_already_running(&id));
     }
 
     let ok = state
