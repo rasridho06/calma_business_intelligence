@@ -12,7 +12,9 @@ use calma_connector::{
     EngineContext, EngineError, EngineRegistry, IngestError,
 };
 use calma_core::{ApiError, ErrorCode};
-use calma_store::{ConnectorRecord, ConnectorRepo, DiscoveredColumn, DiscoveredTable, UserRole};
+use calma_store::{
+    ConnectorRecord, ConnectorRepo, DiscoveredColumn, DiscoveredTable, SyncRepo, UserRole,
+};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
@@ -404,6 +406,22 @@ pub async fn delete_connector(
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     require_role(auth.user.role, &[UserRole::Admin, UserRole::Editor])?;
+
+    let blocking_pipelines = state
+        .store()
+        .list_sync_pipelines_for_connector(&id)
+        .await
+        .map_err(ApiFailure::from)?;
+    if !blocking_pipelines.is_empty() {
+        return Err(ApiFailure::from(
+            ApiError::new(
+                409,
+                ErrorCode::Conflict,
+                "connector is still referenced by one or more sync pipelines",
+            )
+            .with_details(serde_json::json!({ "syncPipelineIds": blocking_pipelines })),
+        ));
+    }
 
     let deleted = state
         .store()

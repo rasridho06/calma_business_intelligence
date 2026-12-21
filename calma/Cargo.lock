@@ -823,6 +823,7 @@ dependencies = [
  "calma-connector",
  "calma-core",
  "calma-store",
+ "calma-sync",
  "chrono",
  "hex",
  "percent-encoding",

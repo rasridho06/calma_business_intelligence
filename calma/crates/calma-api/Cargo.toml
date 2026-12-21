@@ -19,6 +19,7 @@ calma-core = { workspace = true }
 calma-store = { workspace = true }
 calma-auth = { workspace = true }
 calma-connector = { workspace = true }
+calma-sync = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

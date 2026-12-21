@@ -973,11 +973,7 @@ async fn not_implemented_stub_answers_501_with_not_implemented_code() {
         .await;
     let cookie = app.login("ops@example.com", "StrongPass!2026").await;
 
-    for (method, path) in [
-        ("POST", "/api/v1/sync-pipelines"),
-        ("GET", "/api/v1/commits"),
-        ("POST", "/api/v1/commits"),
-    ] {
+    for (method, path) in [("GET", "/api/v1/commits"), ("POST", "/api/v1/commits")] {
         let response = app
             .send(with_origin(
                 with_cookie(json_request(method, path, serde_json::json!({})), &cookie),

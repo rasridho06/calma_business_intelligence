@@ -15,14 +15,6 @@ use crate::{ApiFailure, ApiResult};
 /// The roles that may use the M3–M4 write plane.
 const WRITE_ROLES: [UserRole; 2] = [UserRole::Admin, UserRole::Editor];
 
-/// `POST /api/v1/sync-pipelines` — implemented in M3.
-pub async fn sync_pipelines(auth: AuthUser) -> ApiResult<Response> {
-    require_role(auth.user.role, &WRITE_ROLES)?;
-    Ok(not_implemented(
-        "sync pipelines are implemented in Milestone M2/M3",
-    ))
-}
-
 /// `GET /api/v1/commits` — implemented in M4.
 pub async fn list_commits(auth: AuthUser) -> ApiResult<Response> {
     require_role(auth.user.role, &WRITE_ROLES)?;

@@ -6,6 +6,7 @@ pub mod dashboards;
 pub mod health;
 pub mod query;
 pub mod rbac_stubs;
+pub mod sync_pipelines;
 pub mod users;
 
 use axum::extract::DefaultBodyLimit;
@@ -93,7 +94,24 @@ pub fn build_api_router(state: AppState) -> Router {
         )
         .route("/v1/connectors/{id}/test", post(connectors::test_connector))
         .route("/v1/query/execute", post(query::execute_query))
-        .route("/v1/sync-pipelines", post(rbac_stubs::sync_pipelines))
+        .route(
+            "/v1/sync-pipelines",
+            get(sync_pipelines::list_sync_pipelines).post(sync_pipelines::create_sync_pipeline),
+        )
+        .route(
+            "/v1/sync-pipelines/{id}",
+            get(sync_pipelines::get_sync_pipeline)
+                .patch(sync_pipelines::update_sync_pipeline)
+                .delete(sync_pipelines::delete_sync_pipeline),
+        )
+        .route(
+            "/v1/sync-pipelines/{id}/run",
+            post(sync_pipelines::run_sync_pipeline),
+        )
+        .route(
+            "/v1/sync-pipelines/{id}/runs",
+            get(sync_pipelines::list_sync_runs),
+        )
         .route(
             "/v1/commits",
             get(rbac_stubs::list_commits).post(rbac_stubs::create_commit),
