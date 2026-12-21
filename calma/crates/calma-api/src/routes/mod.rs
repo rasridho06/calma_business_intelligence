@@ -7,6 +7,7 @@ pub mod health;
 pub mod rbac_stubs;
 pub mod users;
 
+use axum::extract::DefaultBodyLimit;
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
@@ -76,6 +77,14 @@ pub fn build_api_router(state: AppState) -> Router {
         .route(
             "/v1/connectors",
             get(connectors::list_connectors).post(connectors::create_connector),
+        )
+        .route(
+            "/v1/connectors/upload",
+            post(connectors::upload_connector_file).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/v1/connectors/{id}",
+            patch(connectors::update_connector).delete(connectors::delete_connector),
         )
         .route("/v1/query/execute", post(rbac_stubs::query_execute))
         .route("/v1/sync-pipelines", post(rbac_stubs::sync_pipelines))

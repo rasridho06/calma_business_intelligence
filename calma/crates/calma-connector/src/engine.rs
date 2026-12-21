@@ -23,6 +23,11 @@ pub struct EngineContext<'a> {
     /// The host allowlist of the server (`None` in development without an
     /// allowlist).
     pub allowlist: Option<&'a HostAllowlist>,
+    /// The tables registered for this connector in `data_source_tables`.
+    ///
+    /// Used by the `local_file` engine so only the connector's own registered
+    /// Parquet files are exposed to DataFusion (`FR-10a.2`).
+    pub tables: &'a [DiscoveredTable],
 }
 
 impl<'a> EngineContext<'a> {
@@ -36,7 +41,14 @@ impl<'a> EngineContext<'a> {
             connector,
             secret,
             allowlist,
+            tables: &[],
         }
+    }
+
+    /// Attach the connector's registered tables to this execution context.
+    pub fn with_tables(mut self, tables: &'a [DiscoveredTable]) -> Self {
+        self.tables = tables;
+        self
     }
 }
 

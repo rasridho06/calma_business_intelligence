@@ -25,6 +25,25 @@ impl EngineRegistry {
         Self::default()
     }
 
+    /// A registry preloaded with the three built-in Spec 01 engines
+    /// (`postgres`, `clickhouse`, `local_file`).
+    pub fn with_default_engines() -> Self {
+        let mut registry = Self::new();
+        registry.register(
+            "postgres",
+            Box::new(|| Box::new(crate::postgres::PostgresEngine::new())),
+        );
+        registry.register(
+            "clickhouse",
+            Box::new(|| Box::new(crate::clickhouse::ClickHouseEngine::new())),
+        );
+        registry.register(
+            "local_file",
+            Box::new(|| Box::new(crate::local_file::LocalFileEngine::new())),
+        );
+        registry
+    }
+
     /// Register the engine of a connector type.
     ///
     /// A later registration of the same type replaces the earlier one.

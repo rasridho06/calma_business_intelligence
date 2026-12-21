@@ -18,6 +18,7 @@ pub mod arrow_util;
 pub mod clickhouse;
 pub mod engine;
 pub mod error;
+pub mod local_file;
 pub mod postgres;
 pub mod redact;
 pub mod registry;
@@ -27,6 +28,10 @@ pub use allowlist::{ensure_host_allowed, every_address_allowed};
 pub use clickhouse::ClickHouseEngine;
 pub use engine::{ConnectorEngine, DiscoveredColumn, DiscoveredTable, EngineContext, QueryOutcome};
 pub use error::{EngineError, EngineResult};
+pub use local_file::{
+    detect_upload_format, materialize_uploaded_file, validate_table_name, IngestError,
+    LocalFileEngine, UploadFormat,
+};
 pub use postgres::PostgresEngine;
 pub use redact::{sanitize_error, sanitize_error_with_secret};
 pub use registry::{EngineFactory, EngineRegistry};

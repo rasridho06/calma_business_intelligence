@@ -244,7 +244,7 @@ pub fn unauthorized() -> ApiFailure {
 }
 
 /// Build a `400 VALIDATION_ERROR` failure.
-pub fn validation(message: &str) -> ApiFailure {
+pub fn validation(message: impl Into<String>) -> ApiFailure {
     ApiFailure::from(ApiError::new(400, ErrorCode::ValidationError, message))
 }
 

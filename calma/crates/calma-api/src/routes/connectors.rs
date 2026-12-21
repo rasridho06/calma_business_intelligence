@@ -1,11 +1,19 @@
-//! Connector routes: list and create connectors with encrypted secrets
-//! (`FR-3`, `FR-6`, `AC-2`).
+//! Connector routes: CRUD, encrypted secrets, streaming CSV/Parquet upload,
+//! real connection test/discovery, and admin table queryability toggle
+//! (`FR-3`, `FR-6`, `FR-7`, `FR-8`, `FR-10`, `AC-2`, `AC-5`, `AC-6`, `EC-4`).
 
-use axum::extract::State;
+use std::path::PathBuf;
+
+use axum::extract::{Multipart, Path, State};
 use axum::http::StatusCode;
 use axum::Json;
-use calma_store::{ConnectorRecord, ConnectorRepo, UserRole};
+use calma_connector::{
+    detect_upload_format, materialize_uploaded_file, validate_table_name, IngestError,
+};
+use calma_core::{ApiError, ErrorCode};
+use calma_store::{ConnectorRecord, ConnectorRepo, DiscoveredColumn, DiscoveredTable, UserRole};
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 use crate::middleware::{require_role, validation, AuthUser, ValidJson};
@@ -111,6 +119,44 @@ pub struct DiscoveredColumnDto {
     pub is_primary_key: bool,
 }
 
+impl From<&DiscoveredColumn> for DiscoveredColumnDto {
+    fn from(column: &DiscoveredColumn) -> Self {
+        Self {
+            name: column.name.clone(),
+            data_type: column.data_type.clone(),
+            nullable: column.nullable,
+            is_primary_key: column.is_primary_key,
+        }
+    }
+}
+
+impl From<&DiscoveredTable> for DiscoveredTableDto {
+    fn from(table: &DiscoveredTable) -> Self {
+        Self {
+            id: table.id.clone(),
+            schema_name: table.schema_name.clone(),
+            name: table.name.clone(),
+            table_type: table.table_type.clone(),
+            is_queryable: table.is_queryable,
+            row_count: table.row_count,
+            columns: table
+                .columns
+                .iter()
+                .map(DiscoveredColumnDto::from)
+                .collect(),
+        }
+    }
+}
+
+impl ConnectorDto {
+    /// Build a DTO attaching the connector's discovered tables.
+    pub fn with_tables(record: &ConnectorRecord, tables: &[DiscoveredTable]) -> Self {
+        let mut dto = Self::from(record);
+        dto.tables = tables.iter().map(DiscoveredTableDto::from).collect();
+        dto
+    }
+}
+
 impl From<&ConnectorRecord> for ConnectorDto {
     fn from(record: &ConnectorRecord) -> Self {
         Self {
@@ -136,7 +182,21 @@ impl From<&ConnectorRecord> for ConnectorDto {
     }
 }
 
-/// List all connectors (`admin` or `editor`).
+/// The body of `PATCH /api/v1/connectors/:id`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateConnectorRequest {
+    pub name: Option<String>,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub database: Option<String>,
+    pub schema: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub tls: Option<bool>,
+}
+
+/// List all connectors (`admin` or `editor`), including discovered tables.
 pub async fn list_connectors(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -148,7 +208,18 @@ pub async fn list_connectors(
         .list_connectors()
         .await
         .map_err(ApiFailure::from)?;
-    Ok(Json(connectors.iter().map(ConnectorDto::from).collect()))
+
+    let mut out = Vec::with_capacity(connectors.len());
+    for record in &connectors {
+        let tables = state
+            .store()
+            .list_discovered_tables(&record.id)
+            .await
+            .map_err(ApiFailure::from)?;
+        out.push(ConnectorDto::with_tables(record, &tables));
+    }
+
+    Ok(Json(out))
 }
 
 /// Create a connector (`admin` or `editor`).
@@ -232,6 +303,450 @@ pub async fn create_connector(
     .await?;
 
     Ok((StatusCode::CREATED, Json(ConnectorDto::from(&record))))
+}
+
+/// Update an existing connector (`admin` or `editor`, `FR-6`).
+pub async fn update_connector(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    body: ValidJson<UpdateConnectorRequest>,
+) -> ApiResult<Json<ConnectorDto>> {
+    require_role(auth.user.role, &[UserRole::Admin, UserRole::Editor])?;
+
+    let mut record = state
+        .store()
+        .get_connector(&id)
+        .await
+        .map_err(ApiFailure::from)?
+        .ok_or_else(|| {
+            ApiFailure::from(ApiError::new(
+                404,
+                ErrorCode::NotFound,
+                "connector not found",
+            ))
+        })?;
+
+    let body = body.0;
+    if let Some(name) = body.name {
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(validation("the connector name must not be empty"));
+        }
+        record.name = trimmed;
+    }
+    if let Some(host) = body.host {
+        ensure_host_allowed(
+            state.config(),
+            &host,
+            body.port
+                .or_else(|| record.port.and_then(|p| u16::try_from(p).ok())),
+        )
+        .await?;
+        record.host = Some(host);
+    }
+    if let Some(port) = body.port {
+        record.port = Some(i64::from(port));
+    }
+    if let Some(database) = body.database {
+        record.database_name = Some(database);
+    }
+    if let Some(schema) = body.schema {
+        record.schema_name = Some(schema);
+    }
+    if let Some(username) = body.username {
+        record.username = Some(username);
+    }
+    if let Some(tls) = body.tls {
+        record.tls = tls;
+    }
+    if let Some(password) = body.password.as_deref().filter(|value| !value.is_empty()) {
+        let secret = state
+            .cipher()
+            .encrypt(&record.id, password)
+            .map_err(ApiFailure::from)?;
+        record.password_ciphertext = Some(secret.ciphertext);
+        record.password_nonce = Some(secret.nonce.to_vec());
+        record.key_id = Some(secret.key_id);
+    }
+
+    record.updated_at = now_rfc3339();
+    state
+        .store()
+        .update_connector(&record)
+        .await
+        .map_err(ApiFailure::from)?;
+
+    crate::routes::auth::insert_audit(
+        &state,
+        Some(&auth.user.id),
+        "connector.update",
+        "connector",
+        Some(&record.id),
+        Some(serde_json::json!({ "type": record.connector_type })),
+    )
+    .await?;
+
+    let tables = state
+        .store()
+        .list_discovered_tables(&record.id)
+        .await
+        .map_err(ApiFailure::from)?;
+
+    Ok(Json(ConnectorDto::with_tables(&record, &tables)))
+}
+
+/// Delete a connector and clean up any materialized local Parquet files (`FR-6`).
+pub async fn delete_connector(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    require_role(auth.user.role, &[UserRole::Admin, UserRole::Editor])?;
+
+    let deleted = state
+        .store()
+        .delete_connector(&id)
+        .await
+        .map_err(ApiFailure::from)?;
+    if !deleted {
+        return Err(ApiFailure::from(ApiError::new(
+            404,
+            ErrorCode::NotFound,
+            "connector not found",
+        )));
+    }
+
+    let parquet_dir = state.config().data_dir.join("parquet").join(&id);
+    let _ = tokio::fs::remove_dir_all(&parquet_dir).await;
+
+    crate::routes::auth::insert_audit(
+        &state,
+        Some(&auth.user.id),
+        "connector.delete",
+        "connector",
+        Some(&id),
+        None,
+    )
+    .await?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Upload a CSV or Parquet file, infer its schema via DataFusion, materialize
+/// it to Parquet, and register it under a new or existing `local_file`
+/// connector (`FR-8`, `AC-6`, `EC-4`).
+pub async fn upload_connector_file(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    mut multipart: Multipart,
+) -> ApiResult<(StatusCode, Json<ConnectorDto>)> {
+    require_role(auth.user.role, &[UserRole::Admin, UserRole::Editor])?;
+
+    let uploads_dir = state.config().data_dir.join("uploads");
+    tokio::fs::create_dir_all(&uploads_dir).await.map_err(|e| {
+        ApiFailure::from(ApiError::new(
+            500,
+            ErrorCode::InternalError,
+            format!("failed to prepare uploads directory: {e}"),
+        ))
+    })?;
+
+    let max_bytes = state.config().max_upload_bytes;
+    let mut name: Option<String> = None;
+    let mut table_name: Option<String> = None;
+    let mut connector_id: Option<String> = None;
+    let mut staged_file: Option<(PathBuf, calma_connector::UploadFormat)> = None;
+
+    let parse_result: ApiResult<()> = async {
+        while let Some(mut field) = multipart
+            .next_field()
+            .await
+            .map_err(|e| validation(format!("invalid multipart form payload: {e}")))?
+        {
+            let field_name = field.name().unwrap_or_default().to_string();
+            match field_name.as_str() {
+                "name" => {
+                    let val = field
+                        .text()
+                        .await
+                        .map_err(|e| validation(format!("invalid name field: {e}")))?;
+                    let trimmed = val.trim().to_string();
+                    if !trimmed.is_empty() {
+                        name = Some(trimmed);
+                    }
+                }
+                "tableName" => {
+                    let val = field
+                        .text()
+                        .await
+                        .map_err(|e| validation(format!("invalid tableName field: {e}")))?;
+                    let trimmed = val.trim().to_string();
+                    if !trimmed.is_empty() {
+                        table_name = Some(trimmed);
+                    }
+                }
+                "connectorId" => {
+                    let val = field
+                        .text()
+                        .await
+                        .map_err(|e| validation(format!("invalid connectorId field: {e}")))?;
+                    let trimmed = val.trim().to_string();
+                    if !trimmed.is_empty() {
+                        connector_id = Some(trimmed);
+                    }
+                }
+                "file" => {
+                    if staged_file.is_some() {
+                        return Err(validation(
+                            "only one file field may be uploaded per request",
+                        ));
+                    }
+                    let format = detect_upload_format(field.file_name()).map_err(validation)?;
+
+                    // Server-generated UUID path: the client filename NEVER enters the path (`EC-4`).
+                    let staged_path =
+                        uploads_dir.join(format!("{}{}", Uuid::new_v4(), format.extension()));
+                    let mut out = tokio::fs::File::create(&staged_path).await.map_err(|e| {
+                        ApiFailure::from(ApiError::new(
+                            500,
+                            ErrorCode::InternalError,
+                            format!("failed to create temp upload file: {e}"),
+                        ))
+                    })?;
+
+                    let mut written: u64 = 0;
+                    let stream_res: ApiResult<()> =
+                        async {
+                            while let Some(chunk) = field.chunk().await.map_err(|e| {
+                                validation(format!("failed reading upload stream: {e}"))
+                            })? {
+                                written = written.saturating_add(chunk.len() as u64);
+                                if written > max_bytes {
+                                    return Err(ApiFailure::from(ApiError::new(
+                                        413,
+                                        ErrorCode::ByteLimitExceeded,
+                                        format!("uploaded file exceeds the {max_bytes}-byte limit"),
+                                    )));
+                                }
+                                out.write_all(&chunk).await.map_err(|e| {
+                                    ApiFailure::from(ApiError::new(
+                                        500,
+                                        ErrorCode::InternalError,
+                                        format!("failed writing temp upload file: {e}"),
+                                    ))
+                                })?;
+                            }
+                            out.flush().await.map_err(|e| {
+                                ApiFailure::from(ApiError::new(
+                                    500,
+                                    ErrorCode::InternalError,
+                                    format!("failed flushing temp upload file: {e}"),
+                                ))
+                            })?;
+                            Ok(())
+                        }
+                        .await;
+
+                    if let Err(err) = stream_res {
+                        drop(out);
+                        let _ = tokio::fs::remove_file(&staged_path).await;
+                        return Err(err);
+                    }
+                    staged_file = Some((staged_path, format));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = parse_result {
+        if let Some((path, _)) = staged_file {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+        return Err(err);
+    }
+
+    let Some((staged_path, format)) = staged_file else {
+        return Err(validation("the 'file' multipart field is required"));
+    };
+
+    let cleanup = |p: PathBuf| async move {
+        let _ = tokio::fs::remove_file(p).await;
+    };
+
+    let validated_table_name = match table_name.as_deref() {
+        Some(raw) => match validate_table_name(raw) {
+            Ok(valid) => valid,
+            Err(msg) => {
+                cleanup(staged_path).await;
+                return Err(validation(msg));
+            }
+        },
+        None => {
+            cleanup(staged_path).await;
+            return Err(validation("the 'tableName' field is required"));
+        }
+    };
+
+    // Resolve existing connector or prepare a new `local_file` connector.
+    let (mut record, is_new_connector) = match connector_id {
+        Some(existing_id) => {
+            let existing = state
+                .store()
+                .get_connector(&existing_id)
+                .await
+                .map_err(ApiFailure::from)?;
+            match existing {
+                Some(rec) if rec.connector_type == "local_file" => (rec, false),
+                Some(_) => {
+                    cleanup(staged_path).await;
+                    return Err(validation(
+                        "uploads can only be attached to a 'local_file' connector",
+                    ));
+                }
+                None => {
+                    cleanup(staged_path).await;
+                    return Err(ApiFailure::from(ApiError::new(
+                        404,
+                        ErrorCode::NotFound,
+                        "connector not found",
+                    )));
+                }
+            }
+        }
+        None => {
+            let Some(connector_name) = name else {
+                cleanup(staged_path).await;
+                return Err(validation(
+                    "the 'name' field is required when creating a new local_file connector",
+                ));
+            };
+            let now = now_rfc3339();
+            (
+                ConnectorRecord {
+                    id: Uuid::new_v4().to_string(),
+                    name: connector_name,
+                    connector_type: "local_file".to_string(),
+                    host: None,
+                    port: None,
+                    database_name: None,
+                    schema_name: Some("public".to_string()),
+                    username: None,
+                    password_ciphertext: None,
+                    password_nonce: None,
+                    key_id: None,
+                    tls: false,
+                    status: "connected".to_string(),
+                    last_error: None,
+                    last_tested_at: Some(now.clone()),
+                    created_by: auth.user.id.clone(),
+                    created_at: now.clone(),
+                    updated_at: now,
+                },
+                true,
+            )
+        }
+    };
+
+    let table_id = Uuid::new_v4().to_string();
+    let parquet_root = state.config().data_dir.join("parquet");
+    let materialized = materialize_uploaded_file(
+        &staged_path,
+        format,
+        &parquet_root,
+        &record.id,
+        &table_id,
+        &validated_table_name,
+    )
+    .await;
+
+    // Always delete the temporary staged upload file once materialization finishes.
+    cleanup(staged_path).await;
+
+    let new_table = materialized.map_err(|err| match err {
+        IngestError::InvalidFile(msg) => validation(msg),
+        IngestError::Storage(msg) => {
+            ApiFailure::from(ApiError::new(500, ErrorCode::InternalError, msg))
+        }
+    })?;
+
+    if is_new_connector {
+        if let Err(err) = state.store().create_connector(&record).await {
+            if let Some(p) = new_table.file_path.as_deref() {
+                let _ = tokio::fs::remove_file(p).await;
+            }
+            return Err(ApiFailure::from(err));
+        }
+    }
+
+    let mut tables = state
+        .store()
+        .list_discovered_tables(&record.id)
+        .await
+        .map_err(ApiFailure::from)?;
+
+    let mut replaced_path: Option<String> = None;
+    if let Some(existing) = tables
+        .iter_mut()
+        .find(|t| t.schema_name == new_table.schema_name && t.name == new_table.name)
+    {
+        replaced_path = existing.file_path.clone();
+        *existing = new_table.clone();
+    } else {
+        tables.push(new_table.clone());
+    }
+
+    state
+        .store()
+        .replace_discovered_tables(&record.id, &tables)
+        .await
+        .map_err(ApiFailure::from)?;
+
+    if let Some(old_path) = replaced_path {
+        if Some(old_path.as_str()) != new_table.file_path.as_deref() {
+            let _ = tokio::fs::remove_file(old_path).await;
+        }
+    }
+
+    if !is_new_connector {
+        let now = now_rfc3339();
+        record.status = "connected".to_string();
+        record.last_error = None;
+        record.last_tested_at = Some(now.clone());
+        record.updated_at = now;
+        state
+            .store()
+            .update_connector(&record)
+            .await
+            .map_err(ApiFailure::from)?;
+    }
+
+    crate::routes::auth::insert_audit(
+        &state,
+        Some(&auth.user.id),
+        "connector.upload",
+        "connector",
+        Some(&record.id),
+        Some(serde_json::json!({
+            "tableName": new_table.name,
+            "rowCount": new_table.row_count,
+        })),
+    )
+    .await?;
+
+    let persisted_tables = state
+        .store()
+        .list_discovered_tables(&record.id)
+        .await
+        .map_err(ApiFailure::from)?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(ConnectorDto::with_tables(&record, &persisted_tables)),
+    ))
 }
 
 /// Whether **every** resolved address of a host is allowed.
