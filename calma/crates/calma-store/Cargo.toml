@@ -10,6 +10,7 @@ calma-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

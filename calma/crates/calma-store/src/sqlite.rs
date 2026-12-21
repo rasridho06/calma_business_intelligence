@@ -9,10 +9,11 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row, Sqlite, SqlitePool};
 
 use crate::models::{
-    AuditEvent, ConnectorRecord, DiscoveredColumn, DiscoveredTable, PublishedDashboardSummary,
-    Session, User, UserRole,
+    AuditEvent, ConnectorRecord, CursorType, DiscoveredColumn, DiscoveredTable,
+    PublishedDashboardSummary, SchemaPolicy, Session, SyncMode, SyncPipeline, SyncRun,
+    SyncRunCompletion, SyncRunStatus, User, UserRole,
 };
-use crate::traits::{AuditRepo, ConnectorRepo, DashboardReadRepo, SessionRepo, UserRepo};
+use crate::traits::{AuditRepo, ConnectorRepo, DashboardReadRepo, SessionRepo, SyncRepo, UserRepo};
 
 /// Busy timeout applied to every connection (`FR-2`, `EC-8`).
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
@@ -687,5 +688,527 @@ impl DashboardReadRepo for SqliteStore {
             })
             .collect::<Result<Vec<PublishedDashboardSummary>, sqlx::Error>>()
             .map_err(db_error)
+    }
+}
+
+fn decode_api_err(err: ApiError) -> sqlx::Error {
+    sqlx::Error::Decode(Box::new(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        err.message,
+    )))
+}
+
+fn encode_string_list(values: &[String], field: &str) -> Result<String, ApiError> {
+    serde_json::to_string(values).map_err(|err| {
+        ApiError::new(
+            500,
+            ErrorCode::InternalError,
+            format!("failed to serialize {field}: {err}"),
+        )
+    })
+}
+
+fn sync_pipeline_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<SyncPipeline, sqlx::Error> {
+    let primary_key_json: String = row.try_get("primary_key_json")?;
+    let exclude_columns_json: String = row.try_get("exclude_columns_json")?;
+    let mode: String = row.try_get("mode")?;
+    let cursor_type: Option<String> = row.try_get("cursor_type")?;
+    let schema_policy: String = row.try_get("schema_policy")?;
+
+    Ok(SyncPipeline {
+        id: row.try_get("id")?,
+        name: row.try_get("name")?,
+        source_connector_id: row.try_get("source_connector_id")?,
+        source_schema: row.try_get("source_schema")?,
+        source_table: row.try_get("source_table")?,
+        target_connector_id: row.try_get("target_connector_id")?,
+        target_database: row.try_get("target_database")?,
+        target_table: row.try_get("target_table")?,
+        primary_key: serde_json::from_str(&primary_key_json)
+            .map_err(|err| sqlx::Error::Decode(Box::new(err)))?,
+        mode: mode.parse::<SyncMode>().map_err(decode_api_err)?,
+        cursor_column: row.try_get("cursor_column")?,
+        cursor_type: cursor_type
+            .map(|value| value.parse::<CursorType>().map_err(decode_api_err))
+            .transpose()?,
+        last_cursor_value: row.try_get("last_cursor_value")?,
+        schema_policy: schema_policy
+            .parse::<SchemaPolicy>()
+            .map_err(decode_api_err)?,
+        target_schema_snapshot_json: row.try_get("target_schema_snapshot_json")?,
+        batch_size: row.try_get("batch_size")?,
+        cursor_lookback_seconds: row.try_get("cursor_lookback_seconds")?,
+        cursor_safety_lag_seconds: row.try_get("cursor_safety_lag_seconds")?,
+        exclude_columns: serde_json::from_str(&exclude_columns_json)
+            .map_err(|err| sqlx::Error::Decode(Box::new(err)))?,
+        created_by: row.try_get("created_by")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+fn sync_run_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<SyncRun, sqlx::Error> {
+    let status: String = row.try_get("status")?;
+    Ok(SyncRun {
+        id: row.try_get("id")?,
+        pipeline_id: row.try_get("pipeline_id")?,
+        run_seq: row.try_get("run_seq")?,
+        status: status.parse::<SyncRunStatus>().map_err(decode_api_err)?,
+        rows_read: row.try_get("rows_read")?,
+        rows_written: row.try_get("rows_written")?,
+        bytes_written: row.try_get("bytes_written")?,
+        rows_skipped_null_cursor: row.try_get("rows_skipped_null_cursor")?,
+        worker_id: row.try_get("worker_id")?,
+        heartbeat_at: row.try_get("heartbeat_at")?,
+        cursor_before: row.try_get("cursor_before")?,
+        cursor_after: row.try_get("cursor_after")?,
+        error_summary: row.try_get("error_summary")?,
+        triggered_by: row.try_get("triggered_by")?,
+        started_at: row.try_get("started_at")?,
+        finished_at: row.try_get("finished_at")?,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+#[async_trait]
+impl SyncRepo for SqliteStore {
+    async fn create_sync_pipeline(&self, pipeline: &SyncPipeline) -> Result<(), ApiError> {
+        let primary_key_json = encode_string_list(&pipeline.primary_key, "primary_key")?;
+        let exclude_columns_json =
+            encode_string_list(&pipeline.exclude_columns, "exclude_columns")?;
+
+        sqlx::query(
+            "INSERT INTO sync_pipelines (
+                 id, name, source_connector_id, source_schema, source_table,
+                 target_connector_id, target_database, target_table, primary_key_json, mode,
+                 cursor_column, cursor_type, last_cursor_value, schema_policy,
+                 target_schema_snapshot_json, batch_size, cursor_lookback_seconds,
+                 cursor_safety_lag_seconds, exclude_columns_json, created_by, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&pipeline.id)
+        .bind(&pipeline.name)
+        .bind(&pipeline.source_connector_id)
+        .bind(&pipeline.source_schema)
+        .bind(&pipeline.source_table)
+        .bind(&pipeline.target_connector_id)
+        .bind(&pipeline.target_database)
+        .bind(&pipeline.target_table)
+        .bind(primary_key_json)
+        .bind(pipeline.mode.as_str())
+        .bind(&pipeline.cursor_column)
+        .bind(pipeline.cursor_type.map(|t| t.as_str()))
+        .bind(&pipeline.last_cursor_value)
+        .bind(pipeline.schema_policy.as_str())
+        .bind(&pipeline.target_schema_snapshot_json)
+        .bind(pipeline.batch_size)
+        .bind(pipeline.cursor_lookback_seconds)
+        .bind(pipeline.cursor_safety_lag_seconds)
+        .bind(exclude_columns_json)
+        .bind(&pipeline.created_by)
+        .bind(&pipeline.created_at)
+        .bind(&pipeline.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(db_error)?;
+
+        Ok(())
+    }
+
+    async fn get_sync_pipeline(&self, id: &str) -> Result<Option<SyncPipeline>, ApiError> {
+        let row = sqlx::query(
+            "SELECT id, name, source_connector_id, source_schema, source_table,
+                    target_connector_id, target_database, target_table, primary_key_json, mode,
+                    cursor_column, cursor_type, last_cursor_value, schema_policy,
+                    target_schema_snapshot_json, batch_size, cursor_lookback_seconds,
+                    cursor_safety_lag_seconds, exclude_columns_json, created_by, created_at,
+                    updated_at
+             FROM sync_pipelines WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_error)?;
+
+        row.map(|row| sync_pipeline_from_row(&row).map_err(db_error))
+            .transpose()
+    }
+
+    async fn list_sync_pipelines(&self) -> Result<Vec<SyncPipeline>, ApiError> {
+        let rows = sqlx::query(
+            "SELECT id, name, source_connector_id, source_schema, source_table,
+                    target_connector_id, target_database, target_table, primary_key_json, mode,
+                    cursor_column, cursor_type, last_cursor_value, schema_policy,
+                    target_schema_snapshot_json, batch_size, cursor_lookback_seconds,
+                    cursor_safety_lag_seconds, exclude_columns_json, created_by, created_at,
+                    updated_at
+             FROM sync_pipelines ORDER BY created_at, id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)?;
+
+        rows.iter()
+            .map(|row| sync_pipeline_from_row(row).map_err(db_error))
+            .collect()
+    }
+
+    async fn list_sync_pipelines_for_connector(
+        &self,
+        connector_id: &str,
+    ) -> Result<Vec<String>, ApiError> {
+        sqlx::query_scalar::<_, String>(
+            "SELECT id FROM sync_pipelines
+             WHERE source_connector_id = ? OR target_connector_id = ?
+             ORDER BY created_at, id",
+        )
+        .bind(connector_id)
+        .bind(connector_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)
+    }
+
+    async fn update_sync_pipeline(&self, pipeline: &SyncPipeline) -> Result<bool, ApiError> {
+        let primary_key_json = encode_string_list(&pipeline.primary_key, "primary_key")?;
+        let exclude_columns_json =
+            encode_string_list(&pipeline.exclude_columns, "exclude_columns")?;
+
+        let result = sqlx::query(
+            "UPDATE sync_pipelines
+             SET name = ?, source_connector_id = ?, source_schema = ?, source_table = ?,
+                 target_connector_id = ?, target_database = ?, target_table = ?,
+                 primary_key_json = ?, mode = ?, cursor_column = ?, cursor_type = ?,
+                 last_cursor_value = ?, schema_policy = ?, target_schema_snapshot_json = ?,
+                 batch_size = ?, cursor_lookback_seconds = ?, cursor_safety_lag_seconds = ?,
+                 exclude_columns_json = ?, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(&pipeline.name)
+        .bind(&pipeline.source_connector_id)
+        .bind(&pipeline.source_schema)
+        .bind(&pipeline.source_table)
+        .bind(&pipeline.target_connector_id)
+        .bind(&pipeline.target_database)
+        .bind(&pipeline.target_table)
+        .bind(primary_key_json)
+        .bind(pipeline.mode.as_str())
+        .bind(&pipeline.cursor_column)
+        .bind(pipeline.cursor_type.map(|t| t.as_str()))
+        .bind(&pipeline.last_cursor_value)
+        .bind(pipeline.schema_policy.as_str())
+        .bind(&pipeline.target_schema_snapshot_json)
+        .bind(pipeline.batch_size)
+        .bind(pipeline.cursor_lookback_seconds)
+        .bind(pipeline.cursor_safety_lag_seconds)
+        .bind(exclude_columns_json)
+        .bind(&pipeline.updated_at)
+        .bind(&pipeline.id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_error)?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn delete_sync_pipeline(&self, id: &str) -> Result<bool, ApiError> {
+        let result = sqlx::query("DELETE FROM sync_pipelines WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_error)?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn enqueue_sync_run(
+        &self,
+        pipeline_id: &str,
+        triggered_by: &str,
+        now: &str,
+    ) -> Result<SyncRun, ApiError> {
+        // Acquire the write lock up front so concurrent enqueues serialize on
+        // busy_timeout rather than aborting during a deferred read->write upgrade.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_error)?;
+
+        let cursor_row = sqlx::query("SELECT last_cursor_value FROM sync_pipelines WHERE id = ?")
+            .bind(pipeline_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let Some(cursor_row) = cursor_row else {
+            return Err(ApiError::new(
+                404,
+                ErrorCode::NotFound,
+                format!("sync pipeline not found: {pipeline_id}"),
+            ));
+        };
+        let cursor_before: Option<String> =
+            cursor_row.try_get("last_cursor_value").map_err(db_error)?;
+
+        let next_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(run_seq), 0) + 1 FROM sync_runs WHERE pipeline_id = ?",
+        )
+        .bind(pipeline_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_error)?;
+
+        let run_id = uuid::Uuid::new_v4().to_string();
+        let row = sqlx::query(
+            "INSERT INTO sync_runs (
+                 id, pipeline_id, run_seq, status, rows_read, rows_written, bytes_written,
+                 rows_skipped_null_cursor, worker_id, heartbeat_at, cursor_before, cursor_after,
+                 error_summary, triggered_by, started_at, finished_at, created_at)
+             VALUES (?, ?, ?, 'queued', 0, 0, 0, 0, NULL, NULL, ?, NULL, NULL, ?, NULL, NULL, ?)
+             RETURNING id, pipeline_id, run_seq, status, rows_read, rows_written,
+                       bytes_written, rows_skipped_null_cursor, worker_id, heartbeat_at,
+                       cursor_before, cursor_after, error_summary, triggered_by, started_at,
+                       finished_at, created_at",
+        )
+        .bind(&run_id)
+        .bind(pipeline_id)
+        .bind(next_seq)
+        .bind(cursor_before)
+        .bind(triggered_by)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| match &err {
+            sqlx::Error::Database(db)
+                if db.is_unique_violation()
+                    && db.message().contains("sync_runs.pipeline_id")
+                    && !db.message().contains("run_seq") =>
+            {
+                ApiError::new(
+                    409,
+                    ErrorCode::SyncAlreadyRunning,
+                    format!("sync pipeline already has an active run: {pipeline_id}"),
+                )
+            }
+            _ => db_error(err),
+        })?;
+
+        let run = sync_run_from_row(&row).map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(run)
+    }
+
+    async fn claim_next_queued_run(
+        &self,
+        worker_id: &str,
+        now: &str,
+    ) -> Result<Option<SyncRun>, ApiError> {
+        let row = sqlx::query(
+            "UPDATE sync_runs
+             SET status = 'running', worker_id = ?, heartbeat_at = ?, started_at = ?
+             WHERE id = (
+                 SELECT id FROM sync_runs
+                 WHERE status = 'queued'
+                 ORDER BY created_at ASC, run_seq ASC, id ASC
+                 LIMIT 1
+             )
+             AND status = 'queued'
+             RETURNING id, pipeline_id, run_seq, status, rows_read, rows_written,
+                       bytes_written, rows_skipped_null_cursor, worker_id, heartbeat_at,
+                       cursor_before, cursor_after, error_summary, triggered_by, started_at,
+                       finished_at, created_at",
+        )
+        .bind(worker_id)
+        .bind(now)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_error)?;
+
+        row.map(|row| sync_run_from_row(&row).map_err(db_error))
+            .transpose()
+    }
+
+    async fn heartbeat_sync_run(
+        &self,
+        run_id: &str,
+        worker_id: &str,
+        now: &str,
+    ) -> Result<bool, ApiError> {
+        let result = sqlx::query(
+            "UPDATE sync_runs
+             SET heartbeat_at = ?
+             WHERE id = ? AND worker_id = ? AND status = 'running'",
+        )
+        .bind(now)
+        .bind(run_id)
+        .bind(worker_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_error)?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn reap_stale_runs(
+        &self,
+        stale_before: &str,
+        now: &str,
+    ) -> Result<Vec<String>, ApiError> {
+        sqlx::query_scalar::<_, String>(
+            "UPDATE sync_runs
+             SET status = 'failed', error_summary = 'WORKER_LOST', finished_at = ?
+             WHERE status = 'running' AND (heartbeat_at IS NULL OR heartbeat_at < ?)
+             RETURNING id",
+        )
+        .bind(now)
+        .bind(stale_before)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)
+    }
+
+    async fn complete_sync_run(&self, completion: &SyncRunCompletion) -> Result<(), ApiError> {
+        if !completion.status.is_terminal() {
+            return Err(ApiError::new(
+                400,
+                ErrorCode::ValidationError,
+                format!(
+                    "sync run completion status must be terminal, got {}",
+                    completion.status.as_str()
+                ),
+            ));
+        }
+
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_error)?;
+
+        let existing = sqlx::query("SELECT pipeline_id, status FROM sync_runs WHERE id = ?")
+            .bind(&completion.run_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let Some(existing) = existing else {
+            return Err(ApiError::new(
+                404,
+                ErrorCode::NotFound,
+                format!("sync run not found: {}", completion.run_id),
+            ));
+        };
+        let pipeline_id: String = existing.try_get("pipeline_id").map_err(db_error)?;
+        let status_raw: String = existing.try_get("status").map_err(db_error)?;
+        let existing_status = status_raw
+            .parse::<SyncRunStatus>()
+            .map_err(decode_api_err)
+            .map_err(db_error)?;
+        if existing_status.is_terminal() {
+            return Err(ApiError::new(
+                409,
+                ErrorCode::Conflict,
+                format!(
+                    "sync run {} is already in terminal state {}",
+                    completion.run_id,
+                    existing_status.as_str()
+                ),
+            ));
+        }
+
+        sqlx::query(
+            "UPDATE sync_runs
+             SET status = ?, rows_read = ?, rows_written = ?, bytes_written = ?,
+                 rows_skipped_null_cursor = ?, cursor_after = ?, error_summary = ?,
+                 finished_at = ?
+             WHERE id = ?",
+        )
+        .bind(completion.status.as_str())
+        .bind(completion.rows_read)
+        .bind(completion.rows_written)
+        .bind(completion.bytes_written)
+        .bind(completion.rows_skipped_null_cursor)
+        .bind(&completion.cursor_after)
+        .bind(&completion.error_summary)
+        .bind(&completion.finished_at)
+        .bind(&completion.run_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+
+        if completion.status == SyncRunStatus::Success {
+            sqlx::query(
+                "UPDATE sync_pipelines
+                 SET last_cursor_value = COALESCE(?, last_cursor_value),
+                     target_schema_snapshot_json = COALESCE(?, target_schema_snapshot_json),
+                     updated_at = ?
+                 WHERE id = ?",
+            )
+            .bind(&completion.cursor_after)
+            .bind(&completion.target_schema_snapshot_json)
+            .bind(&completion.finished_at)
+            .bind(&pipeline_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        }
+
+        tx.commit().await.map_err(db_error)
+    }
+
+    async fn get_sync_run(&self, run_id: &str) -> Result<Option<SyncRun>, ApiError> {
+        let row = sqlx::query(
+            "SELECT id, pipeline_id, run_seq, status, rows_read, rows_written,
+                    bytes_written, rows_skipped_null_cursor, worker_id, heartbeat_at,
+                    cursor_before, cursor_after, error_summary, triggered_by, started_at,
+                    finished_at, created_at
+             FROM sync_runs WHERE id = ?",
+        )
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_error)?;
+
+        row.map(|row| sync_run_from_row(&row).map_err(db_error))
+            .transpose()
+    }
+
+    async fn list_sync_runs(
+        &self,
+        pipeline_id: &str,
+        limit: i64,
+    ) -> Result<Vec<SyncRun>, ApiError> {
+        let rows = sqlx::query(
+            "SELECT id, pipeline_id, run_seq, status, rows_read, rows_written,
+                    bytes_written, rows_skipped_null_cursor, worker_id, heartbeat_at,
+                    cursor_before, cursor_after, error_summary, triggered_by, started_at,
+                    finished_at, created_at
+             FROM sync_runs
+             WHERE pipeline_id = ?
+             ORDER BY run_seq DESC
+             LIMIT ?",
+        )
+        .bind(pipeline_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)?;
+
+        rows.iter()
+            .map(|row| sync_run_from_row(row).map_err(db_error))
+            .collect()
+    }
+
+    async fn has_active_sync_run(&self, pipeline_id: &str) -> Result<bool, ApiError> {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(
+                 SELECT 1 FROM sync_runs
+                 WHERE pipeline_id = ? AND status IN ('queued', 'running')
+             )",
+        )
+        .bind(pipeline_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_error)
     }
 }

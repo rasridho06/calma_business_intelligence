@@ -160,3 +160,223 @@ pub struct DiscoveredTable {
     pub columns: Vec<DiscoveredColumn>,
     pub updated_at: String,
 }
+
+/// Sync execution mode stored in `sync_pipelines.mode` (`FR-12`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncMode {
+    FullSnapshot,
+    Incremental,
+}
+
+impl SyncMode {
+    /// Canonical snake_case representation stored in SQLite.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SyncMode::FullSnapshot => "full_snapshot",
+            SyncMode::Incremental => "incremental",
+        }
+    }
+}
+
+impl FromStr for SyncMode {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "full_snapshot" => Ok(SyncMode::FullSnapshot),
+            "incremental" => Ok(SyncMode::Incremental),
+            other => Err(ApiError::new(
+                400,
+                ErrorCode::ValidationError,
+                format!("unknown sync mode: {other:?}"),
+            )),
+        }
+    }
+}
+
+/// Cursor data kind stored in `sync_pipelines.cursor_type` (`FR-12`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorType {
+    Timestamp,
+    Int64,
+    Text,
+}
+
+impl CursorType {
+    /// Canonical snake_case representation stored in SQLite.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CursorType::Timestamp => "timestamp",
+            CursorType::Int64 => "int64",
+            CursorType::Text => "text",
+        }
+    }
+}
+
+impl FromStr for CursorType {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "timestamp" => Ok(CursorType::Timestamp),
+            "int64" => Ok(CursorType::Int64),
+            "text" => Ok(CursorType::Text),
+            other => Err(ApiError::new(
+                400,
+                ErrorCode::ValidationError,
+                format!("unknown cursor type: {other:?}"),
+            )),
+        }
+    }
+}
+
+/// Schema drift policy stored in `sync_pipelines.schema_policy` (`FR-13`, `AC-9`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SchemaPolicy {
+    AutoAddNullable,
+    PauseAndWarn,
+}
+
+impl SchemaPolicy {
+    /// Canonical snake_case representation stored in SQLite.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SchemaPolicy::AutoAddNullable => "auto_add_nullable",
+            SchemaPolicy::PauseAndWarn => "pause_and_warn",
+        }
+    }
+}
+
+impl FromStr for SchemaPolicy {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "auto_add_nullable" => Ok(SchemaPolicy::AutoAddNullable),
+            "pause_and_warn" => Ok(SchemaPolicy::PauseAndWarn),
+            other => Err(ApiError::new(
+                400,
+                ErrorCode::ValidationError,
+                format!("unknown schema policy: {other:?}"),
+            )),
+        }
+    }
+}
+
+/// Lifecycle state stored in `sync_runs.status` (`FR-12`, `FR-19`, `AC-9`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncRunStatus {
+    Queued,
+    Running,
+    Success,
+    Failed,
+    PausedSchemaDrift,
+}
+
+impl SyncRunStatus {
+    /// Canonical snake_case representation stored in SQLite.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SyncRunStatus::Queued => "queued",
+            SyncRunStatus::Running => "running",
+            SyncRunStatus::Success => "success",
+            SyncRunStatus::Failed => "failed",
+            SyncRunStatus::PausedSchemaDrift => "paused_schema_drift",
+        }
+    }
+
+    /// Returns `true` for terminal states (`success`, `failed`, `paused_schema_drift`).
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            SyncRunStatus::Success | SyncRunStatus::Failed | SyncRunStatus::PausedSchemaDrift
+        )
+    }
+}
+
+impl FromStr for SyncRunStatus {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "queued" => Ok(SyncRunStatus::Queued),
+            "running" => Ok(SyncRunStatus::Running),
+            "success" => Ok(SyncRunStatus::Success),
+            "failed" => Ok(SyncRunStatus::Failed),
+            "paused_schema_drift" => Ok(SyncRunStatus::PausedSchemaDrift),
+            other => Err(ApiError::new(
+                400,
+                ErrorCode::ValidationError,
+                format!("unknown sync run status: {other:?}"),
+            )),
+        }
+    }
+}
+
+/// A `sync_pipelines` row (`FR-11`–`FR-13`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncPipeline {
+    pub id: String,
+    pub name: String,
+    pub source_connector_id: String,
+    pub source_schema: String,
+    pub source_table: String,
+    pub target_connector_id: String,
+    pub target_database: String,
+    pub target_table: String,
+    pub primary_key: Vec<String>,
+    pub mode: SyncMode,
+    pub cursor_column: Option<String>,
+    pub cursor_type: Option<CursorType>,
+    pub last_cursor_value: Option<String>,
+    pub schema_policy: SchemaPolicy,
+    pub target_schema_snapshot_json: Option<String>,
+    pub batch_size: i64,
+    pub cursor_lookback_seconds: i64,
+    pub cursor_safety_lag_seconds: i64,
+    pub exclude_columns: Vec<String>,
+    pub created_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// A `sync_runs` row (`FR-12`, `FR-19`, `EC-10`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncRun {
+    pub id: String,
+    pub pipeline_id: String,
+    pub run_seq: i64,
+    pub status: SyncRunStatus,
+    pub rows_read: i64,
+    pub rows_written: i64,
+    pub bytes_written: i64,
+    pub rows_skipped_null_cursor: i64,
+    pub worker_id: Option<String>,
+    pub heartbeat_at: Option<String>,
+    pub cursor_before: Option<String>,
+    pub cursor_after: Option<String>,
+    pub error_summary: Option<String>,
+    pub triggered_by: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub created_at: String,
+}
+
+/// Terminal outcome recorded by `SyncRepo::complete_sync_run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncRunCompletion {
+    pub run_id: String,
+    pub status: SyncRunStatus,
+    pub rows_read: i64,
+    pub rows_written: i64,
+    pub bytes_written: i64,
+    pub rows_skipped_null_cursor: i64,
+    pub cursor_after: Option<String>,
+    pub error_summary: Option<String>,
+    pub target_schema_snapshot_json: Option<String>,
+    pub finished_at: String,
+}

@@ -8,7 +8,8 @@ use async_trait::async_trait;
 use calma_core::ApiError;
 
 use crate::models::{
-    AuditEvent, ConnectorRecord, DiscoveredTable, PublishedDashboardSummary, Session, User,
+    AuditEvent, ConnectorRecord, DiscoveredTable, PublishedDashboardSummary, Session, SyncPipeline,
+    SyncRun, SyncRunCompletion, User,
 };
 
 /// CRUD access to the `users` table.
@@ -117,4 +118,86 @@ pub trait ConnectorRepo {
 pub trait DashboardReadRepo {
     /// Lists dashboards that carry a non-null `published_commit_id`.
     async fn list_published_dashboards(&self) -> Result<Vec<PublishedDashboardSummary>, ApiError>;
+}
+
+/// Access to `sync_pipelines` and the `sync_runs` job queue (`FR-11`–`FR-13`,
+/// `FR-19`, `EC-10`).
+#[async_trait]
+pub trait SyncRepo {
+    /// Inserts a new sync pipeline. Fails with `ErrorCode::Conflict` on a
+    /// duplicate id or name.
+    async fn create_sync_pipeline(&self, pipeline: &SyncPipeline) -> Result<(), ApiError>;
+
+    /// Looks a sync pipeline up by primary key.
+    async fn get_sync_pipeline(&self, id: &str) -> Result<Option<SyncPipeline>, ApiError>;
+
+    /// Lists all sync pipelines ordered by creation time and id.
+    async fn list_sync_pipelines(&self) -> Result<Vec<SyncPipeline>, ApiError>;
+
+    /// Returns the IDs of all pipelines referencing `connector_id` as either
+    /// source or target connector (`FR-6`).
+    async fn list_sync_pipelines_for_connector(
+        &self,
+        connector_id: &str,
+    ) -> Result<Vec<String>, ApiError>;
+
+    /// Updates an existing sync pipeline row. Returns `false` when no such
+    /// pipeline exists.
+    async fn update_sync_pipeline(&self, pipeline: &SyncPipeline) -> Result<bool, ApiError>;
+
+    /// Deletes a sync pipeline; its runs cascade away via the foreign key.
+    /// Returns `false` when no such pipeline exists.
+    async fn delete_sync_pipeline(&self, id: &str) -> Result<bool, ApiError>;
+
+    /// Enqueues a new `queued` sync run, snapshotting the pipeline's current
+    /// `last_cursor_value` into `cursor_before` and allocating the next
+    /// monotonic `run_seq`. Fails with `ErrorCode::SyncAlreadyRunning` (`409`)
+    /// when an active (`queued` or `running`) run already exists for the
+    /// pipeline.
+    async fn enqueue_sync_run(
+        &self,
+        pipeline_id: &str,
+        triggered_by: &str,
+        now: &str,
+    ) -> Result<SyncRun, ApiError>;
+
+    /// Atomically claims the oldest `queued` run for `worker_id`, setting
+    /// `status = 'running'`, `started_at = now`, and `heartbeat_at = now`.
+    async fn claim_next_queued_run(
+        &self,
+        worker_id: &str,
+        now: &str,
+    ) -> Result<Option<SyncRun>, ApiError>;
+
+    /// Renews the lease heartbeat for a `running` run owned by `worker_id`.
+    /// Returns `false` when the run is missing, no longer `running`, or owned
+    /// by another worker.
+    async fn heartbeat_sync_run(
+        &self,
+        run_id: &str,
+        worker_id: &str,
+        now: &str,
+    ) -> Result<bool, ApiError>;
+
+    /// Marks `running` runs whose `heartbeat_at` is `NULL` or older than
+    /// `stale_before` as `failed` with `error_summary = 'WORKER_LOST'`,
+    /// returning the reaped run IDs. Leaves `sync_pipelines.last_cursor_value`
+    /// untouched.
+    async fn reap_stale_runs(&self, stale_before: &str, now: &str)
+        -> Result<Vec<String>, ApiError>;
+
+    /// Records a terminal outcome for a non-terminal run. Advances
+    /// `sync_pipelines.last_cursor_value` and `target_schema_snapshot_json`
+    /// via `COALESCE` ONLY when `completion.status == SyncRunStatus::Success`.
+    async fn complete_sync_run(&self, completion: &SyncRunCompletion) -> Result<(), ApiError>;
+
+    /// Looks a sync run up by primary key.
+    async fn get_sync_run(&self, run_id: &str) -> Result<Option<SyncRun>, ApiError>;
+
+    /// Lists recent sync runs for a pipeline, newest first (`run_seq DESC`).
+    async fn list_sync_runs(&self, pipeline_id: &str, limit: i64)
+        -> Result<Vec<SyncRun>, ApiError>;
+
+    /// Returns `true` when the pipeline has a `queued` or `running` run.
+    async fn has_active_sync_run(&self, pipeline_id: &str) -> Result<bool, ApiError>;
 }

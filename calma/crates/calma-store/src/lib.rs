@@ -6,8 +6,9 @@ pub mod sqlite;
 pub mod traits;
 
 pub use models::{
-    AuditEvent, ConnectorRecord, DiscoveredColumn, DiscoveredTable, PublishedDashboardSummary,
-    Session, User, UserRole,
+    AuditEvent, ConnectorRecord, CursorType, DiscoveredColumn, DiscoveredTable,
+    PublishedDashboardSummary, SchemaPolicy, Session, SyncMode, SyncPipeline, SyncRun,
+    SyncRunCompletion, SyncRunStatus, User, UserRole,
 };
 pub use sqlite::SqliteStore;
-pub use traits::{AuditRepo, ConnectorRepo, DashboardReadRepo, SessionRepo, UserRepo};
+pub use traits::{AuditRepo, ConnectorRepo, DashboardReadRepo, SessionRepo, SyncRepo, UserRepo};
