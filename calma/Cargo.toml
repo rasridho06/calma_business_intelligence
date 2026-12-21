@@ -7,6 +7,7 @@ members = [
   "crates/calma-api",
   "crates/calma-cli",
   "crates/calma-connector",
+  "crates/calma-sync",
 ]
 
 [workspace.package]
@@ -20,6 +21,7 @@ calma-store = { path = "crates/calma-store" }
 calma-auth = { path = "crates/calma-auth" }
 calma-api = { path = "crates/calma-api" }
 calma-connector = { path = "crates/calma-connector" }
+calma-sync = { path = "crates/calma-sync" }
 
 axum = { version = "0.8", features = ["multipart"] }
 tokio = { version = "1", features = ["full"] }
