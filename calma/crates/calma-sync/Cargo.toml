@@ -6,9 +6,11 @@ license.workspace = true
 description = "Calma native Arrow streaming sync engine (PostgreSQL to ClickHouse, Calma Spec 01, Milestone M3)."
 
 [dependencies]
+calma-connector = { workspace = true }
 calma-core = { workspace = true }
 calma-store = { workspace = true }
 
 arrow = { workspace = true }
+reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

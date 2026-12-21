@@ -938,8 +938,10 @@ name = "calma-sync"
 version = "0.1.0"
 dependencies = [
  "arrow",
+ "calma-connector",
  "calma-core",
  "calma-store",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
 ]
