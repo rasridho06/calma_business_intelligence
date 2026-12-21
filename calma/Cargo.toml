@@ -59,4 +59,6 @@ arrow = "60"
 parquet = "60"
 datafusion = "56"
 sqlparser = { version = "0.63", features = ["visitor"] }
+testcontainers = "0.29"
+testcontainers-modules = { version = "0.16", features = ["postgres", "clickhouse"] }
 

@@ -30,25 +30,11 @@ jobs:
           print("Verified calma/ci/versions.toml:", images)
           PY
 
-      - name: Validate approved spec markdown
+      - name: Validate approved spec markdown (strict >= 80)
         run: |
-          python3 - <<'PY'
-          import os, pathlib, subprocess, sys
-
-          spec_path = pathlib.Path("docs/superpowers/specs/2026-12-19-calma-spec-01-foundation-vertical-slice-v2.md")
-          assert spec_path.is_file(), f"missing spec: {spec_path}"
-          validator = os.environ.get(
-              "SPEC_VALIDATOR_PATH",
-              os.path.expanduser("~/.gemini/config/skills/spec-driven-workflow/scripts/spec_validator.py"),
-          )
-          if pathlib.Path(validator).is_file():
-              subprocess.run([sys.executable, validator, "--file", str(spec_path), "--strict"], check=True)
-          else:
-              text = spec_path.read_text(encoding="utf-8")
-              for marker in ("## Functional Requirements", "## Non-Functional Requirements", "## Acceptance Criteria"):
-                  assert marker in text, f"spec missing section: {marker}"
-              print("spec_validator.py not present on runner; basic spec structure check passed.")
-          PY
+          python3 scripts/spec_validator.py \
+            --file docs/superpowers/specs/2026-12-19-calma-spec-01-foundation-vertical-slice-v2.md \
+            --strict
 
   web-build:
     name: Web Typecheck & Build
@@ -110,3 +96,28 @@ jobs:
 
       - name: Security audit (NFR-7)
         run: cargo audit
+
+  container-tests:
+    name: Real-Container AC Tests (Postgres 16 & ClickHouse 24.8)
+    needs: [spec-validate, web-build]
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: calma
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download web dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: calma-web-dist
+          path: calma/web/dist
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: calma
+
+      - name: Run real-container M2 AC-5/AC-7/AC-13 tests
+        run: cargo test -p calma-connector --test m2_connector_tests -- --ignored --nocapture
