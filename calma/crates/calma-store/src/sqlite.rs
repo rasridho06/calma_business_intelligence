@@ -1055,10 +1055,17 @@ impl SyncRepo for SqliteStore {
         stale_before: &str,
         now: &str,
     ) -> Result<Vec<String>, ApiError> {
+        // Parse RFC 3339 timestamps instead of comparing raw TEXT so mixed
+        // fractional-second formats (e.g. `.500Z` vs `Z`, where '.' < 'Z')
+        // never falsely reap a healthy run.
         sqlx::query_scalar::<_, String>(
             "UPDATE sync_runs
              SET status = 'failed', error_summary = 'WORKER_LOST', finished_at = ?
-             WHERE status = 'running' AND (heartbeat_at IS NULL OR heartbeat_at < ?)
+             WHERE status = 'running'
+               AND (
+                   heartbeat_at IS NULL
+                   OR unixepoch(heartbeat_at, 'subsec') < unixepoch(?, 'subsec')
+               )
              RETURNING id",
         )
         .bind(now)

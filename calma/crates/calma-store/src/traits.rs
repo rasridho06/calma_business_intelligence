@@ -122,6 +122,10 @@ pub trait DashboardReadRepo {
 
 /// Access to `sync_pipelines` and the `sync_runs` job queue (`FR-11`–`FR-13`,
 /// `FR-19`, `EC-10`).
+///
+/// Timestamp parameters (`now`, `stale_before`) should be formatted uniformly
+/// as RFC 3339 UTC with millisecond precision (`chrono::SecondsFormat::Millis`,
+/// `use_z = true`, e.g. `YYYY-MM-DDTHH:MM:SS.sssZ`).
 #[async_trait]
 pub trait SyncRepo {
     /// Inserts a new sync pipeline. Fails with `ErrorCode::Conflict` on a

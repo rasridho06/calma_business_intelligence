@@ -445,6 +445,83 @@ async fn reap_stale_runs_marks_worker_lost_preserves_cursor_and_releases_active_
 }
 
 #[tokio::test]
+async fn reap_stale_runs_handles_mixed_rfc3339_precision_and_null_heartbeat() {
+    let dir = TempDir::new().unwrap();
+    let store = setup_store(&dir).await;
+
+    let pipe_frac = sample_pipeline("pipe-frac", "frac-sync", "conn-pg", "conn-ch");
+    let pipe_null = sample_pipeline("pipe-null", "null-sync", "conn-pg", "conn-ch");
+    store.create_sync_pipeline(&pipe_frac).await.unwrap();
+    store.create_sync_pipeline(&pipe_null).await.unwrap();
+
+    // Healthy run whose heartbeat has `.500Z` must NOT be falsely reaped when
+    // stale_before omits fractional seconds (`'.'` < `'Z'` in ASCII).
+    store
+        .enqueue_sync_run("pipe-frac", "user-1", T0)
+        .await
+        .unwrap();
+    let run_frac = store
+        .claim_next_queued_run("worker-frac", "2026-12-21T00:01:00.500Z")
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Legacy/manual running row with NULL heartbeat_at MUST be reaped.
+    store
+        .enqueue_sync_run("pipe-null", "user-1", T0)
+        .await
+        .unwrap();
+    let run_null = store
+        .claim_next_queued_run("worker-null", T1)
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query("UPDATE sync_runs SET heartbeat_at = NULL WHERE id = ?")
+        .bind(&run_null.id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    let reaped = store
+        .reap_stale_runs("2026-12-21T00:01:00Z", T2)
+        .await
+        .unwrap();
+    assert_eq!(reaped, vec![run_null.id.clone()]);
+
+    let frac_after = store.get_sync_run(&run_frac.id).await.unwrap().unwrap();
+    assert_eq!(frac_after.status, SyncRunStatus::Running);
+    assert_eq!(frac_after.error_summary, None);
+
+    let null_after = store.get_sync_run(&run_null.id).await.unwrap().unwrap();
+    assert_eq!(null_after.status, SyncRunStatus::Failed);
+    assert_eq!(null_after.error_summary.as_deref(), Some("WORKER_LOST"));
+    assert_eq!(null_after.finished_at.as_deref(), Some(T2));
+
+    // Equal instant (`.000Z` vs `Z`) is not stale; 1ms earlier (`.999Z`) is stale.
+    assert!(store
+        .heartbeat_sync_run(&run_frac.id, "worker-frac", "2026-12-21T00:01:00.000Z")
+        .await
+        .unwrap());
+    assert!(store
+        .reap_stale_runs("2026-12-21T00:01:00Z", T2)
+        .await
+        .unwrap()
+        .is_empty());
+
+    assert!(store
+        .heartbeat_sync_run(&run_frac.id, "worker-frac", "2026-12-21T00:00:59.999Z")
+        .await
+        .unwrap());
+    let reaped_ms = store
+        .reap_stale_runs("2026-12-21T00:01:00Z", T3)
+        .await
+        .unwrap();
+    assert_eq!(reaped_ms, vec![run_frac.id.clone()]);
+
+    store.close().await;
+}
+
+#[tokio::test]
 async fn complete_sync_run_cursor_and_snapshot_semantics() {
     let dir = TempDir::new().unwrap();
     let store = setup_store(&dir).await;
