@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{header, HeaderValue, Request, StatusCode};
@@ -1053,6 +1054,155 @@ async fn api_paths_outside_v1_keep_the_json_error_envelope() {
             "{path} must use the error envelope: {}",
             response.text()
         );
+    }
+}
+
+#[tokio::test]
+async fn encoded_api_paths_keep_the_json_error_envelope() {
+    let app = TestApp::new().await;
+
+    // The percent-encoded and doubled variants of an API path address the
+    // API as well: they must not escape the JSON error envelope (Review
+    // Focus #5).
+    for path in [
+        "/api%2Fv1%2Fnope",
+        "/api%2fv1",
+        "//api/v1/nope",
+        "/api//v1//nope",
+    ] {
+        let response = app.send(empty_request("GET", path)).await;
+        assert_eq!(
+            response.status,
+            StatusCode::NOT_FOUND,
+            "{path} must answer 404: {}",
+            response.text()
+        );
+        assert_eq!(
+            response
+                .headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json"),
+            "{path} must be JSON: {}",
+            response.text()
+        );
+        assert_eq!(
+            response.json()["error"]["code"],
+            serde_json::json!("NOT_FOUND"),
+            "{path} must use the error envelope: {}",
+            response.text()
+        );
+    }
+}
+
+/// A failed login attempt, measured and with its answer.
+struct FailedLogin {
+    status: StatusCode,
+    body: serde_json::Value,
+    elapsed: Duration,
+}
+
+#[tokio::test]
+async fn a_failed_login_does_not_reveal_whether_the_account_exists() {
+    let app = TestApp::new().await;
+    let created = app
+        .bootstrap_admin("ops@example.com", "StrongPass!2026")
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED);
+
+    // A wrong password for an existing account.
+    let known = failed_login(&app, "ops@example.com", "WrongPass!2026").await;
+    // An unknown account.
+    let unknown = failed_login(&app, "ghost@example.com", "WrongPass!2026").await;
+
+    assert_eq!(known.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(unknown.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        known.body["error"]["code"],
+        serde_json::json!("UNAUTHORIZED")
+    );
+    assert_eq!(
+        unknown.body["error"]["code"],
+        serde_json::json!("UNAUTHORIZED"),
+        "an unknown account must answer exactly like a wrong password: {}",
+        unknown.body
+    );
+    assert_eq!(
+        known.body["error"]["message"], unknown.body["error"]["message"],
+        "the messages must be identical, otherwise the accounts can be enumerated"
+    );
+
+    // The unknown account must burn the same time as the real verification:
+    // an answer that is visibly faster reveals the non-existence of the
+    // account (Review Focus #1). The tolerance is generous, because the
+    // measurement is noisy — but it is far below the ~50x gap that the
+    // missing guard produced.
+    assert!(
+        unknown.elapsed * 2 >= known.elapsed,
+        "the answer for an unknown account must not be faster than the answer \
+         for an existing one (unknown: {:?}, known: {:?})",
+        unknown.elapsed,
+        known.elapsed
+    );
+}
+
+#[tokio::test]
+async fn a_disabled_account_answers_like_an_unknown_account() {
+    let app = TestApp::new().await;
+    let created = app
+        .bootstrap_admin("ops@example.com", "StrongPass!2026")
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED);
+
+    let cookie = app.login("ops@example.com", "StrongPass!2026").await;
+    let user = app
+        .create_user(&cookie, "editor@example.com", "editor")
+        .await;
+    assert_eq!(user.status, StatusCode::CREATED, "{}", user.text());
+    let user_id = user.json()["id"].as_str().expect("the user id").to_string();
+
+    let disabled = app
+        .patch_user(&cookie, &user_id, serde_json::json!({ "disabled": true }))
+        .await;
+    assert_eq!(disabled.status, StatusCode::OK, "{}", disabled.text());
+
+    let disabled_login = failed_login(&app, "editor@example.com", "AnotherPass!2026").await;
+    let unknown_login = failed_login(&app, "ghost@example.com", "AnotherPass!2026").await;
+
+    assert_eq!(disabled_login.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        disabled_login.body["error"]["code"],
+        serde_json::json!("UNAUTHORIZED")
+    );
+    assert_eq!(
+        disabled_login.body["error"]["message"], unknown_login.body["error"]["message"],
+        "a disabled account must answer like an unknown account"
+    );
+    assert!(
+        disabled_login.elapsed * 2 >= unknown_login.elapsed,
+        "a disabled account must not answer faster than an unknown one \
+         (disabled: {:?}, unknown: {:?})",
+        disabled_login.elapsed,
+        unknown_login.elapsed
+    );
+}
+
+/// Send a login request with a wrong password and measure the answer.
+async fn failed_login(app: &TestApp, email: &str, password: &str) -> FailedLogin {
+    let started = Instant::now();
+    let response = app
+        .send(json_request(
+            "POST",
+            "/api/v1/auth/login",
+            serde_json::json!({ "email": email, "password": password }),
+        ))
+        .await;
+    let elapsed = started.elapsed();
+
+    FailedLogin {
+        status: response.status,
+        body: response.json(),
+        elapsed,
     }
 }
 

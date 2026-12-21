@@ -7,6 +7,7 @@
 //! `calma-auth`.
 
 pub mod middleware;
+pub mod path_guard;
 pub mod routes;
 pub mod state;
 
@@ -15,6 +16,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use calma_core::ApiError;
 
+pub use path_guard::is_api_path;
 pub use routes::build_api_router;
 pub use state::{hash_bootstrap_token, AppState};
 

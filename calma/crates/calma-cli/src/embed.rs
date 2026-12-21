@@ -24,7 +24,7 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{header, HeaderValue};
 use axum::response::{IntoResponse, Response};
-use calma_api::ApiFailure;
+use calma_api::{is_api_path, ApiFailure};
 use calma_core::{ApiError, ErrorCode};
 use rust_embed::{EmbeddedFile, RustEmbed};
 
@@ -33,7 +33,6 @@ use rust_embed::{EmbeddedFile, RustEmbed};
 /// The folder is relative to the crate root, i.e. `calma/web/dist`.
 #[derive(RustEmbed)]
 #[folder = "../../web/dist/"]
-#[allow(dead_code)]
 pub struct WebAssets;
 
 /// The SPA shell — the entry point of every client-side route.
@@ -91,8 +90,11 @@ fn request_id_of(request: &Request) -> String {
 /// Resolve a path against the embedded assets.
 fn serve_path(path: &str) -> Response {
     // An API path never escapes the JSON error envelope — even if it reaches
-    // this fallback (Review Focus #5).
-    if path == "/api" || path.starts_with("/api/") {
+    // this fallback (Review Focus #5). The prefix is recognized by the
+    // shared guard of the API crate, so that the encoded and doubled
+    // variants (`/api%2Fv1%2Fnope`, `//api/v1/nope`) cannot slip through
+    // and be answered with the SPA shell.
+    if is_api_path(path) {
         return not_found_response(&format!(
             "the requested API resource '{path}' does not exist"
         ));

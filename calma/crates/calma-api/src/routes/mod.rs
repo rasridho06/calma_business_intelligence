@@ -135,13 +135,16 @@ async fn method_not_allowed() -> Response {
 
 /// The fallback of the outer router.
 ///
-/// Every path that starts with `/api` answers with the JSON error envelope
+/// Every path that addresses the API answers with the JSON error envelope
 /// (`404 NOT_FOUND`), so that no API path can ever escape the envelope —
-/// not even `/api/` or `/api/v2/...` (Review Focus #5). Every other path
-/// keeps the default `404` answer; a later milestone replaces that branch
-/// with the SPA handler.
+/// not even `/api/`, `/api/v2/...` or an encoded variant such as
+/// `/api%2Fv1` (Review Focus #5). The prefix is recognized by
+/// [`crate::path_guard::is_api_path`], the single definition shared with the
+/// SPA fallback of the single binary. Every other path keeps the default
+/// `404` answer; a later milestone replaces that branch with the SPA
+/// handler.
 async fn outer_fallback(uri: Uri) -> Response {
-    if uri.path().starts_with("/api") {
+    if crate::path_guard::is_api_path(uri.path()) {
         return api_not_found().await;
     }
 

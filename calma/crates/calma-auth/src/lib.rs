@@ -9,7 +9,9 @@ pub mod rbac;
 pub mod session;
 
 pub use csrf::verify_csrf_origin;
-pub use password::{hash_password, verify_password};
+pub use password::{
+    burn_password_verification, hash_password, verify_password, DUMMY_PASSWORD_HASH,
+};
 pub use rate_limit::LoginRateLimiter;
 pub use rbac::require_role;
 pub use session::{generate_session_token, hash_session_token, IssuedToken, SESSION_COOKIE_NAME};

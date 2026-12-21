@@ -115,6 +115,35 @@ async fn ac_01_single_binary_startup_spa_backup_and_graceful_sigterm() {
         "an unknown API route must never serve the SPA shell"
     );
 
+    // -- the encoded and doubled variants of an API path are API as well --
+    for path in [
+        "/api%2Fv1%2Fnonexistent",
+        "/api%2fv1",
+        "//api/v1/nonexistent",
+        "/api//v1//nonexistent",
+    ] {
+        let response = client
+            .get(format!("http://127.0.0.1:{port}{path}"))
+            .send()
+            .await
+            .expect("GET an encoded API path");
+        assert_eq!(response.status(), 404, "{path} must answer 404");
+        let response_type = content_type(&response);
+        assert!(
+            response_type.contains("application/json"),
+            "{path} must answer with JSON, got '{response_type}'"
+        );
+        let response_body = response.text().await.expect("the error body");
+        assert!(
+            response_body.contains("NOT_FOUND"),
+            "{path} must use the NOT_FOUND error code, got '{response_body}'"
+        );
+        assert!(
+            !response_body.contains("<html"),
+            "{path} must never be answered with the SPA shell"
+        );
+    }
+
     // -- the embedded asset that the SPA references ------------------------
     let asset_url = embedded_asset_url();
     let asset = client

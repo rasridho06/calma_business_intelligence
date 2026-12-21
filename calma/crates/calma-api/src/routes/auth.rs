@@ -8,7 +8,10 @@ use axum::extract::{ConnectInfo, Extension, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use calma_auth::{generate_session_token, hash_password, normalize_email, verify_password};
+use calma_auth::{
+    burn_password_verification, generate_session_token, hash_password, normalize_email,
+    verify_password,
+};
 use calma_core::{ApiError, ErrorCode};
 use calma_store::{AuditEvent, AuditRepo, Session, SessionRepo, User, UserRepo, UserRole};
 use serde::Deserialize;
@@ -197,11 +200,18 @@ pub async fn login(
 
     let Some(user) = user else {
         state.rate_limiter().record_failure(&email, ip, now);
+        // The account does not exist: spend the same time as a real
+        // verification, so that the duration of the answer does not reveal
+        // which email addresses are registered (Review Focus #1).
+        burn_password_verification(&body.password);
         return Err(unauthorized());
     };
 
     if user.disabled {
-        // Same message as for an unknown account: no account enumeration.
+        // Same message, same duration and the same rate-limit bookkeeping
+        // as for an unknown account: no account enumeration (Review Focus #1).
+        state.rate_limiter().record_failure(&email, ip, now);
+        burn_password_verification(&body.password);
         return Err(unauthorized());
     }
 

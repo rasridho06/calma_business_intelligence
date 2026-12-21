@@ -19,6 +19,15 @@ const P_COST: u32 = 1;
 /// Length of the random salt in bytes.
 const SALT_LEN: usize = 16;
 
+/// A `argon2id` hash of a secret that was generated once and thrown away.
+///
+/// The plaintext of this hash is unknown to everybody — including the
+/// author of this file — so no password can ever match it. It carries the
+/// **same** parameters as a real password hash, which is what makes it
+/// usable as a timing equalizer (see [`burn_password_verification`]).
+pub const DUMMY_PASSWORD_HASH: &str =
+    "$argon2id$v=19$m=19456,t=2,p=1$Mc3tYWDquQj278IcUvFmog$RwhGDDPLM70soVz7RwfNzAf+K5QADyyR2ZkGBTvZFPU";
+
 /// Build the `argon2id` hasher with the mandated parameters.
 fn argon2_hasher() -> Result<Argon2<'static>, ApiError> {
     let params = Params::new(M_COST_KIB, T_COST, P_COST, None).map_err(|_| {
@@ -93,4 +102,20 @@ pub fn verify_password(password: &str, phc_hash: &str) -> bool {
     };
 
     argon2.verify_password(password.as_bytes(), &parsed).is_ok()
+}
+
+/// Spend the same amount of time as a real password verification.
+///
+/// The verification runs against [`DUMMY_PASSWORD_HASH`], whose plaintext
+/// nobody knows, so the result is always `false`. The caller uses it to give
+/// the *same* answer — and the same duration — for an unknown account, a
+/// disabled account and a wrong password, so that the response time cannot
+/// be used to enumerate the accounts (Review Focus #1).
+///
+/// The result is passed through `std::hint::black_box` so that the optimizer
+/// cannot remove the (side-effect free) `argon2id` computation and turn this
+/// guard into a no-op.
+pub fn burn_password_verification(password: &str) {
+    let verified = verify_password(password, DUMMY_PASSWORD_HASH);
+    let _ = std::hint::black_box(verified);
 }
