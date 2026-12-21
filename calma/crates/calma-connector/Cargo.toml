@@ -10,6 +10,7 @@ calma-core = { workspace = true }
 calma-store = { workspace = true }
 
 arrow = { workspace = true }
+async-trait = { workspace = true }
 datafusion = { workspace = true }
 parquet = { workspace = true }
 reqwest = { workspace = true }

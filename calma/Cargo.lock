@@ -659,6 +659,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "calma-auth",
+ "calma-connector",
  "calma-core",
  "calma-store",
  "chrono",
@@ -720,6 +721,7 @@ name = "calma-connector"
 version = "0.1.0"
 dependencies = [
  "arrow",
+ "async-trait",
  "calma-core",
  "calma-store",
  "datafusion",

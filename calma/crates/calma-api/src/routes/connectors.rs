@@ -1,12 +1,9 @@
 //! Connector routes: list and create connectors with encrypted secrets
 //! (`FR-3`, `FR-6`, `AC-2`).
 
-use std::net::IpAddr;
-
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
-use calma_core::{ApiError, ErrorCode};
 use calma_store::{ConnectorRecord, ConnectorRepo, UserRole};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -242,55 +239,21 @@ pub async fn create_connector(
 /// A host that resolves to an allowed *and* a forbidden address is rejected
 /// as well (DNS rebinding): the resolved address set must be non-empty and
 /// fully covered by the allowlist.
-pub fn every_address_allowed(allowlist: &calma_core::HostAllowlist, addresses: &[IpAddr]) -> bool {
-    !addresses.is_empty() && addresses.iter().all(|ip| allowlist.allows_ip(*ip))
-}
+///
+/// The definition lives in the connector crate, because the same check runs
+/// again at connect time, right before a socket is opened (`FR-6`).
+pub use calma_connector::every_address_allowed;
 
 /// Reject a connector whose host is not covered by the allowlist.
 ///
-/// When `CALMA_CONNECTOR_HOST_ALLOWLIST` is configured, the host is resolved
-/// and **every** resolved address must be allowed. A host that resolves to a
-/// single forbidden address — or to a mix of allowed and forbidden addresses
-/// — is rejected with `400 VALIDATION_ERROR`; it is never silently accepted
-/// (`FR-6`, `EC-13`).
+/// The check itself lives in the connector crate, which repeats it at
+/// connect time (`FR-6`, `EC-13`).
 async fn ensure_host_allowed(
     config: &calma_core::AppConfig,
     host: &str,
     port: Option<u16>,
 ) -> ApiResult<()> {
-    let Some(allowlist) = config.host_allowlist.as_ref() else {
-        return Ok(());
-    };
-
-    let host = host.trim();
-    if host.is_empty() {
-        return Err(validation("the connector host must not be empty"));
-    }
-
-    // An explicitly listed host name is accepted as it is.
-    if allowlist.allows_host(host) {
-        return Ok(());
-    }
-
-    let port = port.unwrap_or(5432);
-    let addresses = tokio::net::lookup_host((host, port)).await.map_err(|_| {
-        ApiFailure::from(ApiError::new(
-            400,
-            ErrorCode::ValidationError,
-            "the connector host could not be resolved",
-        ))
-    })?;
-
-    // Every resolved address must be allowed — a host that resolves to an
-    // allowed *and* a forbidden address is rejected as well (DNS rebinding).
-    let resolved: Vec<IpAddr> = addresses.map(|address| address.ip()).collect();
-    if !every_address_allowed(allowlist, &resolved) {
-        return Err(ApiFailure::from(ApiError::new(
-            400,
-            ErrorCode::ValidationError,
-            "the connector host is not allowed by CALMA_CONNECTOR_HOST_ALLOWLIST",
-        )));
-    }
-
-    Ok(())
+    calma_connector::ensure_host_allowed(config.host_allowlist.as_ref(), host, port)
+        .await
+        .map_err(|err| ApiFailure::from(err.into_api_error()))
 }

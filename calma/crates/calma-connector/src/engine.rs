@@ -1,0 +1,88 @@
+//! The connector engine: the trait every driver of the data plane implements.
+//!
+//! An engine knows **one** thing: how to talk to one kind of source system.
+//! It never sees HTTP, it never sees a request body, and it never writes to
+//! the metadata store — `calma-api` orchestrates that (`FR-6`, `FR-7`).
+
+use async_trait::async_trait;
+use calma_core::{HostAllowlist, QueryCaps, SecretString};
+use calma_store::ConnectorRecord;
+
+use crate::error::EngineResult;
+
+/// The context of one engine call.
+///
+/// The secret is **decrypted** before the engine is called and lives only in
+/// this struct; it is never written to a log, an error message or a response
+/// (`NFR-1`).
+pub struct EngineContext<'a> {
+    /// The connector the call belongs to.
+    pub connector: &'a ConnectorRecord,
+    /// The decrypted password (empty when the connector has no secret).
+    pub secret: SecretString,
+    /// The host allowlist of the server (`None` in development without an
+    /// allowlist).
+    pub allowlist: Option<&'a HostAllowlist>,
+}
+
+impl<'a> EngineContext<'a> {
+    /// Build a context for a connector.
+    pub fn new(
+        connector: &'a ConnectorRecord,
+        secret: SecretString,
+        allowlist: Option<&'a HostAllowlist>,
+    ) -> Self {
+        Self {
+            connector,
+            secret,
+            allowlist,
+        }
+    }
+}
+
+/// The outcome of a query.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct QueryOutcome {
+    /// The columns of the result: `(name, arrow type)`.
+    pub columns: Vec<(String, String)>,
+    /// The rows of the result.
+    pub rows: Vec<Vec<serde_json::Value>>,
+    /// The number of returned rows.
+    pub row_count: usize,
+    /// Whether the result was cut off by the row or byte cap.
+    pub truncated: bool,
+    /// The duration of the execution in milliseconds.
+    pub elapsed_ms: u64,
+}
+
+/// A driver of the data plane.
+#[async_trait]
+pub trait ConnectorEngine: Send + Sync {
+    /// The name of the connector type this engine serves.
+    fn connector_type(&self) -> &'static str;
+
+    /// Open a real connection, verify the credentials and discover the real
+    /// schemas, tables and columns of the source system (`FR-7`).
+    async fn discover(&self, ctx: &EngineContext<'_>) -> EngineResult<Vec<DiscoveredTable>>;
+
+    /// Execute a read-only statement and return its rows.
+    ///
+    /// The statement was already checked by the SQL guard; the engine still
+    /// enforces the read-only mode of the source system itself
+    /// (`FR-10a.3`).
+    async fn execute(
+        &self,
+        ctx: &EngineContext<'_>,
+        sql: &str,
+        caps: &QueryCaps,
+    ) -> EngineResult<QueryOutcome>;
+}
+
+/// The table of a source system, as the engine discovered it.
+///
+/// The type is the one of the metadata store, so the discovered tables can
+/// be persisted without a conversion (`FR-7`).
+pub type DiscoveredTable = calma_store::DiscoveredTable;
+
+/// The column of a source system, as the engine discovered it.
+pub type DiscoveredColumn = calma_store::DiscoveredColumn;
