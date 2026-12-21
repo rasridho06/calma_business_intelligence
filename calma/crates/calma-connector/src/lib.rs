@@ -14,6 +14,8 @@
 //! crate onto the single Calma error envelope.
 
 pub mod allowlist;
+pub mod arrow_util;
+pub mod clickhouse;
 pub mod engine;
 pub mod error;
 pub mod postgres;
@@ -22,6 +24,7 @@ pub mod registry;
 pub mod secret;
 
 pub use allowlist::{ensure_host_allowed, every_address_allowed};
+pub use clickhouse::ClickHouseEngine;
 pub use engine::{ConnectorEngine, DiscoveredColumn, DiscoveredTable, EngineContext, QueryOutcome};
 pub use error::{EngineError, EngineResult};
 pub use postgres::PostgresEngine;
