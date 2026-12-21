@@ -21,6 +21,7 @@ import type {
 } from "./api";
 import { ConnectorsPanel } from "./ConnectorsPanel";
 import { QueryConsole } from "./QueryConsole";
+import { SyncPipelinesPanel } from "./SyncPipelinesPanel";
 
 /** How often the health probe is refreshed (milliseconds). */
 const HEALTH_POLL_MS = 15_000;
@@ -416,7 +417,9 @@ export function App(): React.JSX.Element {
   const [showBootstrap, setShowBootstrap] = useState(false);
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [signOutError, setSignOutError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<"connectors" | "query" | "users">("connectors");
+  const [activeTab, setActiveTab] = useState<"connectors" | "query" | "pipelines" | "users">(
+    "connectors",
+  );
   const [connectors, setConnectors] = useState<ConnectorDto[]>([]);
   const [connectorsLoading, setConnectorsLoading] = useState(false);
   const [connectorsError, setConnectorsError] = useState<string | null>(null);
@@ -624,7 +627,7 @@ export function App(): React.JSX.Element {
               </p>
             </div>
             {canWrite && (
-              <nav aria-label="Workspace sections" className="flex items-center gap-2">
+              <nav aria-label="Workspace sections" className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={() => setActiveTab("connectors")}
@@ -646,6 +649,17 @@ export function App(): React.JSX.Element {
                   }`}
                 >
                   Query Console
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("pipelines")}
+                  className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
+                    activeTab === "pipelines"
+                      ? "bg-indigo-600 text-white"
+                      : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                  }`}
+                >
+                  Sync Pipelines
                 </button>
                 {user.role === "admin" && (
                   <button
@@ -675,6 +689,7 @@ export function App(): React.JSX.Element {
           />
         )}
         {canWrite && activeTab === "query" && <QueryConsole connectors={connectors} />}
+        {canWrite && activeTab === "pipelines" && <SyncPipelinesPanel connectors={connectors} />}
         {user.role === "admin" && activeTab === "users" && <UsersPanel user={user} />}
       </main>
     </div>

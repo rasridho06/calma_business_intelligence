@@ -139,6 +139,102 @@ export interface QueryExecuteResponse {
   elapsedMs: number;
 }
 
+/** Sync execution mode (`FR-12`). */
+export type SyncMode = "full_snapshot" | "incremental";
+
+/** Cursor column kind (`FR-12`). */
+export type CursorType = "timestamp" | "int64" | "text";
+
+/** Schema drift policy (`FR-13`, `AC-9`). */
+export type SchemaPolicy = "auto_add_nullable" | "pause_and_warn";
+
+/** Sync run lifecycle status (`FR-12`, `FR-19`, `AC-9`). */
+export type SyncRunStatus =
+  | "queued"
+  | "running"
+  | "success"
+  | "failed"
+  | "paused_schema_drift";
+
+/** Public representation of a sync pipeline (`SyncPipelineDto` in `sync_pipelines.rs`). */
+export interface SyncPipelineDto {
+  id: string;
+  name: string;
+  sourceConnectorId: string;
+  sourceSchema: string;
+  sourceTable: string;
+  targetConnectorId: string;
+  targetDatabase: string;
+  targetTable: string;
+  primaryKey: string[];
+  mode: SyncMode;
+  cursorColumn: string | null;
+  cursorType: CursorType | null;
+  lastCursorValue: string | null;
+  schemaPolicy: SchemaPolicy;
+  batchSize: number;
+  cursorLookbackSeconds: number;
+  cursorSafetyLagSeconds: number;
+  excludeColumns: string[];
+  deletesPropagated: boolean;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Column type mapping preview included in `GET /api/v1/sync-pipelines/:id`. */
+export interface SyncPipelineColumnPreviewDto {
+  name: string;
+  pgType: string;
+  clickhouseType: string;
+  nullable: boolean;
+  isUnconstrainedNumeric: boolean;
+}
+
+/** Detail response of `GET /api/v1/sync-pipelines/:id`. */
+export interface SyncPipelineDetailDto extends SyncPipelineDto {
+  columns: SyncPipelineColumnPreviewDto[];
+  warnings: string[];
+}
+
+/** Body of `POST /api/v1/sync-pipelines`. */
+export interface CreateSyncPipelinePayload {
+  name: string;
+  sourceConnectorId: string;
+  sourceSchema: string;
+  sourceTable: string;
+  targetConnectorId: string;
+  targetDatabase: string;
+  targetTable: string;
+  primaryKey: string[];
+  mode: SyncMode;
+  cursorColumn?: string | null | undefined;
+  cursorType?: CursorType | null | undefined;
+  schemaPolicy: SchemaPolicy;
+  batchSize?: number | undefined;
+  cursorLookbackSeconds?: number | undefined;
+  cursorSafetyLagSeconds?: number | undefined;
+  excludeColumns?: string[] | undefined;
+}
+
+/** Public representation of a sync run (`SyncRunDto` in `sync_pipelines.rs`). */
+export interface SyncRunDto {
+  id: string;
+  pipelineId: string;
+  status: SyncRunStatus;
+  rowsRead: number;
+  rowsWritten: number;
+  bytesWritten: number;
+  rowsSkippedNullCursor: number;
+  runSeq: number;
+  cursorBefore: string | null;
+  cursorAfter: string | null;
+  errorSummary: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  createdAt: string;
+}
+
 /**
  * A failed API call.
  *
@@ -389,5 +485,55 @@ export function executeQuery(payload: QueryExecuteRequest): Promise<QueryExecute
       body: JSON.stringify(payload),
     },
     timeoutMs,
+  );
+}
+
+/** `GET /api/v1/sync-pipelines` → all configured sync pipelines (`admin` / `editor`). */
+export function listSyncPipelines(): Promise<SyncPipelineDto[]> {
+  return request<SyncPipelineDto[]>("/sync-pipelines", { method: "GET" });
+}
+
+/** `POST /api/v1/sync-pipelines` → create a PostgreSQL → ClickHouse sync pipeline. */
+export function createSyncPipeline(
+  payload: CreateSyncPipelinePayload,
+): Promise<SyncPipelineDto> {
+  return request<SyncPipelineDto>("/sync-pipelines", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+/** `GET /api/v1/sync-pipelines/:id` → pipeline details, column preview, and warnings. */
+export function getSyncPipeline(id: string): Promise<SyncPipelineDetailDto> {
+  return request<SyncPipelineDetailDto>(
+    `/sync-pipelines/${encodeURIComponent(id)}`,
+    { method: "GET" },
+  );
+}
+
+/** `DELETE /api/v1/sync-pipelines/:id` → delete a sync pipeline with no active run. */
+export function deleteSyncPipeline(id: string): Promise<void> {
+  return request<void>(`/sync-pipelines/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+/** `POST /api/v1/sync-pipelines/:id/run` → enqueue a sync run (optionally wait). */
+export function triggerSyncRun(id: string, wait?: boolean): Promise<SyncRunDto> {
+  const qs = wait ? "?wait=true" : "";
+  return request<SyncRunDto>(
+    `/sync-pipelines/${encodeURIComponent(id)}/run${qs}`,
+    { method: "POST" },
+    wait ? LONG_REQUEST_TIMEOUT_MS : DEFAULT_REQUEST_TIMEOUT_MS,
+  );
+}
+
+/** `GET /api/v1/sync-pipelines/:id/runs` → run history for a sync pipeline. */
+export function listSyncRuns(id: string, limit?: number): Promise<SyncRunDto[]> {
+  const qs =
+    limit !== undefined ? `?limit=${encodeURIComponent(String(limit))}` : "";
+  return request<SyncRunDto[]>(
+    `/sync-pipelines/${encodeURIComponent(id)}/runs${qs}`,
+    { method: "GET" },
   );
 }

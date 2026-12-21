@@ -1,15 +1,16 @@
 # Calma
 
 Calma is the **single-binary control plane and query plane** of the Lentera BI
-platform (Spec 01, Milestones M1–M2). One executable serves the JSON API, the
+platform (Spec 01, Milestones M1–M3). One executable serves the JSON API, the
 embedded single-page application, the guarded read-only connector engines
-(PostgreSQL, ClickHouse, local CSV/Parquet via Apache DataFusion), and the
+(PostgreSQL, ClickHouse, local CSV/Parquet via Apache DataFusion), the native
+Apache Arrow streaming sync engine (`PostgreSQL → ClickHouse`), and the
 operational commands — there is no separate frontend server, no external
 service dependency and no runtime dependency on Node.js.
 
-This document is the operator/developer guide for Milestones M1–M2. Everything
+This document is the operator/developer guide for Milestones M1–M3. Everything
 below is checked against the source of this branch
-(`calma/crates/calma-{core,store,auth,connector,api,cli}`).
+(`calma/crates/calma-{core,store,auth,connector,sync,api,cli}`).
 
 ---
 
@@ -292,15 +293,102 @@ while `calma serve` is running and writing to the WAL.
 
 ---
 
+## 8b. Arrow Streaming Sync Engine & Worker (Milestone M3)
+
+Calma includes a native Rust Apache Arrow streaming sync engine (`calma-sync`)
+that replicates `PostgreSQL → ClickHouse` tables through the control-plane API
+(`/api/v1/sync-pipelines*`, `admin` and `editor` only; hidden from `viewer`).
+Metadata and run history live in SQLite migration `0002_m3_sync_engine.sql`
+(`sync_pipelines`, `sync_runs`), where a partial unique index
+(`WHERE status IN ('queued', 'running')`) enforces at most one active run per
+pipeline.
+
+### Sync modes & hard-delete limitation (`FR-11`, `FR-12`, `EC-14`)
+
+| Mode | Behaviour | `deletesPropagated` |
+|---|---|---|
+| `full_snapshot` | Reads source rows, writes to `<target>__calma_staging_<run_seq>`, and atomically swaps via `EXCHANGE TABLES`. Target ClickHouse database must use the `Atomic` engine (validated at pipeline creation). Mid-stream failures drop the staging table and leave the live target untouched. | `true` |
+| `incremental` | Re-reads from `cursor >= lastCursorValue - cursorLookbackSeconds` (default `300` s for `timestamp`, `0` otherwise), skips and counts `NULL` cursor rows in `rowsSkippedNullCursor`, and advances `lastCursorValue` only after ClickHouse acknowledges all writes and the run ends in `success` with at least one non-null cursor value (`EC-6`, `AC-9`). | `false` |
+
+> **Incremental hard-delete limitation (`FR-11`):** Hard deletes in the source
+> PostgreSQL table are **not** propagated in `incremental` mode. Run a
+> `full_snapshot` sync (or use future CDC) when source deletes must be
+> reflected in ClickHouse.
+
+Auto-created ClickHouse target tables use:
+
+```sql
+ENGINE = ReplacingMergeTree(_calma_version, _calma_is_deleted) ORDER BY (<primaryKey>)
+```
+
+where `_calma_version UInt64` stores the monotonic `sync_runs.run_seq` and
+`_calma_is_deleted UInt8` is written as `0` in Spec 01.
+
+### Type safety, schema drift & connector integrity (`FR-6`, `FR-11`, `FR-13`)
+
+* Unsupported PostgreSQL column types fail early at pipeline creation with
+  `400 VALIDATION_ERROR` listing the offending columns unless explicitly added
+  to `excludeColumns`.
+* `NUMERIC(p,s)` with `p <= 76` maps to `Decimal(p,s)`; unconstrained `NUMERIC`
+  maps to `String` and surfaces a warning in `GET /api/v1/sync-pipelines/:id`.
+* `schemaPolicy`:
+  * `auto_add_nullable` — automatically adds compatible nullable source columns.
+  * `pause_and_warn` — halts the run with status `paused_schema_drift` without
+    advancing `lastCursorValue`.
+* Identifiers (schemas, tables, primary keys, cursor column, excluded columns)
+  are strictly validated and quoted per dialect (`"..."` for PG, `` `...` ``
+  for ClickHouse).
+* Deleting a connector still referenced as `sourceConnectorId` or
+  `targetConnectorId` by any pipeline is blocked with `409 Conflict` listing
+  blocking pipeline IDs.
+
+### Worker roles & lease/heartbeat recovery (`FR-19`, `NFR-11`)
+
+* `calma serve --role all` (default) runs the HTTP API, embedded SPA, and
+  `SyncWorker` in one process.
+* `calma serve --role worker` runs `SyncWorker` alone (no HTTP port bound).
+* `calma serve --role api` serves only the HTTP API and SPA.
+
+`SyncWorker` (`calma/crates/calma-sync/src/worker.rs`) claims queued jobs
+atomically with conditional `UPDATE ... WHERE status = 'queued'`. Its default
+timings are:
+
+* **Poll interval:** `1 s`
+* **Heartbeat interval:** `10 s`
+* **Stale threshold:** `30 s` (`3 × 10 s`)
+
+A background reaper marks any `running` job whose `heartbeat_at` is older than
+the stale threshold as `failed` with `error_summary = 'WORKER_LOST'`, releasing
+the partial unique index so the next `POST /api/v1/sync-pipelines/:id/run`
+succeeds instead of remaining stuck on `409`. On `SIGTERM`/`SIGINT`, the worker
+drains within `CALMA_SHUTDOWN_TIMEOUT_SECS`.
+
+### Secrets, SSRF & memory bound (`NFR-1`, `NFR-3`, `NFR-10`, `EC-13`)
+
+* Credentials are decrypted only inside `calma-sync`, sent to ClickHouse
+  strictly via `X-ClickHouse-User` / `X-ClickHouse-Key` headers (never URLs),
+  and redacted before persisting `errorSummary`. HTTP redirects are disabled
+  and every resolved host address is checked against
+  `CALMA_CONNECTOR_HOST_ALLOWLIST`.
+* Sync streams bounded Arrow `RecordBatch` chunks (default `batchSize = 10000`
+  rows) designed to stay within `512 MiB` resident memory (`VmRSS`) above
+  baseline when syncing a 1,000,000-row PostgreSQL table (`NFR-3`, `NFR-10`).
+  Real-container verification lives in
+  `calma/crates/calma-sync/tests/m3_sync_tests.rs` (marked `#[ignore]` for
+  hosts without Docker and run in CI `container-tests`).
+
+---
+
 ## 9. Repository layout
 
 ```
 calma/
   crates/calma-core/       config, query caps, host allowlist, AES-256-GCM crypto, error envelope
-  crates/calma-store/      SQLite (WAL) metadata store, discovered tables, and repository traits
+  crates/calma-store/      SQLite (WAL) metadata store, discovered tables, sync metadata, traits
   crates/calma-auth/       argon2id hashing, sessions, CSRF origin guard, RBAC
   crates/calma-connector/  PostgreSQL, ClickHouse, DataFusion engines, redaction, and SQL AST guard
-  crates/calma-api/        the HTTP API: routes, DTOs, middleware, multipart upload, query plane
+  crates/calma-sync/       PostgreSQL -> Arrow -> ClickHouse sync engine, DDL/drift guard, SyncWorker
+  crates/calma-api/        the HTTP API: routes, DTOs, middleware, multipart upload, query & sync planes
   crates/calma-cli/        the binary: serve / bootstrap-admin / backup, embedded SPA
   web/                     the Vite + React SPA and Playwright E2E QA suite (`npm run test:e2e`)
 ```

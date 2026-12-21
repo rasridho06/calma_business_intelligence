@@ -400,4 +400,111 @@ test.describe.serial("Calma Spec 01 M1–M2 Browser E2E QA", () => {
 
     expect(pageErrors).toEqual([]);
   });
+
+  test("FR-11 & NFR-8: Sync Pipelines tab RBAC, hard-delete notice, and structured validation error", async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") {
+        consoleErrors.push(msg.text());
+      }
+    });
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    const viewerEmail = "qa-viewer@calma.local";
+    const viewerPassword = "QaViewerPass!2026";
+
+    await page.goto(server.baseUrl);
+    await page.getByLabel("Email").fill(adminEmail);
+    await page.getByLabel("Password").fill(adminPassword);
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await expect(page.getByRole("heading", { name: "Welcome, QA Admin" })).toBeVisible();
+
+    // Provision a viewer account using the admin's authenticated session.
+    const createViewerRes = await page.request.post(`${server.baseUrl}/api/v1/users`, {
+      headers: { Origin: server.baseUrl },
+      data: {
+        email: viewerEmail,
+        name: "QA Viewer",
+        password: viewerPassword,
+        role: "viewer",
+      },
+    });
+    expect(createViewerRes.status()).toBe(201);
+
+    // Admin sees Sync Pipelines tab, renders cleanly at 1280×720 with no overflow.
+    await expect(page.getByRole("button", { name: "Sync Pipelines" })).toBeVisible();
+    await page.getByRole("button", { name: "Sync Pipelines" }).click();
+    await expect(page.getByRole("heading", { name: "Create sync pipeline" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Sync pipelines (0)" })).toBeVisible();
+    await assertNoHorizontalOverflow(page);
+
+    // Incremental mode shows the explicit FR-11 hard-delete limitation notice.
+    const modeSelect = page.getByLabel("Mode");
+    await expect(modeSelect).toHaveValue("incremental");
+    const deleteNotice = page.getByRole("note");
+    await expect(deleteNotice).toContainText(/Hard deletes in the source/i);
+    await expect(deleteNotice).toContainText(/full_snapshot/i);
+
+    await modeSelect.selectOption("full_snapshot");
+    await expect(deleteNotice).toContainText(/EXCHANGE TABLES/i);
+    await modeSelect.selectOption("incremental");
+    await expect(deleteNotice).toContainText(/Hard deletes in the source/i);
+
+    // Submitting invalid pipeline input surfaces the structured error alert cleanly.
+    await page.getByLabel("Pipeline name").fill("Invalid Pipeline");
+    await page.getByLabel("Source PostgreSQL connector").fill("missing-pg");
+    await page.getByLabel("Source table").fill("orders; DROP TABLE x");
+    await page.getByLabel("Target ClickHouse connector").fill("missing-ch");
+    await page.getByLabel("Target table").fill("orders_copy");
+    await page.getByLabel("Primary key (comma-separated)").fill("id");
+    await page.getByLabel("Cursor column").fill("updated_at");
+    await page.getByRole("button", { name: "Create pipeline" }).click();
+
+    const alert = page.getByRole("alert");
+    await expect(alert).toBeVisible();
+    await expect(alert).toContainText("VALIDATION_ERROR");
+    await assertNoHorizontalOverflow(page);
+
+    // Editor sees Sync Pipelines tab and has zero horizontal overflow.
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await expect(page.getByRole("heading", { name: "Sign in to Calma" })).toBeVisible();
+
+    await page.getByLabel("Email").fill(editorEmail);
+    await page.getByLabel("Password").fill(editorPassword);
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await expect(page.getByRole("heading", { name: "Welcome, QA Editor" })).toBeVisible();
+
+    await expect(page.getByRole("button", { name: "Sync Pipelines" })).toBeVisible();
+    await page.getByRole("button", { name: "Sync Pipelines" }).click();
+    await expect(page.getByRole("heading", { name: "Create sync pipeline" })).toBeVisible();
+    await assertNoHorizontalOverflow(page);
+
+    // Viewer must NOT see Sync Pipelines (or other writer/admin workspace tabs).
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await expect(page.getByRole("heading", { name: "Sign in to Calma" })).toBeVisible();
+
+    await page.getByLabel("Email").fill(viewerEmail);
+    await page.getByLabel("Password").fill(viewerPassword);
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await expect(page.getByRole("heading", { name: "Welcome, QA Viewer" })).toBeVisible();
+
+    await expect(page.getByRole("button", { name: "Sync Pipelines" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Connectors" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Query Console" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Users" })).toHaveCount(0);
+    await assertNoHorizontalOverflow(page);
+
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await expect(page.getByRole("heading", { name: "Sign in to Calma" })).toBeVisible();
+
+    expect(pageErrors).toEqual([]);
+    // Ignore expected 400 console resource log from the intentional invalid-pipeline test.
+    const unexpectedConsoleErrors = consoleErrors.filter(
+      (e) => !e.includes("400") && !e.includes("401"),
+    );
+    expect(unexpectedConsoleErrors).toEqual([]);
+  });
 });
