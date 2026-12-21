@@ -90,13 +90,29 @@ function parseCommaList(raw: string): string[] {
     .filter((item) => item.length > 0);
 }
 
-function parseOptionalInt(raw: string): number | undefined {
+type ParsedOptionalInt =
+  | { ok: true; value: number | undefined }
+  | { ok: false; message: string };
+
+function parseOptionalInt(raw: string, fieldLabel: string): ParsedOptionalInt {
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
-    return undefined;
+    return { ok: true, value: undefined };
+  }
+  if (!/^-?\d+$/.test(trimmed)) {
+    return {
+      ok: false,
+      message: `${fieldLabel} must be an integer (got "${trimmed}").`,
+    };
   }
   const parsed = Number(trimmed);
-  return Number.isInteger(parsed) ? parsed : undefined;
+  if (!Number.isSafeInteger(parsed)) {
+    return {
+      ok: false,
+      message: `${fieldLabel} is outside the safe integer range.`,
+    };
+  }
+  return { ok: true, value: parsed };
 }
 
 export function SyncPipelinesPanel({
@@ -225,6 +241,36 @@ export function SyncPipelinesPanel({
     setCreateError(null);
     setActionNotice(null);
     setActionError(null);
+
+    const parsedBatchSize = parseOptionalInt(batchSize, "batchSize");
+    if (!parsedBatchSize.ok) {
+      setCreateError({ code: "VALIDATION_ERROR", message: parsedBatchSize.message });
+      return;
+    }
+
+    let lookbackValue: number | undefined = 0;
+    let safetyLagValue: number | undefined = 0;
+    if (mode === "incremental") {
+      const parsedLookback = parseOptionalInt(
+        cursorLookbackSeconds,
+        "cursorLookbackSeconds",
+      );
+      if (!parsedLookback.ok) {
+        setCreateError({ code: "VALIDATION_ERROR", message: parsedLookback.message });
+        return;
+      }
+      const parsedSafetyLag = parseOptionalInt(
+        cursorSafetyLagSeconds,
+        "cursorSafetyLagSeconds",
+      );
+      if (!parsedSafetyLag.ok) {
+        setCreateError({ code: "VALIDATION_ERROR", message: parsedSafetyLag.message });
+        return;
+      }
+      lookbackValue = parsedLookback.value;
+      safetyLagValue = parsedSafetyLag.value;
+    }
+
     setCreateBusy(true);
 
     const parsedExclude = parseCommaList(excludeColumns);
@@ -241,11 +287,9 @@ export function SyncPipelinesPanel({
       cursorColumn: mode === "incremental" ? cursorColumn.trim() || undefined : undefined,
       cursorType: mode === "incremental" ? cursorType : undefined,
       schemaPolicy,
-      batchSize: parseOptionalInt(batchSize),
-      cursorLookbackSeconds:
-        mode === "incremental" ? parseOptionalInt(cursorLookbackSeconds) : 0,
-      cursorSafetyLagSeconds:
-        mode === "incremental" ? parseOptionalInt(cursorSafetyLagSeconds) : 0,
+      batchSize: parsedBatchSize.value,
+      cursorLookbackSeconds: lookbackValue,
+      cursorSafetyLagSeconds: safetyLagValue,
       excludeColumns: parsedExclude.length > 0 ? parsedExclude : undefined,
     };
 

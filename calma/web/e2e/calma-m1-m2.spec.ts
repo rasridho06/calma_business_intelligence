@@ -406,11 +406,6 @@ test.describe.serial("Calma Spec 01 M1–M2 Browser E2E QA", () => {
   }) => {
     const consoleErrors: string[] = [];
     const pageErrors: string[] = [];
-    page.on("console", (msg) => {
-      if (msg.type() === "error") {
-        consoleErrors.push(msg.text());
-      }
-    });
     page.on("pageerror", (err) => pageErrors.push(err.message));
 
     const viewerEmail = "qa-viewer@calma.local";
@@ -421,6 +416,14 @@ test.describe.serial("Calma Spec 01 M1–M2 Browser E2E QA", () => {
     await page.getByLabel("Password").fill(adminPassword);
     await page.getByRole("button", { name: "Sign in" }).click();
     await expect(page.getByRole("heading", { name: "Welcome, QA Admin" })).toBeVisible();
+
+    // Start collecting console errors after initial unauthenticated `/auth/me`
+    // mount check so any unexpected 401/4xx/5xx error after login fails this test.
+    page.on("console", (msg) => {
+      if (msg.type() === "error") {
+        consoleErrors.push(msg.text());
+      }
+    });
 
     // Provision a viewer account using the admin's authenticated session.
     const createViewerRes = await page.request.post(`${server.baseUrl}/api/v1/users`, {
@@ -453,6 +456,15 @@ test.describe.serial("Calma Spec 01 M1–M2 Browser E2E QA", () => {
     await modeSelect.selectOption("incremental");
     await expect(deleteNotice).toContainText(/Hard deletes in the source/i);
 
+    // Non-integer numeric input must fail visibly instead of silently falling back to defaults.
+    await page.getByLabel("Batch size (rows)").fill("10.5");
+    await page.getByRole("button", { name: "Create pipeline" }).click();
+    const alert = page.getByRole("alert");
+    await expect(alert).toBeVisible();
+    await expect(alert).toContainText("VALIDATION_ERROR");
+    await expect(alert).toContainText(/batchSize must be an integer/i);
+    await page.getByLabel("Batch size (rows)").fill("10000");
+
     // Submitting invalid pipeline input surfaces the structured error alert cleanly.
     await page.getByLabel("Pipeline name").fill("Invalid Pipeline");
     await page.getByLabel("Source PostgreSQL connector").fill("missing-pg");
@@ -463,9 +475,9 @@ test.describe.serial("Calma Spec 01 M1–M2 Browser E2E QA", () => {
     await page.getByLabel("Cursor column").fill("updated_at");
     await page.getByRole("button", { name: "Create pipeline" }).click();
 
-    const alert = page.getByRole("alert");
     await expect(alert).toBeVisible();
     await expect(alert).toContainText("VALIDATION_ERROR");
+    await expect(alert).not.toContainText(/batchSize must be an integer/i);
     await assertNoHorizontalOverflow(page);
 
     // Editor sees Sync Pipelines tab and has zero horizontal overflow.
@@ -501,10 +513,10 @@ test.describe.serial("Calma Spec 01 M1–M2 Browser E2E QA", () => {
     await expect(page.getByRole("heading", { name: "Sign in to Calma" })).toBeVisible();
 
     expect(pageErrors).toEqual([]);
-    // Ignore expected 400 console resource log from the intentional invalid-pipeline test.
-    const unexpectedConsoleErrors = consoleErrors.filter(
-      (e) => !e.includes("400") && !e.includes("401"),
-    );
+    // Allow strictly the single expected HTTP 400 from the intentional invalid-pipeline submit.
+    const expected400s = consoleErrors.filter((e) => /\bstatus of 400\b/.test(e));
+    const unexpectedConsoleErrors = consoleErrors.filter((e) => !/\bstatus of 400\b/.test(e));
+    expect(expected400s).toHaveLength(1);
     expect(unexpectedConsoleErrors).toEqual([]);
   });
 });
