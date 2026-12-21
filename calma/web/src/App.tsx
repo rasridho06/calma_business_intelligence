@@ -5,12 +5,22 @@ import {
   ApiError,
   bootstrap,
   health,
+  listConnectors,
   listUsers,
   login,
   logout,
   me,
 } from "./api";
-import type { BootstrapPayload, HealthDto, UserDto, UserRole, UserRoleValue } from "./api";
+import type {
+  BootstrapPayload,
+  ConnectorDto,
+  HealthDto,
+  UserDto,
+  UserRole,
+  UserRoleValue,
+} from "./api";
+import { ConnectorsPanel } from "./ConnectorsPanel";
+import { QueryConsole } from "./QueryConsole";
 
 /** How often the health probe is refreshed (milliseconds). */
 const HEALTH_POLL_MS = 15_000;
@@ -394,6 +404,32 @@ export function App(): React.JSX.Element {
   const [showBootstrap, setShowBootstrap] = useState(false);
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [signOutError, setSignOutError] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<"connectors" | "query" | "users">("connectors");
+  const [connectors, setConnectors] = useState<ConnectorDto[]>([]);
+  const [connectorsLoading, setConnectorsLoading] = useState(false);
+  const [connectorsError, setConnectorsError] = useState<string | null>(null);
+
+  const canWrite = user !== null && (user.role === "admin" || user.role === "editor");
+
+  const refreshConnectors = useCallback(async () => {
+    setConnectorsLoading(true);
+    setConnectorsError(null);
+    try {
+      setConnectors(await listConnectors());
+    } catch (cause) {
+      setConnectorsError(errorMessage(cause));
+    } finally {
+      setConnectorsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (canWrite) {
+      void refreshConnectors();
+    } else {
+      setConnectors([]);
+    }
+  }, [canWrite, refreshConnectors]);
 
   const refreshHealth = useCallback(async () => {
     try {
@@ -562,12 +598,66 @@ export function App(): React.JSX.Element {
           </p>
         )}
         <section className="rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
-          <h1 className="text-base font-semibold text-slate-900">Welcome, {user.name}</h1>
-          <p className="mt-1 text-sm text-slate-600">
-            You are signed in as {user.email} with the {user.role} role.
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h1 className="text-base font-semibold text-slate-900">Welcome, {user.name}</h1>
+              <p className="mt-1 text-sm text-slate-600">
+                You are signed in as {user.email} with the {user.role} role.
+              </p>
+            </div>
+            {canWrite && (
+              <nav aria-label="Workspace sections" className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("connectors")}
+                  className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
+                    activeTab === "connectors"
+                      ? "bg-indigo-600 text-white"
+                      : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                  }`}
+                >
+                  Connectors
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("query")}
+                  className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
+                    activeTab === "query"
+                      ? "bg-indigo-600 text-white"
+                      : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                  }`}
+                >
+                  Query Console
+                </button>
+                {user.role === "admin" && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("users")}
+                    className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
+                      activeTab === "users"
+                        ? "bg-indigo-600 text-white"
+                        : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                    }`}
+                  >
+                    Users
+                  </button>
+                )}
+              </nav>
+            )}
+          </div>
         </section>
-        {user.role === "admin" && <UsersPanel user={user} />}
+
+        {canWrite && activeTab === "connectors" && (
+          <ConnectorsPanel
+            user={user}
+            connectors={connectors}
+            loading={connectorsLoading}
+            error={connectorsError}
+            onRefresh={refreshConnectors}
+          />
+        )}
+        {canWrite && activeTab === "query" && <QueryConsole connectors={connectors} />}
+        {user.role === "admin" && activeTab === "users" && <UsersPanel user={user} />}
       </main>
     </div>
   );

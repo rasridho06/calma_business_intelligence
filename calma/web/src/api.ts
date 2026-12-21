@@ -1,27 +1,26 @@
 /**
  * Typed client for the Calma control-plane API (`/api/v1`).
  *
- * Every request is same-origin and carries the `HttpOnly` session cookie, so
- * the wrapper always sends `credentials: "include"`. No token is ever stored
- * in `localStorage` and nothing about the session is logged.
+ * Every request is same-origin, carries the `HttpOnly` session cookie
+ * (`credentials: "include"`), and enforces an `AbortSignal` timeout so a hung
+ * backend can never freeze the UI (M1 review finding #3).
  */
 
 /** Base path of the API, always relative to the origin root. */
 const API_BASE = "/api/v1";
 
+/** Default HTTP request timeout in milliseconds. */
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+
+/** Timeout for file uploads and long-running queries in milliseconds. */
+const LONG_REQUEST_TIMEOUT_MS = 65_000;
+
 /** The roles the backend can assign (`UserRole` in the spec). */
 export type UserRole = "admin" | "editor" | "viewer";
 
-/**
- * The role of a user as it arrives from the API.
- *
- * The backend types `UserDto.role` as a plain `String`, so an unknown role
- * must never crash the UI: it is carried through as its raw string and the
- * UI renders it verbatim while hiding role-gated panels.
- */
+/** The role of a user as it arrives from the API. */
 export type UserRoleValue = UserRole | (string & {});
 
-/** The roles the backend is expected to assign. */
 const KNOWN_ROLES: ReadonlySet<string> = new Set<UserRole>(["admin", "editor", "viewer"]);
 
 /** The public representation of a user (`UserDto` in the spec). */
@@ -41,7 +40,7 @@ export interface HealthDto {
   version: string;
 }
 
-/** The body of `POST /api/v1/auth/bootstrap` (camelCase on the wire). */
+/** The body of `POST /api/v1/auth/bootstrap`. */
 export interface BootstrapPayload {
   bootstrapToken: string;
   name: string;
@@ -55,12 +54,96 @@ export interface LoginPayload {
   password: string;
 }
 
+/** Connector engine types (`FR-6`). */
+export type ConnectorType = "postgres" | "clickhouse" | "local_file";
+
+/** A discovered column (`FR-7`). */
+export interface DiscoveredColumnDto {
+  name: string;
+  dataType: string;
+  nullable: boolean;
+  isPrimaryKey: boolean;
+}
+
+/** A discovered table or Parquet dataset (`FR-7`, `FR-8`). */
+export interface DiscoveredTableDto {
+  id: string;
+  schemaName: string;
+  name: string;
+  tableType: "table" | "view" | "materialized_view" | "parquet" | string;
+  isQueryable: boolean;
+  rowCount: number | null;
+  columns: DiscoveredColumnDto[];
+}
+
+/** Public connector representation (`ConnectorDto` in the spec). */
+export interface ConnectorDto {
+  id: string;
+  name: string;
+  type: ConnectorType | string;
+  host: string | null;
+  port: number | null;
+  database: string | null;
+  schema: string | null;
+  username: string | null;
+  hasPassword: boolean;
+  tls: boolean;
+  status: "connected" | "disconnected" | "error" | string;
+  lastError: string | null;
+  lastTestedAt: string | null;
+  tables: DiscoveredTableDto[];
+}
+
+/** Body of `POST /api/v1/connectors`. */
+export interface CreateConnectorPayload {
+  name: string;
+  type: ConnectorType;
+  host?: string | undefined;
+  port?: number | undefined;
+  database?: string | undefined;
+  schema?: string | undefined;
+  username?: string | undefined;
+  password?: string | undefined;
+  tls?: boolean | undefined;
+}
+
+/** Response of `POST /api/v1/connectors/:id/test` (`AC-5`). */
+export interface TestConnectorResponse {
+  success: boolean;
+  status: string;
+  error: string | null;
+  tables: DiscoveredTableDto[];
+}
+
+/** Body of `POST /api/v1/query/execute` (`FR-9`, `NFR-4`). */
+export interface QueryExecuteRequest {
+  connectorId: string;
+  sql: string;
+  timeoutMs?: number | undefined;
+  maxRows?: number | undefined;
+  maxBytes?: number | undefined;
+}
+
+/** Column header in `QueryExecuteResponse`. */
+export interface QueryColumnDto {
+  name: string;
+  arrowType: string;
+}
+
+/** Response of `POST /api/v1/query/execute` (`AC-7`). */
+export interface QueryExecuteResponse {
+  columns: QueryColumnDto[];
+  rows: unknown[][];
+  rowCount: number;
+  truncated: boolean;
+  elapsedMs: number;
+}
+
 /**
  * A failed API call.
  *
  * `code` is the backend error code of the envelope (`UNAUTHORIZED`,
- * `VALIDATION_ERROR`, `RATE_LIMITED`, ...), `message` is the human-readable
- * message the UI shows to the user.
+ * `QUERY_NOT_READ_ONLY`, `QUERY_TIMEOUT`, `BYTE_LIMIT_EXCEEDED`, ...).
  */
 export class ApiError extends Error {
   readonly code: string;
@@ -89,24 +172,52 @@ function isErrorEnvelope(body: unknown): body is ErrorEnvelope {
 }
 
 /**
- * Perform an API request.
- *
- * - always sends the session cookie (`credentials: "include"`),
- * - sends `Content-Type: application/json` for JSON bodies,
- * - turns the backend error envelope into a typed {@link ApiError}.
+ * Perform an API request with an enforced `AbortSignal` timeout.
  */
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function request<T>(
+  path: string,
+  init?: RequestInit,
+  timeoutMs: number = DEFAULT_REQUEST_TIMEOUT_MS,
+): Promise<T> {
   const headers = new Headers(init?.headers);
   headers.set("Accept", "application/json");
-  if (init?.body !== undefined && !headers.has("Content-Type")) {
+  const isFormData = typeof FormData !== "undefined" && init?.body instanceof FormData;
+  if (init?.body !== undefined && !isFormData && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
 
-  const response = await fetch(`${API_BASE}${path}`, {
-    ...init,
-    headers,
-    credentials: "include",
-  });
+  const controller = new AbortController();
+  const externalSignal = init?.signal;
+  const onExternalAbort = (): void => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      ...init,
+      headers,
+      credentials: "include",
+      signal: controller.signal,
+    });
+  } catch (cause) {
+    if (cause instanceof DOMException && cause.name === "AbortError") {
+      throw new ApiError("REQUEST_TIMEOUT", "the request timed out", 408);
+    }
+    throw cause;
+  } finally {
+    window.clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
+  }
 
   if (!response.ok) {
     throw await toApiError(response);
@@ -123,7 +234,6 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return JSON.parse(text) as T;
 }
 
-/** Convert a failed response into a typed {@link ApiError}. */
 async function toApiError(response: Response): Promise<ApiError> {
   let code = `HTTP_${response.status}`;
   let message = `the request failed with status ${response.status}`;
@@ -141,18 +251,12 @@ async function toApiError(response: Response): Promise<ApiError> {
       details = body.error.details;
     }
   } catch {
-    // A non-JSON body (for example a proxy error page) keeps the defaults.
+    // Non-JSON body keeps defaults.
   }
 
   return new ApiError(code, message, response.status, details);
 }
 
-/**
- * Normalise the wire representation of a user into a {@link UserDto}.
- *
- * The backend serialises `role` as a plain string, so an unexpected value is
- * kept verbatim instead of being forced into the {@link UserRole} union.
- */
 function toUserDto(raw: unknown): UserDto {
   const source = (
     typeof raw === "object" && raw !== null ? raw : {}
@@ -175,7 +279,7 @@ function toUserDto(raw: unknown): UserDto {
 
 /** `GET /api/v1/health` → `{ status, db, version }`. */
 export function health(): Promise<HealthDto> {
-  return request<HealthDto>("/health", { method: "GET" });
+  return request<HealthDto>("/health", { method: "GET" }, 10_000);
 }
 
 /** `GET /api/v1/auth/me` → the current `UserDto`; rejects with `401`. */
@@ -183,11 +287,7 @@ export function me(): Promise<UserDto> {
   return request<unknown>("/auth/me", { method: "GET" }).then(toUserDto);
 }
 
-/**
- * `POST /api/v1/auth/bootstrap` — creates the first administrator.
- *
- * The wire body is `{ bootstrapToken, name, email, password }`.
- */
+/** `POST /api/v1/auth/bootstrap` — creates the first administrator. */
 export function bootstrap(payload: BootstrapPayload): Promise<UserDto> {
   return request<unknown>("/auth/bootstrap", {
     method: "POST",
@@ -200,11 +300,7 @@ export function bootstrap(payload: BootstrapPayload): Promise<UserDto> {
   }).then(toUserDto);
 }
 
-/**
- * `POST /api/v1/auth/login` — sets the session cookie.
- *
- * The wire body is `{ email, password }`.
- */
+/** `POST /api/v1/auth/login` — sets the session cookie. */
 export function login(payload: LoginPayload): Promise<UserDto> {
   return request<unknown>("/auth/login", {
     method: "POST",
@@ -220,9 +316,78 @@ export function logout(): Promise<void> {
   return request<void>("/auth/logout", { method: "POST" });
 }
 
-/** `GET /api/v1/users` → every user (administrators only). */
+/** `GET /api/v1/users` → users (administrators only). */
 export function listUsers(): Promise<UserDto[]> {
   return request<unknown[]>("/users", { method: "GET" }).then((rows) =>
     Array.isArray(rows) ? rows.map(toUserDto) : [],
+  );
+}
+
+/** `GET /api/v1/connectors` → connectors with their discovered tables. */
+export function listConnectors(): Promise<ConnectorDto[]> {
+  return request<ConnectorDto[]>("/connectors", { method: "GET" });
+}
+
+/** `POST /api/v1/connectors` → create a PostgreSQL or ClickHouse connector. */
+export function createConnector(payload: CreateConnectorPayload): Promise<ConnectorDto> {
+  return request<ConnectorDto>("/connectors", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+/** `DELETE /api/v1/connectors/:id` → remove a connector. */
+export function deleteConnector(id: string): Promise<void> {
+  return request<void>(`/connectors/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+/** `POST /api/v1/connectors/:id/test` → run real connection & schema discovery. */
+export function testConnector(id: string): Promise<TestConnectorResponse> {
+  return request<TestConnectorResponse>(
+    `/connectors/${encodeURIComponent(id)}/test`,
+    { method: "POST", body: JSON.stringify({}) },
+    35_000,
+  );
+}
+
+/** `POST /api/v1/connectors/upload` → upload a CSV/Parquet file as a `local_file` table. */
+export function uploadConnectorFile(formData: FormData): Promise<ConnectorDto> {
+  return request<ConnectorDto>(
+    "/connectors/upload",
+    { method: "POST", body: formData },
+    LONG_REQUEST_TIMEOUT_MS,
+  );
+}
+
+/** `PATCH /api/v1/connectors/:id/tables/:tableId` → toggle `isQueryable` (admin only). */
+export function toggleTableQueryable(
+  connectorId: string,
+  tableId: string,
+  isQueryable: boolean,
+): Promise<{ id: string; isQueryable: boolean }> {
+  return request<{ id: string; isQueryable: boolean }>(
+    `/connectors/${encodeURIComponent(connectorId)}/tables/${encodeURIComponent(tableId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ isQueryable }),
+    },
+  );
+}
+
+/** `POST /api/v1/query/execute` → execute a guarded read-only SQL query. */
+export function executeQuery(payload: QueryExecuteRequest): Promise<QueryExecuteResponse> {
+  const timeoutMs = Math.min(
+    (payload.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS) + 5_000,
+    LONG_REQUEST_TIMEOUT_MS,
+  );
+  return request<QueryExecuteResponse>(
+    "/query/execute",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    timeoutMs,
   );
 }
