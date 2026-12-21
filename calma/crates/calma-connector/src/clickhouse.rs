@@ -186,18 +186,21 @@ fn build_http_client(connect_timeout: Duration) -> EngineResult<reqwest::Client>
 pub fn map_http_error(status: reqwest::StatusCode, raw_body: &str, secret: &str) -> EngineError {
     let sanitized = sanitize_error_with_secret(raw_body.trim(), secret);
     let upper = sanitized.to_ascii_uppercase();
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return EngineError::Authentication(if sanitized.is_empty() {
-            format!("ClickHouse rejected credentials (HTTP {})", status.as_u16())
-        } else {
-            sanitized
-        });
-    }
     if upper.contains("TIMEOUT_EXCEEDED") || upper.contains("MAXIMUM EXECUTION TIME") {
         return EngineError::Timeout;
     }
     if upper.contains("TOO_MANY_BYTES") || upper.contains("MAX_RESULT_BYTES") {
         return EngineError::ByteLimitExceeded;
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED
+        || upper.contains("AUTHENTICATION_FAILED")
+        || (status == reqwest::StatusCode::FORBIDDEN && !upper.contains("READONLY"))
+    {
+        return EngineError::Authentication(if sanitized.is_empty() {
+            format!("ClickHouse rejected credentials (HTTP {})", status.as_u16())
+        } else {
+            sanitized
+        });
     }
     EngineError::Upstream(if sanitized.is_empty() {
         format!("ClickHouse returned HTTP {}", status.as_u16())
@@ -674,5 +677,12 @@ mod tests {
             "hunter2",
         );
         assert_eq!(bytes_err, EngineError::ByteLimitExceeded);
+
+        let ro_err = map_http_error(
+            reqwest::StatusCode::FORBIDDEN,
+            "Code: 164. DB::Exception: Cannot execute query in readonly mode. (READONLY)",
+            "hunter2",
+        );
+        assert!(matches!(ro_err, EngineError::Upstream(_)));
     }
 }

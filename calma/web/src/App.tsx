@@ -188,10 +188,22 @@ function BootstrapForm({
     setBusy(true);
     const payload: BootstrapPayload = { bootstrapToken, name, email, password };
     try {
-      const user = await bootstrap(payload);
-      onBootstrapped(user);
+      await bootstrap(payload);
     } catch (cause) {
       setError(errorMessage(cause));
+      setBusy(false);
+      return;
+    }
+    try {
+      // `POST /api/v1/auth/bootstrap` creates the first admin without issuing
+      // a session cookie (`FR-4`/`FR-5`); sign in immediately so the browser
+      // receives the `HttpOnly` session cookie before entering the workspace.
+      const signedIn = await login({ email, password });
+      onBootstrapped(signedIn);
+    } catch (cause) {
+      setError(
+        `Administrator created, but automatic sign-in failed (${errorMessage(cause)}). Please sign in.`,
+      );
     } finally {
       setBusy(false);
     }
@@ -481,6 +493,12 @@ export function App(): React.JSX.Element {
     try {
       await logout();
     } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 401) {
+        // The server already considers the session absent or expired.
+        setUser(null);
+        setSessionState("anonymous");
+        return;
+      }
       // The session cookie is still live when the logout call fails (for
       // example `403 FORBIDDEN` from the CSRF origin guard), so the local
       // session must stay untouched and the reason has to be shown.

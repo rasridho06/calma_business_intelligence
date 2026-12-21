@@ -15,7 +15,9 @@ use calma_connector::{
     GuardError, PostgresEngine, SqlDialect,
 };
 use calma_core::{QueryCaps, SecretCipher, SecretString};
-use calma_store::{AuditEvent, AuditRepo, ConnectorRecord, ConnectorRepo, SqliteStore};
+use calma_store::{
+    AuditEvent, AuditRepo, ConnectorRecord, ConnectorRepo, SqliteStore, User, UserRepo, UserRole,
+};
 use sqlx::{Connection, PgConnection};
 use tempfile::TempDir;
 use testcontainers::runners::AsyncRunner;
@@ -24,6 +26,22 @@ use testcontainers_modules::{clickhouse::ClickHouse, postgres::Postgres};
 use uuid::Uuid;
 
 const MASTER_KEY: [u8; 32] = [0x42; 32];
+
+async fn seed_editor_user(store: &SqliteStore) {
+    store
+        .create_user(&User {
+            id: "editor-1".to_string(),
+            email: "editor@example.com".to_string(),
+            name: "Test Editor".to_string(),
+            password_hash: "$argon2id$v=19$m=19456,t=2,p=1$not-used-in-connector-test".to_string(),
+            role: UserRole::Editor,
+            disabled: false,
+            created_at: "2026-12-21T00:00:00Z".to_string(),
+            updated_at: "2026-12-21T00:00:00Z".to_string(),
+        })
+        .await
+        .expect("seed editor user");
+}
 
 fn make_connector_record(
     cipher: &SecretCipher,
@@ -113,6 +131,7 @@ async fn ac_5_ac_7_ac_13_real_postgres_16_discovery_guarded_queries_and_timeout(
     let store = SqliteStore::connect(&dir.path().join("calma.db"))
         .await
         .expect("sqlite store");
+    seed_editor_user(&store).await;
     let cipher = SecretCipher::from_key_bytes(MASTER_KEY);
 
     let connector = make_connector_record(
@@ -248,6 +267,10 @@ async fn ac_5_ac_7_ac_13_real_postgres_16_discovery_guarded_queries_and_timeout(
 async fn ac_5_ac_7_ac_13_real_clickhouse_24_8_discovery_and_guarded_queries() {
     let container = ClickHouse::default()
         .with_tag("24.8")
+        .with_env_var("CLICKHOUSE_USER", "calma")
+        .with_env_var("CLICKHOUSE_PASSWORD", "ch-real-secret-2026")
+        .with_env_var("CLICKHOUSE_DB", "analytics")
+        .with_env_var("CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "1")
         .start()
         .await
         .expect("start clickhouse/clickhouse-server:24.8 container");
@@ -265,6 +288,8 @@ async fn ac_5_ac_7_ac_13_real_clickhouse_24_8_discovery_and_guarded_queries() {
     ] {
         let resp = client
             .post(&base_url)
+            .header("X-ClickHouse-User", "calma")
+            .header("X-ClickHouse-Key", "ch-real-secret-2026")
             .body(ddl)
             .send()
             .await
@@ -280,6 +305,7 @@ async fn ac_5_ac_7_ac_13_real_clickhouse_24_8_discovery_and_guarded_queries() {
     let store = SqliteStore::connect(&dir.path().join("calma.db"))
         .await
         .expect("sqlite store");
+    seed_editor_user(&store).await;
     let cipher = SecretCipher::from_key_bytes(MASTER_KEY);
 
     let connector = make_connector_record(
@@ -288,8 +314,8 @@ async fn ac_5_ac_7_ac_13_real_clickhouse_24_8_discovery_and_guarded_queries() {
         (&host, port),
         "analytics",
         None,
-        "default",
-        "",
+        "calma",
+        "ch-real-secret-2026",
     );
     store
         .create_connector(&connector)
@@ -297,7 +323,8 @@ async fn ac_5_ac_7_ac_13_real_clickhouse_24_8_discovery_and_guarded_queries() {
         .expect("persist ch connector");
 
     let engine = ClickHouseEngine::new();
-    let ctx = EngineContext::new(&connector, SecretString::new(String::new()), None);
+    let secret = decrypt_secret(&cipher, &connector).expect("decrypt ch secret");
+    let ctx = EngineContext::new(&connector, secret, None);
 
     // AC-5: real discovery finds `analytics.events`.
     let discovered = engine.discover(&ctx).await.expect("discover clickhouse");

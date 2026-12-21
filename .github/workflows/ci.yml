@@ -62,6 +62,10 @@ jobs:
     name: Rust Format, Clippy, Test & Audit
     needs: [spec-validate, web-build]
     runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     defaults:
       run:
         working-directory: calma
@@ -101,6 +105,10 @@ jobs:
     name: Real-Container AC Tests (Postgres 16 & ClickHouse 24.8)
     needs: [spec-validate, web-build]
     runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     defaults:
       run:
         working-directory: calma
