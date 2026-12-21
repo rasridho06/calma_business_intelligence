@@ -16,6 +16,7 @@
 pub mod allowlist;
 pub mod engine;
 pub mod error;
+pub mod postgres;
 pub mod redact;
 pub mod registry;
 pub mod secret;
@@ -23,6 +24,7 @@ pub mod secret;
 pub use allowlist::{ensure_host_allowed, every_address_allowed};
 pub use engine::{ConnectorEngine, DiscoveredColumn, DiscoveredTable, EngineContext, QueryOutcome};
 pub use error::{EngineError, EngineResult};
+pub use postgres::PostgresEngine;
 pub use redact::{sanitize_error, sanitize_error_with_secret};
 pub use registry::{EngineFactory, EngineRegistry};
 pub use secret::decrypt_secret;

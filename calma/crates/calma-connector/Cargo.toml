@@ -11,7 +11,10 @@ calma-store = { workspace = true }
 
 arrow = { workspace = true }
 async-trait = { workspace = true }
+chrono = { workspace = true }
 datafusion = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
 parquet = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
