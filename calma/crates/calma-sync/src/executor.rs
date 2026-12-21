@@ -16,9 +16,9 @@ use sqlx::{AssertSqlSafe, Connection};
 use crate::clickhouse_writer::{staging_table_name, ClickHouseWriter};
 use crate::error::SyncError;
 use crate::pg_reader::{
-    bind_cursor_params, build_full_snapshot_sql, build_incremental_window_sql,
-    build_null_cursor_count_sql, introspect_pg_table_on_conn, map_engine_error, open_pg_connection,
-    PgBatchBuilder,
+    advance_cursor_if_greater, bind_cursor_params, build_full_snapshot_sql,
+    build_incremental_window_sql, build_null_cursor_count_sql, introspect_pg_table_on_conn,
+    map_engine_error, open_pg_connection, PgBatchBuilder,
 };
 use crate::schema::{build_create_table_ddl, evaluate_schema_drift, ColumnSnapshot, DriftDecision};
 use crate::types::{map_pg_columns, MappedColumn};
@@ -440,10 +440,13 @@ where
             }
         };
 
-        let cursor_after = if progress.rows_written > 0 {
-            builder.max_cursor_string()
-        } else {
-            None
+        let cursor_after = match (progress.rows_written > 0, pipeline.cursor_type) {
+            (true, Some(cursor_type)) => advance_cursor_if_greater(
+                cursor_type,
+                pipeline.last_cursor_value.as_deref(),
+                builder.max_cursor_string().as_deref(),
+            )?,
+            _ => None,
         };
 
         Ok(RunOutcome {
@@ -565,9 +568,14 @@ where
 
         let _ = tx.rollback().await;
 
-        // `EC-6`: preserve `last_cursor_value` when 0 rows were written.
+        // `EC-6`: preserve `last_cursor_value` when 0 rows were written or when
+        // the lookback window only saw rows at or below the existing watermark.
         let cursor_after = if progress.rows_written > 0 {
-            builder.max_cursor_string()
+            advance_cursor_if_greater(
+                cursor_type,
+                pipeline.last_cursor_value.as_deref(),
+                builder.max_cursor_string().as_deref(),
+            )?
         } else {
             None
         };
@@ -789,5 +797,73 @@ mod tests {
             .await
             .expect("409 on complete_sync_run must be ignored cleanly");
         assert_eq!(conflict_store.completions.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn advance_cursor_if_greater_prevents_regression_and_advances_monotonically() {
+        use calma_store::CursorType;
+
+        // No previous cursor -> advances to observed; None observed -> None.
+        assert_eq!(
+            advance_cursor_if_greater(CursorType::Int64, None, Some("100")).unwrap(),
+            Some("100".to_string())
+        );
+        assert_eq!(
+            advance_cursor_if_greater(CursorType::Int64, Some("100"), None).unwrap(),
+            None
+        );
+
+        // Int64: numeric comparison, no regression on lower or equal value.
+        assert_eq!(
+            advance_cursor_if_greater(CursorType::Int64, Some("100"), Some("95")).unwrap(),
+            None
+        );
+        assert_eq!(
+            advance_cursor_if_greater(CursorType::Int64, Some("100"), Some("100")).unwrap(),
+            None
+        );
+        assert_eq!(
+            advance_cursor_if_greater(CursorType::Int64, Some("9"), Some("10")).unwrap(),
+            Some("10".to_string())
+        );
+
+        // Timestamp: instant comparison across offsets and fractional seconds.
+        assert_eq!(
+            advance_cursor_if_greater(
+                CursorType::Timestamp,
+                Some("2026-12-21T10:00:00.500000Z"),
+                Some("2026-12-21T09:58:00.000000Z"),
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            advance_cursor_if_greater(
+                CursorType::Timestamp,
+                Some("2026-12-21T10:00:00.500000Z"),
+                Some("2026-12-21T10:00:00.500000Z"),
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            advance_cursor_if_greater(
+                CursorType::Timestamp,
+                Some("2026-12-21T10:00:00.500000Z"),
+                Some("2026-12-21T10:00:01.000001Z"),
+            )
+            .unwrap(),
+            Some("2026-12-21T10:00:01.000001Z".to_string())
+        );
+
+        // Text: no regression when lower/equal, advances when greater.
+        assert_eq!(
+            advance_cursor_if_greater(CursorType::Text, Some("m"), Some("a")).unwrap(),
+            None
+        );
+        assert_eq!(
+            advance_cursor_if_greater(CursorType::Text, Some("m"), Some("z")).unwrap(),
+            Some("z".to_string())
+        );
     }
 }

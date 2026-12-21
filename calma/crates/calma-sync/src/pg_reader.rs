@@ -369,7 +369,11 @@ pub fn build_incremental_window_sql(
             cursor_col.arrow_type,
             DataType::Int16 | DataType::Int32 | DataType::Int64
         ),
-        CursorType::Text => cursor_col.arrow_type == DataType::Utf8 && !needs_text_cast(cursor_col),
+        CursorType::Text => {
+            cursor_col.arrow_type == DataType::Utf8
+                && !needs_text_cast(cursor_col)
+                && !cursor_col.pg_type.eq_ignore_ascii_case("uuid")
+        }
     };
     if !compatible {
         return Err(SyncError::Validation(format!(
@@ -451,6 +455,26 @@ enum CursorValue {
 }
 
 impl CursorValue {
+    fn parse(cursor_type: CursorType, raw: &str) -> Result<Self, SyncError> {
+        match cursor_type {
+            CursorType::Timestamp => {
+                let dt = DateTime::parse_from_rfc3339(raw)
+                    .map_err(|_| {
+                        SyncError::Validation(format!("invalid timestamp cursor value '{raw}'"))
+                    })?
+                    .with_timezone(&Utc);
+                Ok(Self::Timestamp(dt))
+            }
+            CursorType::Int64 => {
+                let n = raw.parse::<i64>().map_err(|_| {
+                    SyncError::Validation(format!("invalid int64 cursor value '{raw}'"))
+                })?;
+                Ok(Self::Int64(n))
+            }
+            CursorType::Text => Ok(Self::Text(raw.to_string())),
+        }
+    }
+
     fn is_greater_than(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Timestamp(a), Self::Timestamp(b)) => a > b,
@@ -471,7 +495,32 @@ impl CursorValue {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+/// Return `Some(canonical_observed)` only when `observed` is strictly greater
+/// than `previous` (or `previous` is `None`); otherwise return `None` so
+/// `complete_sync_run` preserves the existing watermark.
+pub(crate) fn advance_cursor_if_greater(
+    cursor_type: CursorType,
+    previous: Option<&str>,
+    observed: Option<&str>,
+) -> Result<Option<String>, SyncError> {
+    let Some(observed_raw) = observed else {
+        return Ok(None);
+    };
+    let obs = CursorValue::parse(cursor_type, observed_raw)?;
+    match previous {
+        None => Ok(Some(obs.to_canonical_string())),
+        Some(prev_raw) => {
+            let prev = CursorValue::parse(cursor_type, prev_raw)?;
+            if obs.is_greater_than(&prev) {
+                Ok(Some(obs.to_canonical_string()))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PgDecodeKind {
     Bool,
     Int16,
@@ -502,10 +551,10 @@ impl PgDecodeKind {
             DataType::Utf8 => Ok(Self::Text),
             DataType::Date32 => Ok(Self::Date),
             DataType::Timestamp(TimeUnit::Microsecond, Some(_)) => {
-                if pg_lower == "timestamp without time zone" || pg_lower == "timestamp" {
-                    Ok(Self::Timestamp)
-                } else {
+                if pg_lower.contains("with time zone") || pg_lower == "timestamptz" {
                     Ok(Self::Timestamptz)
+                } else {
+                    Ok(Self::Timestamp)
                 }
             }
             other => Err(SyncError::Validation(format!(
@@ -1791,5 +1840,82 @@ mod tests {
             .append_row(&[PgValue::Null])
             .expect_err("null on non-nullable must fail");
         assert!(matches!(err, SyncError::Upstream(_)));
+    }
+
+    #[test]
+    fn decode_kind_distinguishes_precision_qualified_timestamp_and_timestamptz() {
+        let naive_prec = mapped_col(
+            "created_at",
+            "timestamp(3) without time zone",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            "DateTime64(6, 'UTC')",
+            false,
+            false,
+        );
+        let tz_prec = mapped_col(
+            "updated_at",
+            "timestamp(6) with time zone",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            "DateTime64(6, 'UTC')",
+            false,
+            false,
+        );
+        let naive_plain = mapped_col(
+            "event_at",
+            "timestamp",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            "DateTime64(6, 'UTC')",
+            false,
+            false,
+        );
+        let tz_plain = mapped_col(
+            "synced_at",
+            "timestamptz",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            "DateTime64(6, 'UTC')",
+            false,
+            false,
+        );
+
+        assert_eq!(
+            PgDecodeKind::for_column(&naive_prec).unwrap(),
+            PgDecodeKind::Timestamp
+        );
+        assert_eq!(
+            PgDecodeKind::for_column(&tz_prec).unwrap(),
+            PgDecodeKind::Timestamptz
+        );
+        assert_eq!(
+            PgDecodeKind::for_column(&naive_plain).unwrap(),
+            PgDecodeKind::Timestamp
+        );
+        assert_eq!(
+            PgDecodeKind::for_column(&tz_plain).unwrap(),
+            PgDecodeKind::Timestamptz
+        );
+    }
+
+    #[test]
+    fn incremental_window_sql_rejects_uuid_as_text_cursor() {
+        let cols = vec![
+            mapped_col("id", "uuid", DataType::Utf8, "String", false, false),
+            mapped_col("name", "text", DataType::Utf8, "String", false, false),
+        ];
+        let err = build_incremental_window_sql(
+            "public",
+            "items",
+            &cols,
+            &["id".to_string()],
+            "id",
+            CursorType::Text,
+            None,
+            0,
+            0,
+        )
+        .expect_err("uuid must be rejected as text cursor");
+        assert!(
+            matches!(err, SyncError::Validation(ref msg) if msg.contains("uuid")),
+            "expected Validation mentioning uuid, got {err:?}"
+        );
     }
 }
