@@ -81,8 +81,17 @@ fn redact_query_parameters(text: &str) -> String {
             result.push('&');
         }
 
-        match part.split_once('=') {
+        let (prefix, candidate) = match part.split_once('?') {
+            Some((before, after)) => (Some(before), after),
+            None => (None, part),
+        };
+
+        match candidate.split_once('=') {
             Some((key, _)) if SECRET_PARAMETERS.contains(&key.to_ascii_lowercase().as_str()) => {
+                if let Some(before) = prefix {
+                    result.push_str(before);
+                    result.push('?');
+                }
                 result.push_str(key);
                 result.push('=');
                 result.push_str(REDACTED);
@@ -113,6 +122,17 @@ mod tests {
         assert!(!sanitized.contains("hunter2"), "{sanitized}");
         assert!(sanitized.contains("password=[REDACTED]"), "{sanitized}");
         assert!(sanitized.contains("query=SELECT"), "{sanitized}");
+
+        let first_param = sanitize_error("failed: http://ch:8123/?password=hunter2&query=SELECT");
+        assert!(!first_param.contains("hunter2"), "{first_param}");
+        assert!(
+            first_param.contains("?password=[REDACTED]&query=SELECT"),
+            "{first_param}"
+        );
+
+        let only_param = sanitize_error("failed: http://ch:8123/?password=a?b");
+        assert!(!only_param.contains("a?b"), "{only_param}");
+        assert!(only_param.contains("?password=[REDACTED]"), "{only_param}");
     }
 
     #[test]
