@@ -105,6 +105,7 @@ jobs:
     name: Real-Container AC Tests (Postgres 16 & ClickHouse 24.8)
     needs: [spec-validate, web-build]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -129,6 +130,9 @@ jobs:
 
       - name: Run real-container M2 AC-5/AC-7/AC-13 tests
         run: cargo test -p calma-connector --test m2_connector_tests -- --ignored --nocapture
+
+      - name: Run real-container M3 AC-8/AC-9/AC-14/EC-6/EC-14/NFR-3 tests
+        run: cargo test -p calma-sync --test m3_sync_tests -- --ignored --nocapture --test-threads=1
 
   browser-e2e:
     name: Browser E2E QA (Playwright 1280x720)
