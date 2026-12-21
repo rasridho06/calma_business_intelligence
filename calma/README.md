@@ -302,7 +302,7 @@ calma/
   crates/calma-connector/  PostgreSQL, ClickHouse, DataFusion engines, redaction, and SQL AST guard
   crates/calma-api/        the HTTP API: routes, DTOs, middleware, multipart upload, query plane
   crates/calma-cli/        the binary: serve / bootstrap-admin / backup, embedded SPA
-  web/                     the Vite + React SPA that is embedded into the binary
+  web/                     the Vite + React SPA and Playwright E2E QA suite (`npm run test:e2e`)
 ```
 
 The specs of the platform live in `../docs/superpowers/specs/`, the plan and

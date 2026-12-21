@@ -12,6 +12,8 @@ calma/target/
 calma/web/node_modules/
 calma/web/dist/*
 !calma/web/dist/.gitkeep
+calma/web/playwright-report/
+calma/web/test-results/
 
 # Local curl probe artifacts — never tracked
 cookies.txt
