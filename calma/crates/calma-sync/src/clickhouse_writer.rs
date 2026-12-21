@@ -168,6 +168,23 @@ async fn read_error_body(mut response: reqwest::Response) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+fn post_exchange_drop_outcome(
+    database: &str,
+    staging_table: &str,
+    drop_result: Result<(), SyncError>,
+    secret: &str,
+) -> Option<String> {
+    match drop_result {
+        Ok(()) => None,
+        Err(err) => {
+            let sanitized = sanitize_error_with_secret(&err.to_string(), secret);
+            Some(format!(
+                "staging swap committed, but failed to drop displaced staging table '{database}.{staging_table}': {sanitized}"
+            ))
+        }
+    }
+}
+
 impl ClickHouseWriter {
     /// Construct a new ClickHouse HTTP(S) writer with redirects disabled and
     /// credentials stored strictly for `X-ClickHouse-User`/`X-ClickHouse-Key`
@@ -353,15 +370,25 @@ impl ClickHouseWriter {
 
     /// Promote a populated staging table into `target_table` (`FR-12`, `EC-14`).
     ///
-    /// If `target_table` already exists, swaps atomically with `EXCHANGE TABLES`
-    /// and drops the displaced old table under `staging_table`; otherwise
-    /// promotes with `RENAME TABLE`.
+    /// - If `target_table` already exists, swaps atomically with `EXCHANGE TABLES`
+    ///   and then calls [`Self::drop_table_if_exists`] on `staging_table`.
+    /// - Otherwise promotes with `RENAME TABLE`.
+    ///
+    /// Returns:
+    /// - `Ok(None)` when the swap/rename committed and cleanup succeeded (or was
+    ///   not needed).
+    /// - `Ok(Some(warning))` when `EXCHANGE TABLES` **already committed** (the
+    ///   live `target_table` now holds the new snapshot) and only dropping the
+    ///   displaced `staging_table` failed; `warning` is sanitized for logging or
+    ///   surfacing without marking a committed snapshot `failed`.
+    /// - `Err(_)` when validation, `table_exists`, `EXCHANGE TABLES`, or
+    ///   `RENAME TABLE` failed and the live `target_table` was **not** replaced.
     pub async fn swap_staging_table(
         &self,
         database: &str,
         target_table: &str,
         staging_table: &str,
-    ) -> Result<(), SyncError> {
+    ) -> Result<Option<String>, SyncError> {
         let db = quote_ch_ident(database)?;
         let target = quote_ch_ident(target_table)?;
         let staging = quote_ch_ident(staging_table)?;
@@ -374,13 +401,18 @@ impl ClickHouseWriter {
         if self.table_exists(database, target_table).await? {
             self.execute_sql(&format!("EXCHANGE TABLES {db}.{target} AND {db}.{staging}"))
                 .await?;
-            self.execute_sql(&format!("DROP TABLE IF EXISTS {db}.{staging}"))
-                .await?;
+            let drop_result = self.drop_table_if_exists(database, staging_table).await;
+            Ok(post_exchange_drop_outcome(
+                database,
+                staging_table,
+                drop_result,
+                self.secret.expose(),
+            ))
         } else {
             self.execute_sql(&format!("RENAME TABLE {db}.{staging} TO {db}.{target}"))
                 .await?;
+            Ok(None)
         }
-        Ok(())
     }
 
     /// Drop a staging or scratch table if it exists (used for failure cleanup).
@@ -583,5 +615,28 @@ mod tests {
             SyncError::Upstream(ref msg)
                 if !msg.contains("hunter2") && !msg.contains("u:p@") && msg.contains("[REDACTED]")
         ));
+    }
+
+    #[test]
+    fn post_exchange_drop_outcome_preserves_commit_and_sanitizes_warning() {
+        assert_eq!(
+            post_exchange_drop_outcome("analytics", "orders__calma_staging_9", Ok(()), "s3cr3t"),
+            None
+        );
+
+        let warning = post_exchange_drop_outcome(
+            "analytics",
+            "orders__calma_staging_9",
+            Err(SyncError::Upstream("drop failed for s3cr3t".to_string())),
+            "s3cr3t",
+        )
+        .expect("drop error should produce warning");
+        assert!(warning.contains("committed"), "{warning}");
+        assert!(
+            warning.contains("analytics.orders__calma_staging_9"),
+            "{warning}"
+        );
+        assert!(!warning.contains("s3cr3t"), "{warning}");
+        assert!(warning.contains("[REDACTED]"), "{warning}");
     }
 }
