@@ -9,7 +9,6 @@ use calma_store::{ConnectorRepo, SyncRepo, SyncRun};
 use chrono::{DateTime, SecondsFormat, Utc};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::error::SyncError;
@@ -90,6 +89,58 @@ where
     (stop_tx, handle)
 }
 
+async fn reap_stale_once<S: SyncRepo>(
+    store: &S,
+    worker_id: &str,
+    stale_threshold: chrono::Duration,
+) {
+    let now_dt = Utc::now();
+    let stale_before = format_rfc3339_millis(now_dt - stale_threshold);
+    let now = format_rfc3339_millis(now_dt);
+    match store.reap_stale_runs(&stale_before, &now).await {
+        Ok(ids) if !ids.is_empty() => {
+            tracing::warn!(
+                worker_id = %worker_id,
+                reaped_count = ids.len(),
+                reaped_run_ids = ?ids,
+                "reaped stale sync runs as WORKER_LOST"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(
+                worker_id = %worker_id,
+                error = %err,
+                "failed to reap stale sync runs"
+            );
+        }
+    }
+}
+
+fn spawn_reaper<S>(
+    store: Arc<S>,
+    worker_id: String,
+    interval: Duration,
+    stale_threshold: chrono::Duration,
+) -> (oneshot::Sender<()>, JoinHandle<()>)
+where
+    S: SyncRepo + Send + Sync + 'static,
+{
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop_rx => break,
+                _ = tokio::time::sleep(interval) => {
+                    reap_stale_once(&*store, &worker_id, stale_threshold).await;
+                }
+            }
+        }
+    });
+    (stop_tx, handle)
+}
+
 /// Polls SQLite for queued sync runs, renews leases while executing, and reaps
 /// stale `running` rows as `failed` (`WORKER_LOST`).
 pub struct SyncWorker<S>
@@ -118,30 +169,6 @@ where
             store,
             executor,
             config,
-        }
-    }
-
-    async fn reap_once(&self, stale_threshold: chrono::Duration) {
-        let now_dt = Utc::now();
-        let stale_before = format_rfc3339_millis(now_dt - stale_threshold);
-        let now = format_rfc3339_millis(now_dt);
-        match self.store.reap_stale_runs(&stale_before, &now).await {
-            Ok(ids) if !ids.is_empty() => {
-                tracing::warn!(
-                    worker_id = %self.config.worker_id,
-                    reaped_count = ids.len(),
-                    reaped_run_ids = ?ids,
-                    "reaped stale sync runs as WORKER_LOST"
-                );
-            }
-            Ok(_) => {}
-            Err(err) => {
-                tracing::warn!(
-                    worker_id = %self.config.worker_id,
-                    error = %err,
-                    "failed to reap stale sync runs"
-                );
-            }
         }
     }
 
@@ -206,18 +233,19 @@ where
             "sync worker loop started"
         );
 
-        // Immediately recover any runs left behind by a crashed worker (`AC-14`).
-        self.reap_once(stale_threshold).await;
-        let mut last_reap = Instant::now();
+        // Immediately recover any runs left behind by a crashed worker (`AC-14`),
+        // then keep reaping concurrently even while executing a long sync run.
+        reap_stale_once(&*self.store, &self.config.worker_id, stale_threshold).await;
+        let (reap_stop_tx, reap_handle) = spawn_reaper(
+            self.store.clone(),
+            self.config.worker_id.clone(),
+            self.config.heartbeat_interval,
+            stale_threshold,
+        );
 
         loop {
             if *shutdown.borrow() {
                 break;
-            }
-
-            if last_reap.elapsed() >= self.config.heartbeat_interval {
-                self.reap_once(stale_threshold).await;
-                last_reap = Instant::now();
             }
 
             let claimed = self
@@ -240,11 +268,6 @@ where
                 }
             }
 
-            let sleep_dur = self.config.poll_interval.min(
-                self.config
-                    .heartbeat_interval
-                    .saturating_sub(last_reap.elapsed()),
-            );
             tokio::select! {
                 biased;
                 changed = shutdown.changed() => {
@@ -252,9 +275,12 @@ where
                         break;
                     }
                 }
-                _ = tokio::time::sleep(sleep_dur) => {}
+                _ = tokio::time::sleep(self.config.poll_interval) => {}
             }
         }
+
+        let _ = reap_stop_tx.send(());
+        let _ = reap_handle.await;
 
         tracing::info!(worker_id = %self.config.worker_id, "sync worker loop stopped");
         Ok(())
@@ -593,6 +619,87 @@ mod tests {
             .expect("worker must exit promptly on shutdown")
             .expect("worker join");
         assert_eq!(res, Ok(()));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn periodic_reaper_reaps_newly_stale_runs_and_stops_cleanly_on_shutdown() {
+        let (_dir, store) = setup_store().await;
+        let pipeline = seed_pipeline(&store, None).await;
+        let (tx, rx) = watch::channel(false);
+        let cipher = Arc::new(SecretCipher::from_key_bytes([9u8; 32]));
+        let worker = SyncWorker::new(
+            store.clone(),
+            cipher,
+            None,
+            WorkerConfig {
+                worker_id: "reaper-worker".to_string(),
+                // Long poll interval proves reaping runs on the background reaper
+                // task rather than relying on the poll loop waking up.
+                poll_interval: Duration::from_secs(10),
+                heartbeat_interval: Duration::from_millis(25),
+                stale_threshold: Duration::from_secs(30),
+            },
+        );
+        let handle = tokio::spawn(worker.run(rx));
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let stale_at = rfc3339_millis(Utc::now() - chrono::Duration::seconds(120));
+        store
+            .enqueue_sync_run(&pipeline.id, "u1", &stale_at)
+            .await
+            .expect("enqueue first stale run");
+        let first = store
+            .claim_next_queued_run("dead-worker-1", &stale_at)
+            .await
+            .expect("claim first stale run")
+            .expect("first run present");
+
+        let reaped = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let row = store
+                    .get_sync_run(&first.id)
+                    .await
+                    .expect("get first run")
+                    .expect("first run exists");
+                if row.status == SyncRunStatus::Failed {
+                    break row;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("background reaper must reap stale run periodically");
+        assert_eq!(reaped.error_summary.as_deref(), Some("WORKER_LOST"));
+
+        tx.send(true).expect("send shutdown");
+        let res = tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("worker and reaper must stop promptly")
+            .expect("worker join");
+        assert_eq!(res, Ok(()));
+
+        // Seed another stale run after shutdown to prove no orphan reaper ticks remain.
+        store
+            .enqueue_sync_run(&pipeline.id, "u1", &stale_at)
+            .await
+            .expect("enqueue second stale run");
+        let second = store
+            .claim_next_queued_run("dead-worker-2", &stale_at)
+            .await
+            .expect("claim second stale run")
+            .expect("second run present");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let after = store
+            .get_sync_run(&second.id)
+            .await
+            .expect("get second run")
+            .expect("second run exists");
+        assert_eq!(
+            after.status,
+            SyncRunStatus::Running,
+            "reaper must not keep ticking after SyncWorker::run returns"
+        );
         store.close().await;
     }
 }

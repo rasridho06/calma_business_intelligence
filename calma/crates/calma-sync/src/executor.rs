@@ -100,14 +100,27 @@ where
         }
     }
 
+    async fn check_run_lease(&self, run: &SyncRun) -> Result<bool, SyncError> {
+        let current = self
+            .store
+            .get_sync_run(&run.id)
+            .await
+            .map_err(|e| SyncError::Store(e.message))?;
+        Ok(matches!(
+            current,
+            Some(row) if row.status == SyncRunStatus::Running && row.worker_id == run.worker_id
+        ))
+    }
+
     /// Execute `run` end-to-end and always record its terminal status via
-    /// `SyncRepo::complete_sync_run` (treating `409 Conflict` as already finalized).
+    /// `SyncRepo::complete_sync_run` (treating `409 Conflict` as already finalized,
+    /// and skipping completion if a `full_snapshot` aborted due to lease loss).
     pub async fn execute_run(&self, run: &SyncRun) -> Result<(), SyncError> {
         let mut progress = RunProgress::default();
         let mut secrets = Vec::new();
 
         match self.run_inner(run, &mut progress, &mut secrets).await {
-            Ok(outcome) => {
+            Ok(Some(outcome)) => {
                 let completion = SyncRunCompletion {
                     run_id: run.id.clone(),
                     status: outcome.status,
@@ -122,6 +135,7 @@ where
                 };
                 self.complete_run(&completion).await
             }
+            Ok(None) => Ok(()),
             Err(err) => {
                 let sanitized = sanitize_with_secrets(&err.to_string(), &secrets);
                 let completion = SyncRunCompletion {
@@ -176,7 +190,7 @@ where
         run: &SyncRun,
         progress: &mut RunProgress,
         secrets: &mut Vec<SecretString>,
-    ) -> Result<RunOutcome, SyncError> {
+    ) -> Result<Option<RunOutcome>, SyncError> {
         if run.run_seq < 0 {
             return Err(SyncError::Validation(
                 "run_seq must be non-negative".to_string(),
@@ -242,7 +256,7 @@ where
         writer: &ClickHouseWriter,
         batch_size: usize,
         progress: &mut RunProgress,
-    ) -> Result<RunOutcome, SyncError> {
+    ) -> Result<Option<RunOutcome>, SyncError> {
         let source_cols = introspect_pg_table_on_conn(
             pg_conn,
             pg_secret,
@@ -281,12 +295,12 @@ where
                 let report_json = serde_json::to_string(&report).map_err(|e| {
                     SyncError::Upstream(format!("failed to serialize drift report: {e}"))
                 })?;
-                return Ok(RunOutcome {
+                return Ok(Some(RunOutcome {
                     status: SyncRunStatus::PausedSchemaDrift,
                     cursor_after: None,
                     error_summary: Some(report_json),
                     target_schema_snapshot_json: None,
-                });
+                }));
             }
         };
 
@@ -311,8 +325,8 @@ where
                 )
                 .await
             }
-            SyncMode::Incremental => {
-                self.execute_incremental(
+            SyncMode::Incremental => self
+                .execute_incremental(
                     run,
                     pipeline,
                     pg_conn,
@@ -325,7 +339,7 @@ where
                     progress,
                 )
                 .await
-            }
+                .map(Some),
         }
     }
 
@@ -341,7 +355,7 @@ where
         batch_size: usize,
         new_snapshot_json: String,
         progress: &mut RunProgress,
-    ) -> Result<RunOutcome, SyncError> {
+    ) -> Result<Option<RunOutcome>, SyncError> {
         writer
             .ensure_atomic_database(&pipeline.target_database)
             .await?;
@@ -425,6 +439,30 @@ where
             return Err(err);
         }
 
+        // Fence before `EXCHANGE TABLES`: if this run was reaped or reassigned
+        // while streaming, never replace the live target with stale data.
+        match self.check_run_lease(run).await {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = writer
+                    .drop_table_if_exists(&pipeline.target_database, &staging)
+                    .await;
+                tracing::warn!(
+                    run_id = %run.id,
+                    worker_id = ?run.worker_id,
+                    staging_table = %staging,
+                    "sync run lease lost before full_snapshot swap; aborted swap and dropped staging table"
+                );
+                return Ok(None);
+            }
+            Err(err) => {
+                let _ = writer
+                    .drop_table_if_exists(&pipeline.target_database, &staging)
+                    .await;
+                return Err(err);
+            }
+        }
+
         // `Err(_)` means the live target was NOT replaced -> clean up staging and fail.
         // `Ok(Some(warning))` means the swap COMMITTED -> complete as Success with warning.
         let swap_warning = match writer
@@ -449,12 +487,12 @@ where
             _ => None,
         };
 
-        Ok(RunOutcome {
+        Ok(Some(RunOutcome {
             status: SyncRunStatus::Success,
             cursor_after,
             error_summary: swap_warning,
             target_schema_snapshot_json: Some(new_snapshot_json),
-        })
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -620,6 +658,7 @@ mod tests {
     struct RecordingStore {
         completions: Mutex<Vec<SyncRunCompletion>>,
         complete_conflict: bool,
+        current_run: Mutex<Option<SyncRun>>,
     }
 
     #[async_trait]
@@ -673,7 +712,7 @@ mod tests {
             Ok(())
         }
         async fn get_sync_run(&self, _: &str) -> Result<Option<SyncRun>, ApiError> {
-            unimplemented!()
+            Ok(self.current_run.lock().unwrap().clone())
         }
         async fn list_sync_runs(&self, _: &str, _: i64) -> Result<Vec<SyncRun>, ApiError> {
             unimplemented!()
@@ -778,6 +817,7 @@ mod tests {
         let conflict_store = Arc::new(RecordingStore {
             completions: Mutex::new(Vec::new()),
             complete_conflict: true,
+            current_run: Mutex::new(None),
         });
         let conflict_exec = SyncExecutor::new(conflict_store.clone(), cipher, None);
         let completion = SyncRunCompletion {
@@ -797,6 +837,34 @@ mod tests {
             .await
             .expect("409 on complete_sync_run must be ignored cleanly");
         assert_eq!(conflict_store.completions.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn check_run_lease_rejects_missing_terminal_or_reassigned_runs() {
+        let store = Arc::new(RecordingStore::default());
+        let cipher = Arc::new(SecretCipher::from_key_bytes([7u8; 32]));
+        let exec = SyncExecutor::new(store.clone(), cipher, None);
+        let run = sample_run();
+
+        // Missing row -> lease lost.
+        assert!(!exec.check_run_lease(&run).await.unwrap());
+
+        // Same worker and Running -> lease held.
+        *store.current_run.lock().unwrap() = Some(run.clone());
+        assert!(exec.check_run_lease(&run).await.unwrap());
+
+        // Reaped as Failed (WORKER_LOST) -> lease lost.
+        let mut reaped = run.clone();
+        reaped.status = SyncRunStatus::Failed;
+        reaped.error_summary = Some("WORKER_LOST".to_string());
+        *store.current_run.lock().unwrap() = Some(reaped);
+        assert!(!exec.check_run_lease(&run).await.unwrap());
+
+        // Reassigned to another worker -> lease lost.
+        let mut reassigned = run.clone();
+        reassigned.worker_id = Some("w2".to_string());
+        *store.current_run.lock().unwrap() = Some(reassigned);
+        assert!(!exec.check_run_lease(&run).await.unwrap());
     }
 
     #[test]
