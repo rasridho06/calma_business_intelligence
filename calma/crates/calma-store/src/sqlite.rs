@@ -6,10 +6,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use calma_core::{ApiError, ErrorCode};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, Sqlite, SqlitePool};
 
 use crate::models::{
-    AuditEvent, ConnectorRecord, PublishedDashboardSummary, Session, User, UserRole,
+    AuditEvent, ConnectorRecord, DiscoveredColumn, DiscoveredTable, PublishedDashboardSummary,
+    Session, User, UserRole,
 };
 use crate::traits::{AuditRepo, ConnectorRepo, DashboardReadRepo, SessionRepo, UserRepo};
 
@@ -278,14 +279,27 @@ impl UserRepo for SqliteStore {
             .transpose()
     }
 
-    async fn list_users(&self) -> Result<Vec<User>, ApiError> {
-        let rows = sqlx::query(
+    async fn list_users(&self, limit: Option<i64>, offset: i64) -> Result<Vec<User>, ApiError> {
+        let mut builder = sqlx::query_builder::QueryBuilder::<Sqlite>::new(
             "SELECT id, email, name, password_hash, role, disabled, created_at, updated_at
              FROM users ORDER BY created_at, id",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_error)?;
+        );
+
+        if let Some(limit) = limit {
+            builder.push(" LIMIT ").push_bind(limit);
+        } else if offset > 0 {
+            // SQLite needs a `LIMIT` before an `OFFSET`; `-1` means "no limit".
+            builder.push(" LIMIT -1");
+        }
+        if offset > 0 {
+            builder.push(" OFFSET ").push_bind(offset);
+        }
+
+        let rows = builder
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_error)?;
 
         rows.iter()
             .map(|row| user_from_row(row).map_err(db_error))
@@ -543,6 +557,110 @@ impl ConnectorRepo for SqliteStore {
 
         Ok(result.rows_affected() > 0)
     }
+
+    async fn replace_discovered_tables(
+        &self,
+        connector_id: &str,
+        tables: &[DiscoveredTable],
+    ) -> Result<(), ApiError> {
+        let mut transaction = self.pool.begin().await.map_err(db_error)?;
+
+        sqlx::query("DELETE FROM data_source_tables WHERE connector_id = ?")
+            .bind(connector_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(db_error)?;
+
+        for table in tables {
+            let columns_json = serde_json::to_string(&table.columns).map_err(|err| {
+                ApiError::new(
+                    500,
+                    ErrorCode::InternalError,
+                    format!("the discovered columns could not be serialized: {err}"),
+                )
+            })?;
+
+            sqlx::query(
+                "INSERT INTO data_source_tables (
+                     id, connector_id, schema_name, name, table_type, file_path,
+                     is_queryable, row_count, columns_json, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&table.id)
+            .bind(connector_id)
+            .bind(&table.schema_name)
+            .bind(&table.name)
+            .bind(&table.table_type)
+            .bind(&table.file_path)
+            .bind(table.is_queryable)
+            .bind(table.row_count)
+            .bind(columns_json)
+            .bind(&table.updated_at)
+            .execute(&mut *transaction)
+            .await
+            .map_err(db_error)?;
+        }
+
+        transaction.commit().await.map_err(db_error)
+    }
+
+    async fn list_discovered_tables(
+        &self,
+        connector_id: &str,
+    ) -> Result<Vec<DiscoveredTable>, ApiError> {
+        let rows = sqlx::query(
+            "SELECT id, connector_id, schema_name, name, table_type, file_path,
+                    is_queryable, row_count, columns_json, updated_at
+             FROM data_source_tables
+             WHERE connector_id = ?
+             ORDER BY schema_name, name",
+        )
+        .bind(connector_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)?;
+
+        rows.iter()
+            .map(|row| discovered_table_from_row(row).map_err(db_error))
+            .collect()
+    }
+
+    async fn set_table_queryable(
+        &self,
+        table_id: &str,
+        is_queryable: bool,
+    ) -> Result<bool, ApiError> {
+        let result = sqlx::query("UPDATE data_source_tables SET is_queryable = ? WHERE id = ?")
+            .bind(is_queryable)
+            .bind(table_id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_error)?;
+
+        Ok(result.rows_affected() > 0)
+    }
+}
+
+/// Reads a `data_source_tables` row into its model.
+fn discovered_table_from_row(
+    row: &sqlx::sqlite::SqliteRow,
+) -> Result<DiscoveredTable, sqlx::Error> {
+    let columns_json: String = row.try_get("columns_json")?;
+    let columns: Vec<DiscoveredColumn> =
+        serde_json::from_str(&columns_json).map_err(|err| sqlx::Error::Decode(Box::new(err)))?;
+
+    Ok(DiscoveredTable {
+        id: row.try_get("id")?,
+        connector_id: row.try_get("connector_id")?,
+        schema_name: row.try_get("schema_name")?,
+        name: row.try_get("name")?,
+        table_type: row.try_get("table_type")?,
+        file_path: row.try_get("file_path")?,
+        is_queryable: row.try_get("is_queryable")?,
+        row_count: row.try_get("row_count")?,
+        columns,
+        updated_at: row.try_get("updated_at")?,
+    })
 }
 
 #[async_trait]

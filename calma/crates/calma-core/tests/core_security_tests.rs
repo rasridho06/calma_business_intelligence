@@ -310,3 +310,61 @@ fn error_code_and_api_error_serialize_to_spec_envelope() {
         })
     );
 }
+
+// ---------------------------------------------------------------------------
+// Milestone M2: the safety caps of the query plane (NFR-4) and the upload
+// ceiling (FR-8).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn query_caps_are_clamped_to_the_hard_ceilings() {
+    let mut env = base_prod_env();
+    env.insert("CALMA_QUERY_TIMEOUT_MS".to_string(), "999999".to_string());
+    env.insert("CALMA_QUERY_MAX_ROWS".to_string(), "1000000".to_string());
+    env.insert("CALMA_QUERY_MAX_BYTES".to_string(), "999999999".to_string());
+
+    let config = AppConfig::from_env_map(&env).unwrap();
+    assert_eq!(config.query_caps.timeout_ms, 60_000, "NFR-4 ceiling");
+    assert_eq!(config.query_caps.max_rows, 50_000, "NFR-4 ceiling");
+    assert_eq!(config.query_caps.max_bytes, 20_971_520, "NFR-4 ceiling");
+}
+
+#[test]
+fn query_caps_may_be_lowered_but_the_defaults_are_bounded() {
+    let mut env = base_prod_env();
+    env.insert("CALMA_QUERY_TIMEOUT_MS".to_string(), "1500".to_string());
+    env.insert("CALMA_QUERY_MAX_ROWS".to_string(), "10".to_string());
+
+    let config = AppConfig::from_env_map(&env).unwrap();
+    assert_eq!(config.query_caps.timeout_ms, 1_500);
+    assert_eq!(config.query_caps.max_rows, 10);
+
+    // The defaults are below every ceiling.
+    let config = AppConfig::from_env_map(&base_prod_env()).unwrap();
+    assert!(config.query_caps.timeout_ms <= 60_000);
+    assert!(config.query_caps.max_rows <= 50_000);
+    assert!(config.query_caps.max_bytes <= 20_971_520);
+}
+
+#[test]
+fn a_malformed_cap_is_rejected_with_a_named_error() {
+    let mut env = base_prod_env();
+    env.insert("CALMA_QUERY_MAX_ROWS".to_string(), "many".to_string());
+
+    let err = AppConfig::from_env_map(&env).unwrap_err();
+    assert!(
+        err.contains("CALMA_QUERY_MAX_ROWS"),
+        "expected error mentioning CALMA_QUERY_MAX_ROWS, got: {err}"
+    );
+}
+
+#[test]
+fn the_upload_ceiling_defaults_to_200_mb_and_is_configurable() {
+    let config = AppConfig::from_env_map(&base_prod_env()).unwrap();
+    assert_eq!(config.max_upload_bytes, 209_715_200, "FR-8 default");
+
+    let mut env = base_prod_env();
+    env.insert("CALMA_MAX_UPLOAD_BYTES".to_string(), "1024".to_string());
+    let config = AppConfig::from_env_map(&env).unwrap();
+    assert_eq!(config.max_upload_bytes, 1024);
+}

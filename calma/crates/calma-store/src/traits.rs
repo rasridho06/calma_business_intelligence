@@ -7,7 +7,9 @@
 use async_trait::async_trait;
 use calma_core::ApiError;
 
-use crate::models::{AuditEvent, ConnectorRecord, PublishedDashboardSummary, Session, User};
+use crate::models::{
+    AuditEvent, ConnectorRecord, DiscoveredTable, PublishedDashboardSummary, Session, User,
+};
 
 /// CRUD access to the `users` table.
 #[async_trait]
@@ -23,8 +25,12 @@ pub trait UserRepo {
     /// (`trim().to_ascii_lowercase()`) before calling.
     async fn get_user_by_email(&self, email: &str) -> Result<Option<User>, ApiError>;
 
-    /// Lists all users.
-    async fn list_users(&self) -> Result<Vec<User>, ApiError>;
+    /// Lists the users, ordered by creation time.
+    ///
+    /// `limit` caps the number of returned rows (`None` = no cap); `offset`
+    /// skips the first rows. The HTTP layer always passes a cap, so the
+    /// endpoint cannot be turned into an unbounded read.
+    async fn list_users(&self, limit: Option<i64>, offset: i64) -> Result<Vec<User>, ApiError>;
 
     /// Updates an existing user row.
     async fn update_user(&self, user: &User) -> Result<(), ApiError>;
@@ -79,6 +85,31 @@ pub trait ConnectorRepo {
     /// Deletes a connector; its data source tables cascade away via the
     /// foreign key. Returns `false` when no such connector exists.
     async fn delete_connector(&self, id: &str) -> Result<bool, ApiError>;
+
+    /// Replaces the discovered tables of a connector with the given set.
+    ///
+    /// The replacement happens in one transaction, so a failed discovery
+    /// never leaves a half-updated table list behind (`FR-7`).
+    async fn replace_discovered_tables(
+        &self,
+        connector_id: &str,
+        tables: &[DiscoveredTable],
+    ) -> Result<(), ApiError>;
+
+    /// Lists the discovered tables of a connector, ordered by schema and name.
+    async fn list_discovered_tables(
+        &self,
+        connector_id: &str,
+    ) -> Result<Vec<DiscoveredTable>, ApiError>;
+
+    /// Sets the `is_queryable` flag of a discovered table (`FR-10`).
+    ///
+    /// Returns `false` when no such table exists.
+    async fn set_table_queryable(
+        &self,
+        table_id: &str,
+        is_queryable: bool,
+    ) -> Result<bool, ApiError>;
 }
 
 /// Read-only access to published dashboards (`FR-15`).

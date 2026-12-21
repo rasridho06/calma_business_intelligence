@@ -5,8 +5,8 @@
 
 use calma_core::ErrorCode;
 use calma_store::{
-    AuditEvent, AuditRepo, ConnectorRecord, ConnectorRepo, Session, SessionRepo, SqliteStore, User,
-    UserRepo, UserRole,
+    AuditEvent, AuditRepo, ConnectorRecord, ConnectorRepo, DiscoveredColumn, DiscoveredTable,
+    Session, SessionRepo, SqliteStore, User, UserRepo, UserRole,
 };
 use tempfile::TempDir;
 
@@ -337,6 +337,134 @@ async fn check_constraint_violation_maps_to_validation_error() {
             .is_empty(),
         "the rejected connector must not be stored"
     );
+
+    store.close().await;
+}
+
+#[tokio::test]
+async fn discovered_tables_are_replaced_listed_and_toggled() {
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+
+    let user = sample_user("user-1", "ops@example.com");
+    store
+        .create_user(&user)
+        .await
+        .expect("user must be created");
+    let connector = sample_connector("conn-1", "user-1");
+    store
+        .create_connector(&connector)
+        .await
+        .expect("connector must be created");
+
+    let table = DiscoveredTable {
+        id: "table-1".to_string(),
+        connector_id: "conn-1".to_string(),
+        schema_name: "public".to_string(),
+        name: "orders".to_string(),
+        table_type: "table".to_string(),
+        file_path: None,
+        is_queryable: true,
+        row_count: Some(42),
+        columns: vec![DiscoveredColumn {
+            name: "id".to_string(),
+            data_type: "integer".to_string(),
+            nullable: false,
+            is_primary_key: true,
+        }],
+        updated_at: T1.to_string(),
+    };
+
+    store
+        .replace_discovered_tables("conn-1", std::slice::from_ref(&table))
+        .await
+        .expect("the tables must be stored");
+
+    let listed = store
+        .list_discovered_tables("conn-1")
+        .await
+        .expect("the tables must be readable");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "orders");
+    assert_eq!(listed[0].row_count, Some(42));
+    assert_eq!(listed[0].columns.len(), 1);
+    assert_eq!(listed[0].columns[0].name, "id");
+    assert!(listed[0].columns[0].is_primary_key);
+    assert!(listed[0].is_queryable);
+
+    // The toggle flips the flag (FR-10).
+    assert!(store
+        .set_table_queryable("table-1", false)
+        .await
+        .expect("the toggle must succeed"));
+    let listed = store.list_discovered_tables("conn-1").await.unwrap();
+    assert!(!listed[0].is_queryable);
+
+    // An unknown table is reported, not silently ignored.
+    assert!(!store
+        .set_table_queryable("table-does-not-exist", true)
+        .await
+        .unwrap());
+
+    // A second discovery replaces the first one atomically.
+    let renamed = DiscoveredTable {
+        id: "table-2".to_string(),
+        name: "events".to_string(),
+        schema_name: "analytics".to_string(),
+        ..table.clone()
+    };
+    store
+        .replace_discovered_tables("conn-1", std::slice::from_ref(&renamed))
+        .await
+        .expect("the tables must be replaced");
+    let listed = store.list_discovered_tables("conn-1").await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "events");
+
+    // The tables of one connector never leak into another one.
+    let other = sample_connector("conn-2", "user-1");
+    store
+        .create_connector(&other)
+        .await
+        .expect("the second connector must be created");
+    assert!(store
+        .list_discovered_tables("conn-2")
+        .await
+        .unwrap()
+        .is_empty());
+
+    store.close().await;
+}
+
+#[tokio::test]
+async fn the_user_list_is_paged() {
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+
+    for index in 0..5 {
+        let user = sample_user(&format!("user-{index}"), &format!("ops{index}@example.com"));
+        store
+            .create_user(&user)
+            .await
+            .expect("user must be created");
+    }
+
+    let all = store.list_users(None, 0).await.unwrap();
+    assert_eq!(all.len(), 5);
+
+    let first_page = store.list_users(Some(2), 0).await.unwrap();
+    assert_eq!(first_page.len(), 2);
+
+    let second_page = store.list_users(Some(2), 2).await.unwrap();
+    assert_eq!(second_page.len(), 2);
+    assert_ne!(first_page[0].id, second_page[0].id);
+
+    let tail = store.list_users(Some(2), 4).await.unwrap();
+    assert_eq!(tail.len(), 1);
+
+    // An offset without a limit is allowed as well.
+    let tail = store.list_users(None, 3).await.unwrap();
+    assert_eq!(tail.len(), 2);
 
     store.close().await;
 }

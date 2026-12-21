@@ -6,6 +6,7 @@ members = [
   "crates/calma-auth",
   "crates/calma-api",
   "crates/calma-cli",
+  "crates/calma-connector",
 ]
 
 [workspace.package]
@@ -18,10 +19,11 @@ calma-core = { path = "crates/calma-core" }
 calma-store = { path = "crates/calma-store" }
 calma-auth = { path = "crates/calma-auth" }
 calma-api = { path = "crates/calma-api" }
+calma-connector = { path = "crates/calma-connector" }
 
-axum = "0.8"
+axum = { version = "0.8", features = ["multipart"] }
 tokio = { version = "1", features = ["full"] }
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "tls-rustls-ring", "migrate", "macros"] }
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -47,3 +49,13 @@ tower-http = { version = "0.6", features = ["trace", "cors", "limit", "request-i
 http = "1"
 tempfile = "3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "cookies"] }
+
+# Milestone M2 — the data plane (FR-6 … FR-10a).
+# One Arrow generation for the whole workspace: `datafusion 56` depends on
+# `arrow ^60.1` and `parquet ^60.1` (crates.io, verified 2026-12-21), so the
+# Arrow crates must not float to a different major.
+arrow = "60"
+parquet = "60"
+datafusion = "56"
+sqlparser = "0.63"
+

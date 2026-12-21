@@ -18,6 +18,48 @@ const DEFAULT_PORT: u16 = 8080;
 const DEFAULT_SESSION_TTL_SECS: u64 = 43_200;
 const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 10;
 
+/// The hard ceiling of the query timeout in milliseconds (`NFR-4`).
+pub const MAX_QUERY_TIMEOUT_MS: u64 = 60_000;
+/// The hard ceiling of the returned rows (`NFR-4`).
+pub const MAX_QUERY_ROWS: u64 = 50_000;
+/// The hard ceiling of the transferred bytes — 20 MiB (`NFR-4`).
+pub const MAX_QUERY_BYTES: u64 = 20_971_520;
+/// The default ceiling of an uploaded file — 200 MB (`FR-8`).
+pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 209_715_200;
+
+/// The default query timeout in milliseconds.
+const DEFAULT_QUERY_TIMEOUT_MS: u64 = 30_000;
+/// The default number of returned rows.
+const DEFAULT_QUERY_MAX_ROWS: u64 = 10_000;
+/// The default number of transferred bytes — 5 MiB.
+const DEFAULT_QUERY_MAX_BYTES: u64 = 5_242_880;
+
+/// The safety caps of the query plane (`NFR-4`).
+///
+/// The caps are **ceilings**, not suggestions: a value above the ceiling is
+/// clamped down, so neither an operator nor a client can talk the server
+/// out of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueryCaps {
+    /// The execution timeout in milliseconds.
+    pub timeout_ms: u64,
+    /// The maximum number of returned rows.
+    pub max_rows: u64,
+    /// The maximum number of transferred bytes.
+    pub max_bytes: u64,
+}
+
+impl QueryCaps {
+    /// Build the caps, clamping every value to its hard ceiling.
+    pub fn new(timeout_ms: u64, max_rows: u64, max_bytes: u64) -> Self {
+        Self {
+            timeout_ms: timeout_ms.min(MAX_QUERY_TIMEOUT_MS),
+            max_rows: max_rows.min(MAX_QUERY_ROWS),
+            max_bytes: max_bytes.min(MAX_QUERY_BYTES),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnvMode {
     Development,
@@ -121,6 +163,10 @@ pub struct AppConfig {
     pub session_ttl_secs: u64,
     pub bootstrap_token: Option<SecretString>,
     pub shutdown_timeout_secs: u64,
+    /// The safety caps of the query plane (`NFR-4`).
+    pub query_caps: QueryCaps,
+    /// The ceiling of an uploaded file in bytes (`FR-8`).
+    pub max_upload_bytes: u64,
 }
 
 impl fmt::Debug for AppConfig {
@@ -135,6 +181,8 @@ impl fmt::Debug for AppConfig {
             .field("session_ttl_secs", &self.session_ttl_secs)
             .field("bootstrap_token", &self.bootstrap_token)
             .field("shutdown_timeout_secs", &self.shutdown_timeout_secs)
+            .field("query_caps", &self.query_caps)
+            .field("max_upload_bytes", &self.max_upload_bytes)
             .finish()
     }
 }
@@ -228,6 +276,32 @@ impl AppConfig {
             DEFAULT_SHUTDOWN_TIMEOUT_SECS,
         )?;
 
+        // The query caps are clamped to the hard ceilings of `NFR-4`: an
+        // operator may lower them, never raise them.
+        let query_caps = QueryCaps::new(
+            parse_positive_u64(
+                env.get("CALMA_QUERY_TIMEOUT_MS").map(String::as_str),
+                "CALMA_QUERY_TIMEOUT_MS",
+                DEFAULT_QUERY_TIMEOUT_MS,
+            )?,
+            parse_positive_u64(
+                env.get("CALMA_QUERY_MAX_ROWS").map(String::as_str),
+                "CALMA_QUERY_MAX_ROWS",
+                DEFAULT_QUERY_MAX_ROWS,
+            )?,
+            parse_positive_u64(
+                env.get("CALMA_QUERY_MAX_BYTES").map(String::as_str),
+                "CALMA_QUERY_MAX_BYTES",
+                DEFAULT_QUERY_MAX_BYTES,
+            )?,
+        );
+
+        let max_upload_bytes = parse_positive_u64(
+            env.get("CALMA_MAX_UPLOAD_BYTES").map(String::as_str),
+            "CALMA_MAX_UPLOAD_BYTES",
+            DEFAULT_MAX_UPLOAD_BYTES,
+        )?;
+
         Ok(Self {
             env: env_mode,
             data_dir,
@@ -238,6 +312,8 @@ impl AppConfig {
             session_ttl_secs,
             bootstrap_token,
             shutdown_timeout_secs,
+            query_caps,
+            max_upload_bytes,
         })
     }
 }

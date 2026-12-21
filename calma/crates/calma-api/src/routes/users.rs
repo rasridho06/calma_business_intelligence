@@ -1,6 +1,6 @@
 //! User administration: list, create and update users (admin only, `FR-4`).
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use calma_auth::{hash_password, normalize_email};
@@ -38,14 +38,43 @@ pub struct UpdateUserRequest {
     pub disabled: Option<bool>,
 }
 
-/// List all users (admin only).
+/// The default number of users returned by `GET /api/v1/users`.
+const DEFAULT_USER_PAGE_SIZE: i64 = 100;
+/// The largest number of users `GET /api/v1/users` returns in one answer.
+const MAX_USER_PAGE_SIZE: i64 = 500;
+
+/// The query parameters of `GET /api/v1/users`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListUsersQuery {
+    /// The number of users to return (at most `MAX_USER_PAGE_SIZE`).
+    pub limit: Option<i64>,
+    /// The number of users to skip.
+    pub offset: Option<i64>,
+}
+
+/// List the users (admin only).
+///
+/// The answer is **paged**: without `limit` the endpoint returns at most
+/// `DEFAULT_USER_PAGE_SIZE` users, so the list cannot grow without bound.
 pub async fn list_users(
     State(state): State<AppState>,
     auth: AuthUser,
+    Query(query): Query<ListUsersQuery>,
 ) -> ApiResult<Json<Vec<UserDto>>> {
     require_role(auth.user.role, &[UserRole::Admin])?;
 
-    let users = state.store().list_users().await.map_err(ApiFailure::from)?;
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_USER_PAGE_SIZE)
+        .clamp(1, MAX_USER_PAGE_SIZE);
+    let offset = query.offset.unwrap_or(0).max(0);
+
+    let users = state
+        .store()
+        .list_users(Some(limit), offset)
+        .await
+        .map_err(ApiFailure::from)?;
     Ok(Json(users.iter().map(UserDto::from).collect()))
 }
 
@@ -156,7 +185,11 @@ pub async fn update_user(
         && !user.disabled
         && (new_disabled || new_role != UserRole::Admin);
     if loses_admin {
-        let others = state.store().list_users().await.map_err(ApiFailure::from)?;
+        let others = state
+            .store()
+            .list_users(None, 0)
+            .await
+            .map_err(ApiFailure::from)?;
         let remaining = others
             .iter()
             .filter(|other| other.id != user.id && other.role == UserRole::Admin && !other.disabled)

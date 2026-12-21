@@ -122,3 +122,41 @@ pub struct PublishedDashboardSummary {
     pub published_commit_id: Option<String>,
     pub updated_at: String,
 }
+
+/// One column of a discovered table (`FR-7`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredColumn {
+    /// The column name.
+    pub name: String,
+    /// The data type as reported by the source system.
+    pub data_type: String,
+    /// Whether the column accepts `NULL`.
+    pub nullable: bool,
+    /// Whether the column is part of the primary key.
+    pub is_primary_key: bool,
+}
+
+/// A `data_source_tables` row: one table, view or Parquet file that was
+/// discovered on a connector (`FR-7`, `FR-8`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredTable {
+    pub id: String,
+    /// The connector this table belongs to.
+    pub connector_id: String,
+    /// The schema (PostgreSQL) or database (ClickHouse) of the table.
+    pub schema_name: String,
+    /// The table name.
+    pub name: String,
+    /// `table`, `view`, `materialized_view` or `parquet`.
+    pub table_type: String,
+    /// The path of the materialized Parquet file (local files only).
+    pub file_path: Option<String>,
+    /// Whether an editor may query this table (`FR-10`).
+    pub is_queryable: bool,
+    /// The number of rows, when the source reported one.
+    pub row_count: Option<i64>,
+    /// The columns of the table.
+    pub columns: Vec<DiscoveredColumn>,
+    pub updated_at: String,
+}

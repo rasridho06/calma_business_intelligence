@@ -259,7 +259,7 @@ async fn prepare_bootstrap_token(
     }
 
     let users = store
-        .list_users()
+        .list_users(None, 0)
         .await
         .map_err(|err| format!("failed to read the users table: {err}"))?;
     if !users.is_empty() {
@@ -319,7 +319,7 @@ pub async fn bootstrap_admin(args: &BootstrapAdminArgs) -> Result<(), String> {
     let store = open_store(&config).await?;
 
     let users = store
-        .list_users()
+        .list_users(None, 0)
         .await
         .map_err(|err| format!("failed to read the users table: {err}"))?;
     if !users.is_empty() {

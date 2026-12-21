@@ -80,7 +80,7 @@ pub async fn bootstrap(
 
     if !state
         .store()
-        .list_users()
+        .list_users(None, 0)
         .await
         .map_err(ApiFailure::from)?
         .is_empty()

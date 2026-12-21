@@ -1471,7 +1471,7 @@ async fn bootstrap_with_a_wrong_token_is_rejected_and_creates_no_user() {
     let users = app
         .state
         .store()
-        .list_users()
+        .list_users(None, 0)
         .await
         .expect("the users must be readable");
     assert!(
@@ -1590,7 +1590,7 @@ async fn creating_a_user_with_a_duplicate_email_in_another_case_conflicts() {
     let users = app
         .state
         .store()
-        .list_users()
+        .list_users(None, 0)
         .await
         .expect("the users must be readable");
     assert_eq!(users.len(), 1, "only one user may exist: {users:?}");
@@ -1638,4 +1638,65 @@ async fn a_login_with_an_empty_email_is_rate_limited() {
         response.json()["error"]["code"],
         serde_json::json!("RATE_LIMITED")
     );
+}
+
+#[tokio::test]
+async fn the_user_list_is_paged_and_capped() {
+    let app = TestApp::new().await;
+    app.bootstrap_admin("ops@example.com", "StrongPass!2026")
+        .await;
+    let cookie = app.login("ops@example.com", "StrongPass!2026").await;
+
+    // Three editors besides the administrator.
+    for index in 0..3 {
+        let created = app
+            .create_user(&cookie, &format!("editor{index}@example.com"), "editor")
+            .await;
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    }
+
+    // Without a limit the answer is capped at the default page size.
+    let response = app
+        .send(with_cookie(empty_request("GET", "/api/v1/users"), &cookie))
+        .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    let users = response.json();
+    let users = users.as_array().expect("the answer must be an array");
+    assert_eq!(users.len(), 4, "the administrator plus three editors");
+
+    // `limit` caps the answer.
+    let response = app
+        .send(with_cookie(
+            empty_request("GET", "/api/v1/users?limit=2"),
+            &cookie,
+        ))
+        .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    assert_eq!(response.json().as_array().expect("an array").len(), 2);
+
+    // `offset` skips the first rows.
+    let response = app
+        .send(with_cookie(
+            empty_request("GET", "/api/v1/users?limit=2&offset=2"),
+            &cookie,
+        ))
+        .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    let page = response.json();
+    let page = page.as_array().expect("an array");
+    assert_eq!(page.len(), 2);
+    assert_eq!(
+        page[0]["email"], "editor1@example.com",
+        "the page must start at the offset"
+    );
+
+    // A limit above the ceiling is clamped, not honoured.
+    let response = app
+        .send(with_cookie(
+            empty_request("GET", "/api/v1/users?limit=100000"),
+            &cookie,
+        ))
+        .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    assert_eq!(response.json().as_array().expect("an array").len(), 4);
 }
