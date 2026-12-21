@@ -23,6 +23,7 @@ pub mod postgres;
 pub mod redact;
 pub mod registry;
 pub mod secret;
+pub mod sqlguard;
 
 pub use allowlist::{ensure_host_allowed, every_address_allowed};
 pub use clickhouse::ClickHouseEngine;
@@ -36,3 +37,4 @@ pub use postgres::PostgresEngine;
 pub use redact::{sanitize_error, sanitize_error_with_secret};
 pub use registry::{EngineFactory, EngineRegistry};
 pub use secret::decrypt_secret;
+pub use sqlguard::{guard, guard_expression, GuardError, GuardPlan, SqlDialect};

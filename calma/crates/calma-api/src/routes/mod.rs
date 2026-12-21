@@ -4,6 +4,7 @@ pub mod auth;
 pub mod connectors;
 pub mod dashboards;
 pub mod health;
+pub mod query;
 pub mod rbac_stubs;
 pub mod users;
 
@@ -68,6 +69,10 @@ pub fn build_api_router(state: AppState) -> Router {
     let admin_routes = Router::new()
         .route("/v1/users", get(users::list_users).post(users::create_user))
         .route("/v1/users/{id}", patch(users::update_user))
+        .route(
+            "/v1/connectors/{id}/tables/{table_id}",
+            patch(connectors::toggle_table_queryable),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::middleware::guard_admin,
@@ -86,7 +91,8 @@ pub fn build_api_router(state: AppState) -> Router {
             "/v1/connectors/{id}",
             patch(connectors::update_connector).delete(connectors::delete_connector),
         )
-        .route("/v1/query/execute", post(rbac_stubs::query_execute))
+        .route("/v1/connectors/{id}/test", post(connectors::test_connector))
+        .route("/v1/query/execute", post(query::execute_query))
         .route("/v1/sync-pipelines", post(rbac_stubs::sync_pipelines))
         .route(
             "/v1/commits",

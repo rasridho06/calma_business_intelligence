@@ -114,6 +114,26 @@ impl TestApp {
         self.send(req).await
     }
 
+    async fn patch_json(
+        &self,
+        path: &str,
+        body: serde_json::Value,
+        cookie: Option<&str>,
+    ) -> TestResponse {
+        let mut builder = Request::builder()
+            .method("PATCH")
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ORIGIN, ORIGIN);
+        if let Some(c) = cookie {
+            builder = builder.header(header::COOKIE, c);
+        }
+        let req = builder
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        self.send(req).await
+    }
+
     async fn get(&self, path: &str, cookie: Option<&str>) -> TestResponse {
         let mut builder = Request::builder().method("GET").uri(path);
         if let Some(c) = cookie {
@@ -373,4 +393,248 @@ async fn ec_4_malformed_utf8_csv_returns_400_with_line_details() {
     assert_eq!(json["error"]["code"], "VALIDATION_ERROR");
     let msg = json["error"]["message"].as_str().unwrap_or_default();
     assert!(msg.contains("line 3"), "expected line number in '{msg}'");
+}
+
+#[tokio::test]
+async fn ac_7_guarded_query_plane_and_table_queryability_toggle() {
+    let app = TestApp::with_env(&[]).await;
+    let admin_cookie = app.bootstrap_admin_cookie().await;
+    let editor_cookie = app
+        .create_user_cookie(&admin_cookie, "editor@example.com", "editor")
+        .await;
+    let viewer_cookie = app
+        .create_user_cookie(&admin_cookie, "viewer@example.com", "viewer")
+        .await;
+
+    let csv = b"id,amount\n1,10\n2,20\n3,30\n4,40\n";
+    let boundary = "----calma-m2-query-boundary";
+    let upload_body = build_multipart_body(
+        boundary,
+        &[("name", "Local Sales"), ("tableName", "orders")],
+        ("file", "orders.csv", csv),
+    );
+    let uploaded = app
+        .post_multipart(
+            "/api/v1/connectors/upload",
+            boundary,
+            upload_body,
+            &editor_cookie,
+        )
+        .await;
+    assert_eq!(uploaded.status, StatusCode::CREATED);
+    let dto = uploaded.json();
+    let connector_id = dto["id"].as_str().unwrap().to_string();
+    let table_id = dto["tables"][0]["id"].as_str().unwrap().to_string();
+
+    // Editor executes a real read-only SELECT (`AC-7`).
+    let ok = app
+        .post_json(
+            "/api/v1/query/execute",
+            serde_json::json!({
+                "connectorId": connector_id,
+                "sql": "SELECT count(*) AS cnt FROM orders"
+            }),
+            Some(&editor_cookie),
+        )
+        .await;
+    assert_eq!(ok.status, StatusCode::OK, "{:?}", ok.json());
+    let ok_json = ok.json();
+    assert_eq!(ok_json["rowCount"], 1);
+    assert_eq!(ok_json["rows"][0][0], 4);
+    assert_eq!(ok_json["columns"][0]["name"], "cnt");
+    assert!(ok_json["elapsedMs"].is_u64());
+
+    // Viewer gets 403 Forbidden (`FR-9`, `AC-4`).
+    let viewer_resp = app
+        .post_json(
+            "/api/v1/query/execute",
+            serde_json::json!({
+                "connectorId": connector_id,
+                "sql": "SELECT count(*) FROM orders"
+            }),
+            Some(&viewer_cookie),
+        )
+        .await;
+    assert_eq!(viewer_resp.status, StatusCode::FORBIDDEN);
+
+    // Mutations, multi-statement, EXPLAIN ANALYZE, and unparsable SQL -> 400 QUERY_NOT_READ_ONLY (`AC-7`, `AC-13`).
+    for bad_sql in [
+        "DROP TABLE orders",
+        "SELECT 1; DELETE FROM orders",
+        "EXPLAIN ANALYZE DELETE FROM orders",
+        "SELEC ??? FROM !!!",
+    ] {
+        let resp = app
+            .post_json(
+                "/api/v1/query/execute",
+                serde_json::json!({
+                    "connectorId": connector_id,
+                    "sql": bad_sql
+                }),
+                Some(&editor_cookie),
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::BAD_REQUEST, "sql={bad_sql}");
+        assert_eq!(
+            resp.json()["error"]["code"],
+            "QUERY_NOT_READ_ONLY",
+            "sql={bad_sql}"
+        );
+    }
+
+    // Unknown table fails closed with 403 for non-admin (`FR-10a.4`).
+    let unknown_resp = app
+        .post_json(
+            "/api/v1/query/execute",
+            serde_json::json!({
+                "connectorId": connector_id,
+                "sql": "SELECT * FROM ghost_table"
+            }),
+            Some(&editor_cookie),
+        )
+        .await;
+    assert_eq!(unknown_resp.status, StatusCode::FORBIDDEN);
+
+    // Editor cannot toggle is_queryable (admin only).
+    let editor_toggle = app
+        .patch_json(
+            &format!("/api/v1/connectors/{connector_id}/tables/{table_id}"),
+            serde_json::json!({ "isQueryable": false }),
+            Some(&editor_cookie),
+        )
+        .await;
+    assert_eq!(editor_toggle.status, StatusCode::FORBIDDEN);
+
+    // Admin disables `orders` -> editor gets 403 (`AC-7`).
+    let admin_toggle = app
+        .patch_json(
+            &format!("/api/v1/connectors/{connector_id}/tables/{table_id}"),
+            serde_json::json!({ "isQueryable": false }),
+            Some(&admin_cookie),
+        )
+        .await;
+    assert_eq!(admin_toggle.status, StatusCode::OK);
+    assert_eq!(admin_toggle.json()["isQueryable"], false);
+
+    let blocked = app
+        .post_json(
+            "/api/v1/query/execute",
+            serde_json::json!({
+                "connectorId": connector_id,
+                "sql": "SELECT * FROM orders"
+            }),
+            Some(&editor_cookie),
+        )
+        .await;
+    assert_eq!(blocked.status, StatusCode::FORBIDDEN);
+
+    // Admin can still query the disabled table.
+    let admin_ok = app
+        .post_json(
+            "/api/v1/query/execute",
+            serde_json::json!({
+                "connectorId": connector_id,
+                "sql": "SELECT count(*) AS cnt FROM orders"
+            }),
+            Some(&admin_cookie),
+        )
+        .await;
+    assert_eq!(admin_ok.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn ec_5_query_row_truncation_and_byte_cap_are_enforced() {
+    let app = TestApp::with_env(&[]).await;
+    let admin_cookie = app.bootstrap_admin_cookie().await;
+
+    let csv = b"id,note\n1,aaaaaaaaaa\n2,bbbbbbbbbb\n3,cccccccccc\n4,dddddddddd\n";
+    let boundary = "----calma-m2-caps-boundary";
+    let upload_body = build_multipart_body(
+        boundary,
+        &[("name", "Caps Data"), ("tableName", "items")],
+        ("file", "items.csv", csv),
+    );
+    let uploaded = app
+        .post_multipart(
+            "/api/v1/connectors/upload",
+            boundary,
+            upload_body,
+            &admin_cookie,
+        )
+        .await;
+    assert_eq!(uploaded.status, StatusCode::CREATED);
+    let connector_id = uploaded.json()["id"].as_str().unwrap().to_string();
+
+    let truncated = app
+        .post_json(
+            "/api/v1/query/execute",
+            serde_json::json!({
+                "connectorId": connector_id,
+                "sql": "SELECT id, note FROM items ORDER BY id",
+                "maxRows": 2
+            }),
+            Some(&admin_cookie),
+        )
+        .await;
+    assert_eq!(truncated.status, StatusCode::OK);
+    let tj = truncated.json();
+    assert_eq!(tj["rowCount"], 2);
+    assert_eq!(tj["truncated"], true);
+
+    let byte_limited = app
+        .post_json(
+            "/api/v1/query/execute",
+            serde_json::json!({
+                "connectorId": connector_id,
+                "sql": "SELECT id, note FROM items ORDER BY id",
+                "maxBytes": 10
+            }),
+            Some(&admin_cookie),
+        )
+        .await;
+    assert_eq!(byte_limited.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(byte_limited.json()["error"]["code"], "BYTE_LIMIT_EXCEEDED");
+}
+
+#[tokio::test]
+async fn ac_5_unreachable_connector_test_returns_200_error_and_zero_mock_tables() {
+    let app = TestApp::with_env(&[]).await;
+    let admin_cookie = app.bootstrap_admin_cookie().await;
+
+    let created = app
+        .post_json(
+            "/api/v1/connectors",
+            serde_json::json!({
+                "name": "Unreachable PG",
+                "type": "postgres",
+                "host": "127.0.0.1",
+                "port": 1,
+                "database": "postgres",
+                "username": "postgres",
+                "password": "super-secret-password-never-leaked"
+            }),
+            Some(&admin_cookie),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let connector_id = created.json()["id"].as_str().unwrap().to_string();
+
+    let tested = app
+        .post_json(
+            &format!("/api/v1/connectors/{connector_id}/test"),
+            serde_json::json!({}),
+            Some(&admin_cookie),
+        )
+        .await;
+    assert_eq!(tested.status, StatusCode::OK);
+    let body = tested.json();
+    assert_eq!(body["success"], false);
+    assert_eq!(body["status"], "error");
+    assert_eq!(body["tables"].as_array().unwrap().len(), 0);
+    let err_msg = body["error"].as_str().unwrap_or_default();
+    assert!(!err_msg.is_empty(), "must include real connection error");
+    assert!(
+        !err_msg.contains("super-secret-password-never-leaked"),
+        "secret must never leak into error message"
+    );
 }

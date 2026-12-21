@@ -12,18 +12,10 @@ use calma_store::UserRole;
 use crate::middleware::{require_role, AuthUser};
 use crate::{ApiFailure, ApiResult};
 
-/// The roles that may use the M2–M4 write plane.
+/// The roles that may use the M3–M4 write plane.
 const WRITE_ROLES: [UserRole; 2] = [UserRole::Admin, UserRole::Editor];
 
-/// `POST /api/v1/query/execute` — implemented in M2.
-pub async fn query_execute(auth: AuthUser) -> ApiResult<Response> {
-    require_role(auth.user.role, &WRITE_ROLES)?;
-    Ok(not_implemented(
-        "query execution is implemented in Milestone M2",
-    ))
-}
-
-/// `POST /api/v1/sync-pipelines` — implemented in M2/M3.
+/// `POST /api/v1/sync-pipelines` — implemented in M3.
 pub async fn sync_pipelines(auth: AuthUser) -> ApiResult<Response> {
     require_role(auth.user.role, &WRITE_ROLES)?;
     Ok(not_implemented(

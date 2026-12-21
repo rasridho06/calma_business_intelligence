@@ -974,7 +974,6 @@ async fn not_implemented_stub_answers_501_with_not_implemented_code() {
     let cookie = app.login("ops@example.com", "StrongPass!2026").await;
 
     for (method, path) in [
-        ("POST", "/api/v1/query/execute"),
         ("POST", "/api/v1/sync-pipelines"),
         ("GET", "/api/v1/commits"),
         ("POST", "/api/v1/commits"),

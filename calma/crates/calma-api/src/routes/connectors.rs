@@ -8,7 +8,8 @@ use axum::extract::{Multipart, Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use calma_connector::{
-    detect_upload_format, materialize_uploaded_file, validate_table_name, IngestError,
+    decrypt_secret, detect_upload_format, materialize_uploaded_file, validate_table_name,
+    EngineContext, EngineError, EngineRegistry, IngestError,
 };
 use calma_core::{ApiError, ErrorCode};
 use calma_store::{ConnectorRecord, ConnectorRepo, DiscoveredColumn, DiscoveredTable, UserRole};
@@ -747,6 +748,232 @@ pub async fn upload_connector_file(
         StatusCode::CREATED,
         Json(ConnectorDto::with_tables(&record, &persisted_tables)),
     ))
+}
+
+/// Response body of `POST /api/v1/connectors/:id/test` (`AC-5`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestConnectorResponse {
+    pub success: bool,
+    pub status: String,
+    pub error: Option<String>,
+    pub tables: Vec<DiscoveredTableDto>,
+}
+
+/// Request body of `PATCH /api/v1/connectors/:id/tables/:tableId` (`FR-10`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToggleTableRequest {
+    pub is_queryable: bool,
+}
+
+/// Response body of `PATCH /api/v1/connectors/:id/tables/:tableId`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToggleTableResponse {
+    pub id: String,
+    pub is_queryable: bool,
+}
+
+/// Test a connector against its real source system and persist discovered
+/// tables (`FR-7`, `AC-5`, `EC-2`, `EC-13`).
+pub async fn test_connector(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<TestConnectorResponse>> {
+    require_role(auth.user.role, &[UserRole::Admin, UserRole::Editor])?;
+
+    let mut connector = state
+        .store()
+        .get_connector(&id)
+        .await
+        .map_err(ApiFailure::from)?
+        .ok_or_else(|| {
+            ApiFailure::from(ApiError::new(
+                404,
+                ErrorCode::NotFound,
+                "connector not found",
+            ))
+        })?;
+
+    let secret = decrypt_secret(state.cipher(), &connector)
+        .map_err(|e| ApiFailure::from(e.into_api_error()))?;
+
+    let existing_tables = state
+        .store()
+        .list_discovered_tables(&connector.id)
+        .await
+        .map_err(ApiFailure::from)?;
+
+    let registry = EngineRegistry::with_default_engines();
+    let engine = registry
+        .engine_for(&connector.connector_type)
+        .map_err(|e| ApiFailure::from(e.into_api_error()))?;
+
+    let ctx = EngineContext::new(&connector, secret, state.config().host_allowlist.as_ref())
+        .with_tables(&existing_tables);
+
+    let now = now_rfc3339();
+    match engine.discover(&ctx).await {
+        Ok(mut discovered) => {
+            // Preserve existing table IDs and admin `is_queryable` toggles across re-tests.
+            for tbl in &mut discovered {
+                if let Some(prev) = existing_tables
+                    .iter()
+                    .find(|p| p.schema_name == tbl.schema_name && p.name == tbl.name)
+                {
+                    tbl.id = prev.id.clone();
+                    tbl.is_queryable = prev.is_queryable;
+                }
+            }
+
+            state
+                .store()
+                .replace_discovered_tables(&connector.id, &discovered)
+                .await
+                .map_err(ApiFailure::from)?;
+
+            connector.status = "connected".to_string();
+            connector.last_error = None;
+            connector.last_tested_at = Some(now.clone());
+            connector.updated_at = now;
+            state
+                .store()
+                .update_connector(&connector)
+                .await
+                .map_err(ApiFailure::from)?;
+
+            crate::routes::auth::insert_audit(
+                &state,
+                Some(&auth.user.id),
+                "connector.test",
+                "connector",
+                Some(&connector.id),
+                Some(serde_json::json!({
+                    "success": true,
+                    "tableCount": discovered.len()
+                })),
+            )
+            .await?;
+
+            Ok(Json(TestConnectorResponse {
+                success: true,
+                status: "connected".to_string(),
+                error: None,
+                tables: discovered.iter().map(DiscoveredTableDto::from).collect(),
+            }))
+        }
+        Err(EngineError::HostNotAllowed(msg)) => {
+            // SSRF / allowlist failure rejects immediately with 400 VALIDATION_ERROR (`EC-13`).
+            Err(ApiFailure::from(
+                EngineError::HostNotAllowed(msg).into_api_error(),
+            ))
+        }
+        Err(EngineError::SecretDecryptionFailed) => Err(ApiFailure::from(
+            EngineError::SecretDecryptionFailed.into_api_error(),
+        )),
+        Err(err) => {
+            // Connection / auth / upstream failure persists `status = "error"` and
+            // returns HTTP 200 with `{ success: false, status: "error", tables: [] }` (`AC-5`).
+            let message = match err {
+                EngineError::Connection(m)
+                | EngineError::Authentication(m)
+                | EngineError::Upstream(m)
+                | EngineError::NotReadOnly(m)
+                | EngineError::TableNotQueryable(m) => m,
+                EngineError::Timeout => "connection or discovery timed out".to_string(),
+                EngineError::ByteLimitExceeded => {
+                    "schema discovery response exceeded the byte limit".to_string()
+                }
+                EngineError::HostNotAllowed(_) | EngineError::SecretDecryptionFailed => {
+                    unreachable!()
+                }
+            };
+
+            connector.status = "error".to_string();
+            connector.last_error = Some(message.clone());
+            connector.last_tested_at = Some(now.clone());
+            connector.updated_at = now;
+            state
+                .store()
+                .update_connector(&connector)
+                .await
+                .map_err(ApiFailure::from)?;
+
+            crate::routes::auth::insert_audit(
+                &state,
+                Some(&auth.user.id),
+                "connector.test",
+                "connector",
+                Some(&connector.id),
+                Some(serde_json::json!({ "success": false })),
+            )
+            .await?;
+
+            Ok(Json(TestConnectorResponse {
+                success: false,
+                status: "error".to_string(),
+                error: Some(message),
+                tables: Vec::new(),
+            }))
+        }
+    }
+}
+
+/// Toggle `is_queryable` on a discovered table (`admin` only, `FR-10`, `AC-7`).
+pub async fn toggle_table_queryable(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((connector_id, table_id)): Path<(String, String)>,
+    body: ValidJson<ToggleTableRequest>,
+) -> ApiResult<Json<ToggleTableResponse>> {
+    require_role(auth.user.role, &[UserRole::Admin])?;
+
+    let tables = state
+        .store()
+        .list_discovered_tables(&connector_id)
+        .await
+        .map_err(ApiFailure::from)?;
+
+    if !tables.iter().any(|t| t.id == table_id) {
+        return Err(ApiFailure::from(ApiError::new(
+            404,
+            ErrorCode::NotFound,
+            "discovered table not found for connector",
+        )));
+    }
+
+    let updated = state
+        .store()
+        .set_table_queryable(&table_id, body.0.is_queryable)
+        .await
+        .map_err(ApiFailure::from)?;
+    if !updated {
+        return Err(ApiFailure::from(ApiError::new(
+            404,
+            ErrorCode::NotFound,
+            "discovered table not found",
+        )));
+    }
+
+    crate::routes::auth::insert_audit(
+        &state,
+        Some(&auth.user.id),
+        "connector.table.toggle",
+        "data_source_table",
+        Some(&table_id),
+        Some(serde_json::json!({
+            "connectorId": connector_id,
+            "isQueryable": body.0.is_queryable
+        })),
+    )
+    .await?;
+
+    Ok(Json(ToggleTableResponse {
+        id: table_id,
+        is_queryable: body.0.is_queryable,
+    }))
 }
 
 /// Whether **every** resolved address of a host is allowed.
