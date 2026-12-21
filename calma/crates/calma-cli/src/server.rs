@@ -5,6 +5,7 @@
 use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
@@ -13,6 +14,7 @@ use calma_api::{build_api_router, hash_bootstrap_token, AppState};
 use calma_auth::{hash_password, normalize_email, LoginRateLimiter};
 use calma_core::{AppConfig, SecretCipher};
 use calma_store::{SqliteStore, User, UserRepo, UserRole};
+use calma_sync::{SyncError, SyncWorker, WorkerConfig};
 use rand::{rngs::OsRng, RngCore};
 use uuid::Uuid;
 
@@ -90,6 +92,53 @@ impl ShutdownSignal {
     }
 }
 
+type WorkerTask = (
+    tokio::sync::watch::Sender<bool>,
+    tokio::task::JoinHandle<Result<(), SyncError>>,
+);
+
+fn build_worker(config: &AppConfig, store: &SqliteStore) -> SyncWorker<SqliteStore> {
+    let cipher = Arc::new(SecretCipher::from_key_bytes(config.master_key));
+    SyncWorker::new(
+        Arc::new(store.clone()),
+        cipher,
+        config.host_allowlist.clone(),
+        WorkerConfig::default(),
+    )
+}
+
+fn map_worker_join(
+    res: Result<Result<(), SyncError>, tokio::task::JoinError>,
+) -> Result<(), String> {
+    match res {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(format!("the sync worker failed: {err}")),
+        Err(err) => Err(format!("the sync worker task panicked: {err}")),
+    }
+}
+
+async fn drain_worker_task(
+    worker_tx: Option<&tokio::sync::watch::Sender<bool>>,
+    worker_handle: Option<&mut tokio::task::JoinHandle<Result<(), SyncError>>>,
+    shutdown_timeout_secs: u64,
+) -> Result<(), String> {
+    if let Some(tx) = worker_tx {
+        let _ = tx.send(true);
+    }
+    let Some(handle) = worker_handle else {
+        return Ok(());
+    };
+    match tokio::time::timeout(Duration::from_secs(shutdown_timeout_secs), &mut *handle).await {
+        Ok(join_res) => map_worker_join(join_res),
+        Err(_) => {
+            handle.abort();
+            Err(format!(
+                "the graceful shutdown did not finish within {shutdown_timeout_secs} seconds"
+            ))
+        }
+    }
+}
+
 /// Run `calma serve`.
 ///
 /// The configuration is validated **before** the HTTP port is bound, so a
@@ -104,17 +153,36 @@ pub async fn serve(role: Role, port: Option<u16>, shutdown: ShutdownSignal) -> R
 
     match role {
         Role::Worker => {
-            // The worker role initializes the metadata store but never binds
-            // an HTTP port (`FR-1`).
+            // The worker role initializes the metadata store and runs the sync
+            // worker loop without binding an HTTP port (`FR-1`, `FR-19`).
+            let (worker_tx, worker_rx) = tokio::sync::watch::channel(false);
+            let mut worker_handle = tokio::spawn(build_worker(&config, &store).run(worker_rx));
+
             tracing::info!(
                 role = role.as_str(),
                 data_dir = %config.data_dir.display(),
                 "worker started"
             );
-            shutdown.wait().await;
+
+            let signal = shutdown.wait();
+            tokio::pin!(signal);
+
+            let result = tokio::select! {
+                join_res = &mut worker_handle => map_worker_join(join_res),
+                _ = &mut signal => {
+                    tracing::info!("worker draining");
+                    drain_worker_task(
+                        Some(&worker_tx),
+                        Some(&mut worker_handle),
+                        config.shutdown_timeout_secs,
+                    )
+                    .await
+                }
+            };
+
             tracing::info!("worker draining; closing the metadata store");
             store.close().await;
-            Ok(())
+            result
         }
         Role::All | Role::Api => {
             let bootstrap_token_hash = prepare_bootstrap_token(&config, &store).await?;
@@ -142,6 +210,16 @@ pub async fn serve(role: Role, port: Option<u16>, shutdown: ShutdownSignal) -> R
                 .await
                 .map_err(|err| format!("failed to bind the HTTP port {}: {err}", config.port))?;
 
+            let worker: Option<WorkerTask> = match role {
+                Role::All => {
+                    let (worker_tx, worker_rx) = tokio::sync::watch::channel(false);
+                    let handle = tokio::spawn(build_worker(&config, &store).run(worker_rx));
+                    Some((worker_tx, handle))
+                }
+                Role::Api => None,
+                Role::Worker => unreachable!(),
+            };
+
             tracing::info!(
                 role = role.as_str(),
                 port = config.port,
@@ -149,12 +227,18 @@ pub async fn serve(role: Role, port: Option<u16>, shutdown: ShutdownSignal) -> R
                 "calma is listening"
             );
 
-            serve_with_graceful_shutdown(listener, app, config.shutdown_timeout_secs, shutdown)
-                .await?;
+            let result = serve_with_graceful_shutdown(
+                listener,
+                app,
+                config.shutdown_timeout_secs,
+                shutdown,
+                worker,
+            )
+            .await;
 
             tracing::info!("shutdown complete; closing the metadata store");
             store.close().await;
-            Ok(())
+            result
         }
     }
 }
@@ -173,10 +257,15 @@ async fn serve_with_graceful_shutdown(
     app: Router,
     shutdown_timeout_secs: u64,
     shutdown: ShutdownSignal,
+    worker: Option<WorkerTask>,
 ) -> Result<(), String> {
     // The trigger of the graceful shutdown. It is resolved only when the
     // termination signal arrives, so the server keeps serving until then.
     let (drain_tx, drain_rx) = tokio::sync::oneshot::channel::<()>();
+    let (worker_tx, mut worker_handle) = match worker {
+        Some((tx, handle)) => (Some(tx), Some(handle)),
+        None => (None, None),
+    };
 
     // The `ConnectInfo` is mandatory: without it the per-IP login rate limit
     // would put every client into the `127.0.0.1` bucket (`EC-12`).
@@ -197,35 +286,90 @@ async fn serve_with_graceful_shutdown(
     let signal = shutdown.wait();
     tokio::pin!(signal);
 
-    // The server and the termination signal are polled concurrently: while
-    // the process waits for the signal, the server must keep accepting
-    // connections. Awaiting the signal *before* the server would stall the
-    // whole runtime and the server would never answer a request.
+    // The server, optional worker, and termination signal are polled
+    // concurrently: while waiting for the signal, both HTTP serving and sync
+    // polling must keep running.
     enum Trigger {
         /// The server stopped on its own (an accept error).
         Server(std::io::Result<()>),
+        /// The background worker stopped on its own.
+        Worker(Result<Result<(), SyncError>, tokio::task::JoinError>),
         /// A termination signal arrived.
         Signal,
     }
 
-    let trigger = tokio::select! {
-        result = &mut server => Trigger::Server(result),
-        _ = &mut signal => Trigger::Signal,
+    let trigger = {
+        let worker_done = async {
+            match worker_handle.as_mut() {
+                Some(handle) => handle.await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(worker_done);
+
+        tokio::select! {
+            result = &mut server => Trigger::Server(result),
+            result = &mut worker_done => Trigger::Worker(result),
+            _ = &mut signal => Trigger::Signal,
+        }
     };
 
     match trigger {
-        Trigger::Server(result) => result.map_err(|err| format!("the HTTP server failed: {err}")),
-        Trigger::Signal => {
-            // The signal arrived: only now does the drain budget start.
+        Trigger::Server(result) => {
+            let drain_res = drain_worker_task(
+                worker_tx.as_ref(),
+                worker_handle.as_mut(),
+                shutdown_timeout_secs,
+            )
+            .await;
+            result.map_err(|err| format!("the HTTP server failed: {err}"))?;
+            drain_res
+        }
+        Trigger::Worker(join_res) => {
             let _ = drain_tx.send(());
+            let _ =
+                tokio::time::timeout(Duration::from_secs(shutdown_timeout_secs), &mut server).await;
+            match map_worker_join(join_res) {
+                Ok(()) => Err("the sync worker exited unexpectedly".to_string()),
+                Err(err) => Err(err),
+            }
+        }
+        Trigger::Signal => {
+            // The signal arrived: only now does the shared drain budget start.
+            let _ = drain_tx.send(());
+            if let Some(tx) = &worker_tx {
+                let _ = tx.send(true);
+            }
 
-            match tokio::time::timeout(Duration::from_secs(shutdown_timeout_secs), &mut server)
-                .await
-            {
-                Ok(result) => result.map_err(|err| format!("the HTTP server failed: {err}")),
-                Err(_) => Err(format!(
-                    "the graceful shutdown did not finish within {shutdown_timeout_secs} seconds"
-                )),
+            let drain_res =
+                tokio::time::timeout(Duration::from_secs(shutdown_timeout_secs), async {
+                    let server_fut = &mut server;
+                    let worker_fut = async {
+                        match worker_handle.as_mut() {
+                            Some(handle) => Some(handle.await),
+                            None => None,
+                        }
+                    };
+                    tokio::join!(server_fut, worker_fut)
+                })
+                .await;
+
+            match drain_res {
+                Ok((server_res, worker_res)) => {
+                    server_res.map_err(|err| format!("the HTTP server failed: {err}"))?;
+                    if let Some(join_res) = worker_res {
+                        map_worker_join(join_res)?;
+                    }
+                    Ok(())
+                }
+                Err(_) => {
+                    if let Some(handle) = &worker_handle {
+                        handle.abort();
+                    }
+                    Err(format!(
+                        "the graceful shutdown did not finish within {shutdown_timeout_secs} seconds"
+                    ))
+                }
             }
         }
     }

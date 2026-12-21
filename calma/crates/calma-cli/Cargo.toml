@@ -13,6 +13,7 @@ calma-core = { workspace = true }
 calma-store = { workspace = true }
 calma-auth = { workspace = true }
 calma-api = { workspace = true }
+calma-sync = { workspace = true }
 
 axum = { workspace = true }
 tokio = { workspace = true }

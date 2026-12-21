@@ -10,6 +10,7 @@ pub mod executor;
 pub mod pg_reader;
 pub mod schema;
 pub mod types;
+pub mod worker;
 
 pub use clickhouse_writer::{
     build_insert_query, encode_arrow_stream, staging_table_name, ClickHouseWriter,
@@ -27,3 +28,4 @@ pub use schema::{
     TypeChange, SYSTEM_IS_DELETED_COL, SYSTEM_VERSION_COL,
 };
 pub use types::{map_pg_columns, MappedColumn, PgSourceColumn};
+pub use worker::{SyncWorker, WorkerConfig};
