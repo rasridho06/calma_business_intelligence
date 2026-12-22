@@ -70,6 +70,7 @@ flate2 = "1.1"
 tar = "0.4"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 serde_norway = "0.9"
+libc = "0.2"
 
 # No DWARF debuginfo (DataFusion / Arrow are huge) so local `target/` stays
 # compact and linking uses far less RAM. For backtrace line numbers, run with

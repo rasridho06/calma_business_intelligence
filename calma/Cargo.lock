@@ -961,6 +961,7 @@ dependencies = [
  "chrono",
  "flate2",
  "hex",
+ "libc",
  "serde",
  "serde_json",
  "serde_norway",
@@ -968,6 +969,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "tracing",
  "uuid",
  "zip",
 ]

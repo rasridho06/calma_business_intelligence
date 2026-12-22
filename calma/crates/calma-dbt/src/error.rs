@@ -12,6 +12,7 @@ pub enum DbtError {
     UnsupportedArtifactVersion(String),
     NotFound(String),
     Forbidden(String),
+    RuntimeUnavailable(String),
     Upstream(String),
     Engine(ApiError),
 }
@@ -28,6 +29,9 @@ impl DbtError {
             }
             DbtError::NotFound(msg) => ApiError::new(404, ErrorCode::NotFound, msg),
             DbtError::Forbidden(msg) => ApiError::new(403, ErrorCode::Forbidden, msg),
+            DbtError::RuntimeUnavailable(msg) => {
+                ApiError::new(503, ErrorCode::DbtRuntimeUnavailable, msg)
+            }
             DbtError::Upstream(msg) => ApiError::new(502, ErrorCode::UpstreamError, msg),
             DbtError::Engine(err) => err,
         }
@@ -48,6 +52,7 @@ impl fmt::Display for DbtError {
             | DbtError::UnsupportedArtifactVersion(m)
             | DbtError::NotFound(m)
             | DbtError::Forbidden(m)
+            | DbtError::RuntimeUnavailable(m)
             | DbtError::Upstream(m) => f.write_str(m),
             DbtError::Engine(err) => write!(f, "{err}"),
         }

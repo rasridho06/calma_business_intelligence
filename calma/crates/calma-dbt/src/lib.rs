@@ -6,6 +6,8 @@ pub mod bundle;
 pub mod contracts;
 pub mod error;
 pub mod local_path;
+pub mod runner;
+pub mod runtime;
 
 pub use artifacts::{
     parse_manifest_json, parse_run_results_json, ParsedManifest, MAX_ARTIFACT_BYTES,
@@ -20,3 +22,13 @@ pub use contracts::{
 };
 pub use error::DbtError;
 pub use local_path::{validate_local_project_dir, ValidatedLocalProject};
+pub use runner::{
+    check_packages_yml_policy, parse_dbt_profile_name, render_ephemeral_profiles_yml,
+    run_dbt_subprocess, validate_dbt_selector, BoundedLogTail, CancelReason, SubprocessOutcome,
+    SubprocessResult, SubprocessSpec, MAX_LOG_TAIL_BYTES, MAX_SELECTOR_LEN,
+};
+pub use runtime::{
+    acquire_venv_lock, pinned_dbt_versions, probe_dbt_runtime, resolve_or_provision_runtime,
+    runtime_cannot_be_provisioned, DbtRuntimeMode, DbtRuntimeStatus, PinnedDbtVersions,
+    ResolvedDbtRuntime, VenvLockGuard,
+};

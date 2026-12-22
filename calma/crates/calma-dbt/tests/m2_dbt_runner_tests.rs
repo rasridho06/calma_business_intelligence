@@ -1,0 +1,334 @@
+//! Calma Spec 02 — Milestone M2 unit tests for `calma-dbt` runtime probe,
+//! air-gapped `uv` provisioner, selector/profile/packages guards, bounded log
+//! tail, and POSIX process-group isolation (`AC-1`, `AC-4`, `AC-5`, `AC-7`,
+//! `EC-5`–`EC-8`, `EC-10`).
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use calma_core::{AppConfig, EnvMode, ErrorCode, QueryCaps};
+use calma_dbt::{
+    acquire_venv_lock, check_packages_yml_policy, probe_dbt_runtime, render_ephemeral_profiles_yml,
+    resolve_or_provision_runtime, run_dbt_subprocess, validate_dbt_selector, BoundedLogTail,
+    CancelReason, DbtRuntimeMode, SubprocessOutcome, SubprocessSpec, MAX_LOG_TAIL_BYTES,
+};
+use calma_store::ConnectorRecord;
+use tempfile::TempDir;
+use tokio::sync::watch;
+
+fn test_app_config(data_dir: PathBuf) -> AppConfig {
+    AppConfig {
+        env: EnvMode::Development,
+        data_dir,
+        port: 8080,
+        master_key: [0x11; 32],
+        host_allowlist: None,
+        bootstrap_token: None,
+        allowed_origins: vec![],
+        session_ttl_secs: 3600,
+        shutdown_timeout_secs: 15,
+        query_caps: QueryCaps::new(30_000, 50_000, 20_971_520),
+        max_upload_bytes: 52_428_800,
+        dbt_projects_root: None,
+        python_bin: None,
+        uv_bin: None,
+        uv_find_links: None,
+        dbt_offline: false,
+    }
+}
+
+fn sample_connector(connector_type: &str, host: &str, port: i64, tls: bool) -> ConnectorRecord {
+    ConnectorRecord {
+        id: "c1".into(),
+        name: "wh".into(),
+        connector_type: connector_type.into(),
+        host: Some(host.into()),
+        port: Some(port),
+        database_name: Some("analytics".into()),
+        schema_name: Some("public".into()),
+        username: Some("dbt_user".into()),
+        password_ciphertext: None,
+        password_nonce: None,
+        key_id: None,
+        tls,
+        status: "connected".into(),
+        last_error: None,
+        last_tested_at: None,
+        created_by: "u1".into(),
+        created_at: "2026-12-22T00:00:00.000Z".into(),
+        updated_at: "2026-12-22T00:00:00.000Z".into(),
+    }
+}
+
+#[test]
+fn selector_validation_rejects_flag_and_shell_injection() {
+    assert_eq!(
+        validate_dbt_selector(Some("stg_orders"), "select").unwrap(),
+        Some("stg_orders".into())
+    );
+    assert_eq!(
+        validate_dbt_selector(Some("+fct_sales+"), "select").unwrap(),
+        Some("+fct_sales+".into())
+    );
+    assert_eq!(
+        validate_dbt_selector(Some("tag:daily,model_a model-b@1"), "select").unwrap(),
+        Some("tag:daily,model_a model-b@1".into())
+    );
+    assert_eq!(validate_dbt_selector(None, "select").unwrap(), None);
+    assert_eq!(validate_dbt_selector(Some("   "), "select").unwrap(), None);
+
+    for bad in [
+        "--profiles-dir=/etc",
+        "-s foo",
+        "stg_orders; rm -rf /",
+        "stg_orders && cat /etc/passwd",
+        "stg_orders\n--vars",
+        &"a".repeat(257),
+    ] {
+        let err = validate_dbt_selector(Some(bad), "select").unwrap_err();
+        assert_eq!(
+            err.into_api_error().code,
+            ErrorCode::ValidationError,
+            "expected rejection for selector: {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn ephemeral_profiles_yml_uses_env_var_and_escapes_yaml_values() {
+    let pg = sample_connector("postgres", "db.internal:5432", 5432, true);
+    let pg_yml = render_ephemeral_profiles_yml("jaffle", &pg, "marts_prod", 4).unwrap();
+    assert!(pg_yml.contains("env_var('CALMA_DBT_TARGET_PASSWORD')"));
+    assert!(!pg_yml.contains("SuperS3cret"));
+    let parsed_pg: serde_norway::Value = serde_norway::from_str(&pg_yml).unwrap();
+    assert_eq!(
+        parsed_pg["jaffle"]["outputs"]["calma"]["type"].as_str(),
+        Some("postgres")
+    );
+    assert_eq!(
+        parsed_pg["jaffle"]["outputs"]["calma"]["sslmode"].as_str(),
+        Some("require")
+    );
+    assert_eq!(
+        parsed_pg["jaffle"]["outputs"]["calma"]["dbname"].as_str(),
+        Some("analytics")
+    );
+
+    let ch = sample_connector("clickhouse", "ch.internal", 8443, true);
+    let ch_yml = render_ephemeral_profiles_yml("shop", &ch, "analytics", 2).unwrap();
+    assert!(ch_yml.contains("env_var('CALMA_DBT_TARGET_PASSWORD')"));
+    let parsed_ch: serde_norway::Value = serde_norway::from_str(&ch_yml).unwrap();
+    assert_eq!(
+        parsed_ch["shop"]["outputs"]["calma"]["type"].as_str(),
+        Some("clickhouse")
+    );
+    assert_eq!(
+        parsed_ch["shop"]["outputs"]["calma"]["secure"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        parsed_ch["shop"]["outputs"]["calma"]["schema"].as_str(),
+        Some("analytics")
+    );
+}
+
+#[test]
+fn packages_yml_policy_blocks_network_by_default_and_offline() {
+    let dir = TempDir::new().unwrap();
+    // No packages.yml -> no dbt deps needed
+    assert!(!check_packages_yml_policy(dir.path(), false, true).unwrap());
+
+    // packages.yml without dbt_packages/ -> rejected when allow_network_packages=false or offline=true
+    std::fs::write(dir.path().join("packages.yml"), "packages: []\n").unwrap();
+    let err_default = check_packages_yml_policy(dir.path(), false, false).unwrap_err();
+    assert_eq!(
+        err_default.into_api_error().code,
+        ErrorCode::ValidationError
+    );
+
+    let err_offline = check_packages_yml_policy(dir.path(), true, true).unwrap_err();
+    assert_eq!(
+        err_offline.into_api_error().code,
+        ErrorCode::ValidationError
+    );
+
+    // Allowed when allow_network_packages=true && !offline
+    assert!(check_packages_yml_policy(dir.path(), true, false).unwrap());
+
+    // Vendored dbt_packages/ -> allowed even offline & allow_network_packages=false (no dbt deps needed)
+    std::fs::create_dir_all(dir.path().join("dbt_packages/dbt_utils")).unwrap();
+    assert!(!check_packages_yml_policy(dir.path(), false, true).unwrap());
+}
+
+#[test]
+fn bounded_log_tail_truncates_over_256kib_utf8_safely_and_redacts_split_secrets() {
+    let secret = "SuperS3cretDbtPass!99";
+    let mut tail = BoundedLogTail::new(MAX_LOG_TAIL_BYTES);
+
+    // Feed > 400 KiB of multi-byte UTF-8 ("é" is 2 bytes, "🚀" is 4 bytes)
+    let chunk = "🚀 log line with é unicode padding 1234567890\n";
+    for _ in 0..9_000 {
+        tail.push_bytes(chunk.as_bytes());
+    }
+    // Split secret across two separate push_bytes calls near the tail
+    tail.push_bytes(b"error connecting with password=SuperS3cret");
+    tail.push_bytes(b"DbtPass!99 failed\n");
+
+    let out = tail.finish(&[secret]);
+    assert!(out.starts_with("[...truncated "));
+    assert!(!out.contains(secret), "secret leaked into bounded log tail");
+    assert!(out.contains("[REDACTED]"));
+    // Body after prefix must stay bounded <= MAX_LOG_TAIL_BYTES + small prefix overhead
+    assert!(out.len() <= MAX_LOG_TAIL_BYTES + 128);
+}
+
+#[test]
+fn runtime_probe_and_offline_missing_python_returns_unavailable() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = test_app_config(dir.path().to_path_buf());
+    cfg.python_bin = Some(PathBuf::from("/nonexistent/calma-missing-python"));
+    cfg.dbt_offline = true;
+
+    let status = probe_dbt_runtime(&cfg);
+    assert!(!status.available);
+    assert_eq!(status.mode, DbtRuntimeMode::Unavailable);
+    assert!(status.offline_mode);
+    assert!(status.last_error.is_some());
+
+    let err = resolve_or_provision_runtime(&cfg, "postgres").unwrap_err();
+    let api_err = err.into_api_error();
+    assert_eq!(api_err.status, 503);
+    assert_eq!(api_err.code, ErrorCode::DbtRuntimeUnavailable);
+
+    // EC-5: Advisory lock on dbt-venv.lock serializes concurrent holders
+    let lock_path = dir.path().join("dbt-venv.lock");
+    let guard = acquire_venv_lock(&lock_path).unwrap();
+    let lock_path_clone = lock_path.clone();
+    let handle = std::thread::spawn(move || {
+        let _g2 = acquire_venv_lock(&lock_path_clone).unwrap();
+        std::time::Instant::now()
+    });
+    std::thread::sleep(Duration::from_millis(80));
+    let released_at = std::time::Instant::now();
+    drop(guard);
+    let acquired_at = handle.join().unwrap();
+    assert!(
+        acquired_at >= released_at,
+        "second holder should not acquire lock before first releases"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn subprocess_runner_env_clear_timeout_process_group_kill_and_cancel() {
+    let dir = TempDir::new().unwrap();
+    let run_dir = dir.path().join("run1");
+    std::fs::create_dir_all(&run_dir).unwrap();
+
+    // 1. Verify env_clear strips CALMA_MASTER_KEY & CALMA_BOOTSTRAP_TOKEN while passing CALMA_DBT_TARGET_PASSWORD
+    std::env::set_var("CALMA_MASTER_KEY", "test-master-key-must-not-leak");
+    std::env::set_var("CALMA_BOOTSTRAP_TOKEN", "test-bootstrap-must-not-leak");
+    let (_tx, rx) = watch::channel(CancelReason::None);
+    let res = run_dbt_subprocess(
+        SubprocessSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                "-c".into(),
+                "echo MK=${CALMA_MASTER_KEY:-ABSENT} BT=${CALMA_BOOTSTRAP_TOKEN:-ABSENT} PW=${CALMA_DBT_TARGET_PASSWORD:-ABSENT}".into(),
+            ],
+            cwd: run_dir.clone(),
+            home_dir: run_dir.clone(),
+            venv_dir: None,
+            target_password: "SuperS3cretDbtPass!99".into(),
+            timeout: Duration::from_secs(10),
+            grace_period: Duration::from_secs(1),
+        },
+        rx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.outcome, SubprocessOutcome::Exited { code: 0 });
+    assert!(res.log_tail.contains("MK=ABSENT"));
+    assert!(res.log_tail.contains("BT=ABSENT"));
+    assert!(res.log_tail.contains("PW=[REDACTED]"));
+    assert!(!res.log_tail.contains("SuperS3cretDbtPass!99"));
+
+    // 2. Timeout kills entire process group including grandchild sleep
+    let pid_file = run_dir.join("grandchild.pid");
+    let (_tx2, rx2) = watch::channel(CancelReason::None);
+    let res_to = run_dbt_subprocess(
+        SubprocessSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                "-c".into(),
+                format!("sleep 60 & echo $! > {} ; wait", pid_file.display()),
+            ],
+            cwd: run_dir.clone(),
+            home_dir: run_dir.clone(),
+            venv_dir: None,
+            target_password: String::new(),
+            timeout: Duration::from_millis(400),
+            grace_period: Duration::from_millis(200),
+        },
+        rx2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_to.outcome, SubprocessOutcome::TimedOut);
+    if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
+        if let Ok(gpid) = pid_str.trim().parse::<i32>() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let alive = unsafe { libc::kill(gpid, 0) } == 0;
+            assert!(!alive, "grandchild pid {gpid} survived process-group kill");
+        }
+    }
+
+    // 3. Cancel & ServerShutdown signals
+    let (tx3, rx3) = watch::channel(CancelReason::None);
+    let run_dir3 = run_dir.clone();
+    let cancel_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = tx3.send(CancelReason::UserCancelled);
+    });
+    let res_cancel = run_dbt_subprocess(
+        SubprocessSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), "sleep 30".into()],
+            cwd: run_dir3.clone(),
+            home_dir: run_dir3,
+            venv_dir: None,
+            target_password: String::new(),
+            timeout: Duration::from_secs(10),
+            grace_period: Duration::from_millis(200),
+        },
+        rx3,
+    )
+    .await
+    .unwrap();
+    cancel_task.await.unwrap();
+    assert_eq!(res_cancel.outcome, SubprocessOutcome::Cancelled);
+
+    let (tx4, rx4) = watch::channel(CancelReason::None);
+    let run_dir4 = run_dir.clone();
+    let sd_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = tx4.send(CancelReason::ServerShutdown);
+    });
+    let res_sd = run_dbt_subprocess(
+        SubprocessSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), "sleep 30".into()],
+            cwd: run_dir4.clone(),
+            home_dir: run_dir4,
+            venv_dir: None,
+            target_password: String::new(),
+            timeout: Duration::from_secs(10),
+            grace_period: Duration::from_millis(200),
+        },
+        rx4,
+    )
+    .await
+    .unwrap();
+    sd_task.await.unwrap();
+    assert_eq!(res_sd.outcome, SubprocessOutcome::ServerShutdown);
+}
