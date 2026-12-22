@@ -853,6 +853,14 @@ pub fn compile_chart_query(
     let mut group_by_items: Vec<String> = Vec::new();
     let mut metric_alias_by_id: HashMap<&str, String> = HashMap::new();
     let mut seen_metric_aliases: HashSet<String> = HashSet::new();
+    // ORDER BY expression per time column. The SELECT list aliases the grain
+    // expression with the *source column name* (`toStartOfDay(t) AS t`), so the
+    // alias collides with the underlying column. ClickHouse resolves such a
+    // name to the column (default `prefer_column_name_to_alias=1`), which would
+    // make `ORDER BY t` point at the raw column instead of the group key and
+    // fail with `NOT_AN_AGGREGATE` (code 215). Ordering by the grain expression
+    // itself matches the GROUP BY key in both dialects.
+    let mut time_order_expr: HashMap<&str, String> = HashMap::new();
 
     if let Some(time_col) = chart.time_column.as_deref() {
         let quoted_col = quote_ident(dialect, time_col)?;
@@ -861,7 +869,8 @@ pub fn compile_chart_query(
             None => quoted_col.clone(),
         };
         select_items.push(format!("{expr_sql} AS {quoted_col}"));
-        group_by_items.push(expr_sql);
+        group_by_items.push(expr_sql.clone());
+        time_order_expr.insert(time_col, expr_sql);
     }
 
     for dim in &chart.dimension_columns {
@@ -1012,7 +1021,10 @@ pub fn compile_chart_query(
             for spec in sort_specs {
                 let col_sql = match metric_alias_by_id.get(spec.column.as_str()) {
                     Some(alias) => alias.clone(),
-                    None => quote_ident(dialect, &spec.column)?,
+                    None => match time_order_expr.get(spec.column.as_str()) {
+                        Some(expr) => expr.clone(),
+                        None => quote_ident(dialect, &spec.column)?,
+                    },
                 };
                 let dir = match spec.direction {
                     SortDirection::Asc => "ASC",
@@ -1407,6 +1419,103 @@ mod tests {
             merged_if,
             "sumIf(amount, (status = 'paid') AND (active = true))"
         );
+    }
+
+    /// Regression (found by the real ClickHouse 24.8 container test, CI run
+    /// 50987053670): the SELECT list aliases the grain expression with the
+    /// *source column name* — `toStartOfDay(order_date) AS order_date`. Because
+    /// the alias collides with the column, ClickHouse resolves the bare name to
+    /// the underlying column (default `prefer_column_name_to_alias=1`), so
+    /// `ORDER BY order_date` no longer matches the GROUP BY key and the query
+    /// fails with `Column _calma_ds.order_date is not under aggregate function
+    /// and not in GROUP BY keys` (code 215, `NOT_AN_AGGREGATE`).
+    /// ORDER BY must therefore use the grain expression itself.
+    #[test]
+    fn order_by_time_column_uses_the_grain_expression_not_the_aliased_column() {
+        let tables = vec![table(
+            "raw_orders",
+            vec![
+                col("region", "String"),
+                col("amount", "Float64"),
+                col("order_date", "DateTime"),
+            ],
+        )];
+        let dataset = sample_dataset("SELECT region, amount, order_date FROM raw_orders FINAL");
+        let metric = sample_metric("GMV", "SUM(amount)", None);
+        let chart = ChartDef {
+            name: "Sales GMV by Day and Region".into(),
+            description: None,
+            dataset_id: "ds-1".into(),
+            chart_type: ChartType::Bar,
+            metric_ids: vec!["m-rev".into()],
+            dimension_columns: vec!["region".into()],
+            time_column: Some("order_date".into()),
+            time_grain: Some(TimeGrain::Day),
+            limit: None,
+            sort: Some(vec![
+                crate::models::SortSpec {
+                    column: "order_date".into(),
+                    direction: SortDirection::Asc,
+                },
+                crate::models::SortSpec {
+                    column: "region".into(),
+                    direction: SortDirection::Asc,
+                },
+            ]),
+            echarts_options: None,
+        };
+
+        let clickhouse = compile_chart_query(
+            SqlDialect::ClickHouse,
+            &dataset,
+            &[("m-rev", &metric)],
+            &chart,
+            &[],
+            &[],
+            &tables,
+            1_000,
+            true,
+            false,
+        )
+        .expect("compile clickhouse");
+
+        assert!(clickhouse
+            .sql
+            .contains("toStartOfDay(`order_date`) AS `order_date`"));
+        assert!(clickhouse
+            .sql
+            .contains("GROUP BY toStartOfDay(`order_date`), `region`"));
+        assert!(clickhouse
+            .sql
+            .contains("ORDER BY toStartOfDay(`order_date`) ASC, `region` ASC"));
+        assert!(
+            !clickhouse.sql.contains("ORDER BY `order_date`"),
+            "ORDER BY must not reference the raw time column: {}",
+            clickhouse.sql
+        );
+
+        // Postgres resolves a bare name to the output alias, but the grain
+        // expression is the group key there too, so the same shape is emitted.
+        let postgres = compile_chart_query(
+            SqlDialect::Postgres,
+            &dataset,
+            &[("m-rev", &metric)],
+            &chart,
+            &[],
+            &[],
+            &tables,
+            1_000,
+            true,
+            false,
+        )
+        .expect("compile postgres");
+
+        assert!(postgres
+            .sql
+            .contains("DATE_TRUNC('day', \"order_date\") AS \"order_date\""));
+        assert!(postgres
+            .sql
+            .contains("ORDER BY DATE_TRUNC('day', \"order_date\") ASC, \"region\" ASC"));
     }
 
     #[test]
