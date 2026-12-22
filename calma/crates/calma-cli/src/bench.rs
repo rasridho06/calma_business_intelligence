@@ -269,6 +269,7 @@ pub async fn seed(args: &BenchSeedArgs) -> Result<(), String> {
             description: Some(format!("Benchmark dataset {i:03}")),
             connector_id: BENCH_CONNECTOR_ID.to_string(),
             sql: format!("SELECT id, region, amount, created_at FROM orders_{i:03}"),
+            contract: None,
         })
         .map_err(|err| err.to_string())?;
         let (change, hash, payload) = make_change(

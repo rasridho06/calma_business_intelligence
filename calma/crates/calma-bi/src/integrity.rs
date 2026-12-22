@@ -410,6 +410,7 @@ mod tests {
             description: None,
             connector_id: connector_id.into(),
             sql: sql.into(),
+            contract: None,
         })
     }
 
@@ -605,6 +606,7 @@ mod tests {
             description: None,
             connector_id: "ch-1".into(),
             sql: "SELECT id, amount FROM raw_orders".into(),
+            contract: None,
         };
         assert_eq!(
             detect_replacing_merge_tree_warnings(&bare, &pipelines).len(),

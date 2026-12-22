@@ -58,6 +58,69 @@ pub struct SortSpec {
     pub direction: SortDirection,
 }
 
+/// Canonical column type families supported by Data Contracts (`Spec 02 FR-12`, `FR-13`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ContractColumnType {
+    Boolean,
+    Int64,
+    Float64,
+    Decimal,
+    String,
+    Date,
+    Timestamp,
+    Uuid,
+    Json,
+}
+
+impl ContractColumnType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ContractColumnType::Boolean => "boolean",
+            ContractColumnType::Int64 => "int64",
+            ContractColumnType::Float64 => "float64",
+            ContractColumnType::Decimal => "decimal",
+            ContractColumnType::String => "string",
+            ContractColumnType::Date => "date",
+            ContractColumnType::Timestamp => "timestamp",
+            ContractColumnType::Uuid => "uuid",
+            ContractColumnType::Json => "json",
+        }
+    }
+}
+
+/// Column-level contract rule keyed stably by `name` (`Spec 02 FR-12`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColumnContractDef {
+    pub name: String,
+    pub expected_type: ContractColumnType,
+    pub nullable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unique: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_values: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Freshness SLA attached to a dataset contract (`Spec 02 FR-12`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreshnessContractDef {
+    pub timestamp_column: String,
+    pub max_age_seconds: u64,
+}
+
+/// Optional VCS-tracked Data Contract embedded on `DatasetDef` (`Spec 02 FR-12`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatasetContractDef {
+    pub columns: Vec<ColumnContractDef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freshness: Option<FreshnessContractDef>,
+}
+
 /// Virtual dataset definition backed by a single connector SQL query.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,6 +130,8 @@ pub struct DatasetDef {
     pub description: Option<String>,
     pub connector_id: String,
     pub sql: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<DatasetContractDef>,
 }
 
 /// Reusable metric definition scoped to a dataset.
@@ -230,12 +295,87 @@ impl AssetPayload {
         }
 
         let payload = match self {
-            AssetPayload::Dataset(d) => AssetPayload::Dataset(DatasetDef {
-                name: req("name", &d.name)?,
-                description: opt(&d.description),
-                connector_id: req("connectorId", &d.connector_id)?,
-                sql: req("sql", &d.sql)?,
-            }),
+            AssetPayload::Dataset(d) => {
+                let contract = d
+                    .contract
+                    .as_ref()
+                    .map(|c| {
+                        if c.columns.is_empty() {
+                            return Err(BiError::Validation(
+                                "contract.columns must not be empty".into(),
+                            ));
+                        }
+                        let mut seen_cols = HashSet::new();
+                        let mut columns = Vec::with_capacity(c.columns.len());
+                        for col in &c.columns {
+                            let name = req("contract.columns[].name", &col.name)?;
+                            let lowered = name.to_ascii_lowercase();
+                            if !seen_cols.insert(lowered) {
+                                return Err(BiError::Validation(format!(
+                                    "duplicate contract column '{name}'"
+                                )));
+                            }
+                            let accepted_values = col
+                                .accepted_values
+                                .as_ref()
+                                .map(|vals| {
+                                    if vals.is_empty() {
+                                        return Err(BiError::Validation(format!(
+                                            "contract.columns['{name}'].acceptedValues must not be empty"
+                                        )));
+                                    }
+                                    vals.iter()
+                                        .map(|v| {
+                                            req(
+                                                "contract.columns[].acceptedValues[]",
+                                                v,
+                                            )
+                                        })
+                                        .collect::<Result<Vec<_>, BiError>>()
+                                })
+                                .transpose()?;
+                            columns.push(ColumnContractDef {
+                                name,
+                                expected_type: col.expected_type,
+                                nullable: col.nullable,
+                                unique: col.unique,
+                                accepted_values,
+                                description: opt(&col.description),
+                            });
+                        }
+                        columns.sort_by(|a, b| cmp_utf16(&a.name, &b.name));
+
+                        let freshness = c
+                            .freshness
+                            .as_ref()
+                            .map(|f| {
+                                if f.max_age_seconds == 0 {
+                                    return Err(BiError::Validation(
+                                        "contract.freshness.maxAgeSeconds must be > 0".into(),
+                                    ));
+                                }
+                                Ok(FreshnessContractDef {
+                                    timestamp_column: req(
+                                        "contract.freshness.timestampColumn",
+                                        &f.timestamp_column,
+                                    )?,
+                                    max_age_seconds: f.max_age_seconds,
+                                })
+                            })
+                            .transpose()?;
+
+                        Ok(DatasetContractDef { columns, freshness })
+                    })
+                    .transpose()?;
+
+                AssetPayload::Dataset(DatasetDef {
+                    name: req("name", &d.name)?,
+                    description: opt(&d.description),
+                    connector_id: req("connectorId", &d.connector_id)?,
+                    sql: req("sql", &d.sql)?,
+                    contract,
+                })
+            }
             AssetPayload::Metric(m) => AssetPayload::Metric(MetricDef {
                 name: req("name", &m.name)?,
                 description: opt(&m.description),

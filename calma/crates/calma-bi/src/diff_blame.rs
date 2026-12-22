@@ -99,20 +99,34 @@ fn project_keyed_array(items: &[Value], id_field: &str) -> Result<Value, BiError
 }
 
 fn project_for_diff_blame(asset_type: AssetKind, value: &Value) -> Result<Value, BiError> {
-    if asset_type != AssetKind::Dashboard {
-        return Ok(value.clone());
-    }
     let Some(obj) = value.as_object() else {
         return Ok(value.clone());
     };
-    let mut out = obj.clone();
-    if let Some(Value::Array(layout)) = obj.get("layout") {
-        out.insert("layout".into(), project_keyed_array(layout, "chartId")?);
+    match asset_type {
+        AssetKind::Dashboard => {
+            let mut out = obj.clone();
+            if let Some(Value::Array(layout)) = obj.get("layout") {
+                out.insert("layout".into(), project_keyed_array(layout, "chartId")?);
+            }
+            if let Some(Value::Array(filters)) = obj.get("filters") {
+                out.insert("filters".into(), project_keyed_array(filters, "id")?);
+            }
+            Ok(Value::Object(out))
+        }
+        AssetKind::Dataset => {
+            let Some(Value::Object(contract)) = obj.get("contract") else {
+                return Ok(value.clone());
+            };
+            let mut out = obj.clone();
+            let mut contract_out = contract.clone();
+            if let Some(Value::Array(columns)) = contract.get("columns") {
+                contract_out.insert("columns".into(), project_keyed_array(columns, "name")?);
+            }
+            out.insert("contract".into(), Value::Object(contract_out));
+            Ok(Value::Object(out))
+        }
+        _ => Ok(value.clone()),
     }
-    if let Some(Value::Array(filters)) = obj.get("filters") {
-        out.insert("filters".into(), project_keyed_array(filters, "id")?);
-    }
-    Ok(Value::Object(out))
 }
 
 fn parse_and_project(asset_type: AssetKind, json_str: &str) -> Result<Value, BiError> {
@@ -808,5 +822,251 @@ mod tests {
             .expect("name blamed");
         assert_eq!(name.commit_id, "c1");
         assert_eq!(name.author_email, "alice@example.com");
+    }
+
+    #[test]
+    fn dataset_contract_preserves_spec01_blob_hash_and_projects_stable_column_diff_blame() {
+        use crate::canonical::{canonicalize_asset, sha256_hex};
+        use crate::models::{
+            AssetPayload, ColumnContractDef, ContractColumnType, DatasetContractDef, DatasetDef,
+            FreshnessContractDef,
+        };
+
+        // 1. Spec 01 DatasetDef without contract preserves exact JCS & SHA-256 hash (AC-10).
+        let bare = DatasetDef {
+            name: "Orders".into(),
+            description: None,
+            connector_id: "c1".into(),
+            sql: "SELECT id, status FROM orders".into(),
+            contract: None,
+        };
+        let (_, bare_blob) =
+            canonicalize_asset(AssetKind::Dataset, &serde_json::to_value(&bare).unwrap()).unwrap();
+        let expected_jcs =
+            r#"{"connectorId":"c1","name":"Orders","sql":"SELECT id, status FROM orders"}"#;
+        assert_eq!(bare_blob.canonical_json, expected_jcs);
+        assert_eq!(bare_blob.hash, sha256_hex(expected_jcs.as_bytes()));
+
+        // 2. Column reorder produces identical JCS & hash; duplicate column names & max_age_seconds=0 fail.
+        let c2_order_a = DatasetDef {
+            name: "Orders".into(),
+            description: None,
+            connector_id: "c1".into(),
+            sql: "SELECT order_id, status FROM orders".into(),
+            contract: Some(DatasetContractDef {
+                columns: vec![
+                    ColumnContractDef {
+                        name: "status".into(),
+                        expected_type: ContractColumnType::String,
+                        nullable: false,
+                        unique: None,
+                        accepted_values: Some(vec!["paid".into(), "refunded".into()]),
+                        description: None,
+                    },
+                    ColumnContractDef {
+                        name: "order_id".into(),
+                        expected_type: ContractColumnType::Int64,
+                        nullable: false,
+                        unique: Some(true),
+                        accepted_values: None,
+                        description: None,
+                    },
+                ],
+                freshness: Some(FreshnessContractDef {
+                    timestamp_column: "updated_at".into(),
+                    max_age_seconds: 3600,
+                }),
+            }),
+        };
+        let c2_order_b = DatasetDef {
+            name: "Orders".into(),
+            description: None,
+            connector_id: "c1".into(),
+            sql: "SELECT order_id, status FROM orders".into(),
+            contract: Some(DatasetContractDef {
+                columns: vec![
+                    ColumnContractDef {
+                        name: "order_id".into(),
+                        expected_type: ContractColumnType::Int64,
+                        nullable: false,
+                        unique: Some(true),
+                        accepted_values: None,
+                        description: None,
+                    },
+                    ColumnContractDef {
+                        name: "status".into(),
+                        expected_type: ContractColumnType::String,
+                        nullable: false,
+                        unique: None,
+                        accepted_values: Some(vec!["paid".into(), "refunded".into()]),
+                        description: None,
+                    },
+                ],
+                freshness: Some(FreshnessContractDef {
+                    timestamp_column: "updated_at".into(),
+                    max_age_seconds: 3600,
+                }),
+            }),
+        };
+        let (_, blob_c2) = canonicalize_asset(
+            AssetKind::Dataset,
+            &serde_json::to_value(&c2_order_a).unwrap(),
+        )
+        .unwrap();
+        let (_, blob_c2_reordered) = canonicalize_asset(
+            AssetKind::Dataset,
+            &serde_json::to_value(&c2_order_b).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(blob_c2.hash, blob_c2_reordered.hash);
+        assert_eq!(blob_c2.canonical_json, blob_c2_reordered.canonical_json);
+
+        let dup_col = AssetPayload::Dataset(DatasetDef {
+            name: "Orders".into(),
+            description: None,
+            connector_id: "c1".into(),
+            sql: "SELECT order_id FROM orders".into(),
+            contract: Some(DatasetContractDef {
+                columns: vec![
+                    ColumnContractDef {
+                        name: "order_id".into(),
+                        expected_type: ContractColumnType::Int64,
+                        nullable: false,
+                        unique: None,
+                        accepted_values: None,
+                        description: None,
+                    },
+                    ColumnContractDef {
+                        name: "ORDER_ID".into(),
+                        expected_type: ContractColumnType::Int64,
+                        nullable: false,
+                        unique: None,
+                        accepted_values: None,
+                        description: None,
+                    },
+                ],
+                freshness: None,
+            }),
+        });
+        assert!(dup_col.validate_and_normalize().is_err());
+
+        let zero_fresh = AssetPayload::Dataset(DatasetDef {
+            name: "Orders".into(),
+            description: None,
+            connector_id: "c1".into(),
+            sql: "SELECT order_id FROM orders".into(),
+            contract: Some(DatasetContractDef {
+                columns: vec![ColumnContractDef {
+                    name: "order_id".into(),
+                    expected_type: ContractColumnType::Int64,
+                    nullable: false,
+                    unique: None,
+                    accepted_values: None,
+                    description: None,
+                }],
+                freshness: Some(FreshnessContractDef {
+                    timestamp_column: "updated_at".into(),
+                    max_age_seconds: 0,
+                }),
+            }),
+        });
+        assert!(zero_fresh.validate_and_normalize().is_err());
+
+        // 3. Diff C2 -> C3 emits /contract/columns/order_id/unique and blame attributes it to Bob (AC-10).
+        let c3 = DatasetDef {
+            name: "Orders".into(),
+            description: None,
+            connector_id: "c1".into(),
+            sql: "SELECT order_id, status FROM orders".into(),
+            contract: Some(DatasetContractDef {
+                columns: vec![
+                    ColumnContractDef {
+                        name: "order_id".into(),
+                        expected_type: ContractColumnType::Int64,
+                        nullable: false,
+                        unique: Some(false),
+                        accepted_values: None,
+                        description: None,
+                    },
+                    ColumnContractDef {
+                        name: "status".into(),
+                        expected_type: ContractColumnType::String,
+                        nullable: false,
+                        unique: None,
+                        accepted_values: Some(vec!["paid".into(), "refunded".into()]),
+                        description: None,
+                    },
+                ],
+                freshness: Some(FreshnessContractDef {
+                    timestamp_column: "updated_at".into(),
+                    max_age_seconds: 3600,
+                }),
+            }),
+        };
+        let (_, blob_c3) =
+            canonicalize_asset(AssetKind::Dataset, &serde_json::to_value(&c3).unwrap()).unwrap();
+
+        let from_tree = vec![(
+            TreeEntry {
+                asset_type: AssetKind::Dataset,
+                asset_id: "d1".into(),
+                blob_hash: blob_c2.hash.clone(),
+            },
+            blob_c2.canonical_json.clone(),
+        )];
+        let to_tree = vec![(
+            TreeEntry {
+                asset_type: AssetKind::Dataset,
+                asset_id: "d1".into(),
+                blob_hash: blob_c3.hash.clone(),
+            },
+            blob_c3.canonical_json.clone(),
+        )];
+        let diff = compute_structural_diff(&from_tree, &to_tree).unwrap();
+        assert_eq!(diff.len(), 1);
+        assert_eq!(
+            diff[0].field_diffs,
+            vec![FieldDiff {
+                path: "/contract/columns/order_id/unique".into(),
+                before: Value::Bool(true),
+                after: Value::Bool(false),
+            }]
+        );
+
+        let history = vec![
+            AssetChangeHistoryRow {
+                commit_id: "c3".into(),
+                author_email: "bob@example.com".into(),
+                message: "Relax order_id uniqueness".into(),
+                created_at: "2026-12-22T02:00:00Z".into(),
+                action: ChangeAction::Update,
+                before_canonical_json: Some(blob_c2.canonical_json.clone()),
+                after_canonical_json: Some(blob_c3.canonical_json.clone()),
+            },
+            AssetChangeHistoryRow {
+                commit_id: "c2".into(),
+                author_email: "alice@example.com".into(),
+                message: "Add dataset contract".into(),
+                created_at: "2026-12-22T01:00:00Z".into(),
+                action: ChangeAction::Create,
+                before_canonical_json: None,
+                after_canonical_json: Some(blob_c2.canonical_json),
+            },
+        ];
+        let blame = compute_field_blame(AssetKind::Dataset, &blob_c3.canonical_json, &history)
+            .expect("blame dataset contract");
+        let unique_blame = blame
+            .iter()
+            .find(|b| b.path == "/contract/columns/order_id/unique")
+            .expect("order_id/unique blamed");
+        assert_eq!(unique_blame.commit_id, "c3");
+        assert_eq!(unique_blame.author_email, "bob@example.com");
+
+        let status_type_blame = blame
+            .iter()
+            .find(|b| b.path == "/contract/columns/status/expectedType")
+            .expect("status/expectedType blamed");
+        assert_eq!(status_type_blame.commit_id, "c2");
+        assert_eq!(status_type_blame.author_email, "alice@example.com");
     }
 }

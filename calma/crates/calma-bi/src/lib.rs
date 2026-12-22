@@ -25,6 +25,7 @@ pub use diff_blame::{
 pub use error::BiError;
 pub use integrity::{detect_replacing_merge_tree_warnings, validate_workspace_integrity};
 pub use models::{
-    AssetPayload, ChartDef, ChartType, DashboardDef, DashboardFilterDef, DashboardLayoutItem,
-    DatasetDef, FilterOperator, MetricDef, NormalizedAsset, SortDirection, SortSpec, TimeGrain,
+    AssetPayload, ChartDef, ChartType, ColumnContractDef, ContractColumnType, DashboardDef,
+    DashboardFilterDef, DashboardLayoutItem, DatasetContractDef, DatasetDef, FilterOperator,
+    FreshnessContractDef, MetricDef, NormalizedAsset, SortDirection, SortSpec, TimeGrain,
 };
