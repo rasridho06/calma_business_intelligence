@@ -35,6 +35,9 @@ jobs:
           python3 scripts/spec_validator.py \
             --file docs/superpowers/specs/2026-12-19-calma-spec-01-foundation-vertical-slice-v2.md \
             --strict
+          python3 scripts/spec_validator.py \
+            --file docs/superpowers/specs/2026-12-22-calma-spec-02-dbt-lineage.md \
+            --strict
 
   web-build:
     name: Web Typecheck & Build
