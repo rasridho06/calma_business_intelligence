@@ -432,3 +432,219 @@ fn manifest_v12_and_run_results_v6_parse_generic_tests_constraints_and_reject_v9
         ErrorCode::UnsupportedDbtArtifactVersion
     );
 }
+
+#[test]
+fn arrow_type_family_normalization_handles_clickhouse_and_postgres_wrappers() {
+    use calma_bi::ContractColumnType;
+    use calma_dbt::normalize_arrow_type_family;
+
+    assert_eq!(
+        normalize_arrow_type_family("Dictionary(Int32, Utf8)", None),
+        Some(ContractColumnType::String)
+    );
+    assert_eq!(
+        normalize_arrow_type_family("Decimal128(18, 2)", None),
+        Some(ContractColumnType::Decimal)
+    );
+    assert_eq!(
+        normalize_arrow_type_family("Timestamp(Microsecond, Some(\"UTC\"))", None),
+        Some(ContractColumnType::Timestamp)
+    );
+    assert_eq!(
+        normalize_arrow_type_family("Utf8", Some("uuid")),
+        Some(ContractColumnType::Uuid)
+    );
+    assert_eq!(
+        normalize_arrow_type_family("Utf8", Some("jsonb")),
+        Some(ContractColumnType::Json)
+    );
+    assert_eq!(
+        normalize_arrow_type_family("UInt64", None),
+        Some(ContractColumnType::Int64)
+    );
+}
+
+#[tokio::test]
+async fn sql_contract_engine_detects_row_14999_violations_and_handles_nulls_and_empty_tables() {
+    use calma_bi::{
+        ColumnContractDef, ContractColumnType, DatasetContractDef, FreshnessContractDef,
+    };
+    use calma_connector::{
+        materialize_uploaded_file, EngineContext, LocalFileEngine, SqlDialect, UploadFormat,
+    };
+    use calma_core::{QueryCaps, SecretString};
+    use calma_dbt::evaluate_sql_contract;
+    use calma_store::ConnectorRecord;
+
+    let tmp = TempDir::new().unwrap();
+    let parquet_root = tmp.path().join("parquet");
+    let csv_path = tmp.path().join("orders_15k.csv");
+    {
+        let mut f = std::fs::File::create(&csv_path).unwrap();
+        writeln!(f, "order_id,status,coupon_code,updated_at").unwrap();
+        for i in 1..=15_000 {
+            let order_id = if i == 14_999 { 42 } else { i };
+            let status = if i == 14_999 { "chargeback" } else { "paid" };
+            let coupon = if i <= 10 {
+                format!("CODE{i}")
+            } else {
+                String::new()
+            };
+            writeln!(f, "{order_id},{status},{coupon},2026-12-22T00:00:00Z").unwrap();
+        }
+    }
+
+    let table = materialize_uploaded_file(
+        &csv_path,
+        UploadFormat::Csv,
+        &parquet_root,
+        "conn-local",
+        "tbl-orders",
+        "orders",
+    )
+    .await
+    .unwrap();
+
+    let connector = ConnectorRecord {
+        id: "conn-local".to_string(),
+        name: "local".to_string(),
+        connector_type: "local_file".to_string(),
+        host: None,
+        port: None,
+        database_name: None,
+        schema_name: None,
+        username: None,
+        password_ciphertext: None,
+        password_nonce: None,
+        key_id: None,
+        tls: false,
+        status: "connected".to_string(),
+        last_error: None,
+        last_tested_at: None,
+        created_by: "u1".to_string(),
+        created_at: "2026-12-22T00:00:00.000Z".to_string(),
+        updated_at: "2026-12-22T00:00:00.000Z".to_string(),
+    };
+    let tables = vec![table];
+    let ctx = EngineContext::new(&connector, SecretString::new(""), None).with_tables(&tables);
+    let engine = LocalFileEngine::new();
+    let caps = QueryCaps::new(30_000, 50_000, 20_971_520);
+
+    let contract = DatasetContractDef {
+        columns: vec![
+            ColumnContractDef {
+                name: "order_id".into(),
+                expected_type: ContractColumnType::Int64,
+                nullable: false,
+                unique: Some(true),
+                accepted_values: None,
+                description: None,
+            },
+            ColumnContractDef {
+                name: "status".into(),
+                expected_type: ContractColumnType::String,
+                nullable: false,
+                unique: None,
+                accepted_values: Some(vec!["paid".into(), "refunded".into()]),
+                description: None,
+            },
+            ColumnContractDef {
+                name: "coupon_code".into(),
+                expected_type: ContractColumnType::String,
+                nullable: true,
+                unique: Some(true),
+                accepted_values: None,
+                description: None,
+            },
+        ],
+        freshness: None,
+    };
+
+    let (passed, row_count, violations, _elapsed) = evaluate_sql_contract(
+        &engine,
+        &ctx,
+        SqlDialect::LocalFile,
+        "SELECT order_id, status, coupon_code, updated_at FROM orders",
+        &contract,
+        &caps,
+    )
+    .await
+    .unwrap();
+
+    assert!(!passed);
+    assert_eq!(row_count, 15_000);
+    // coupon_code has 14,990 NULLs and 10 unique values -> MUST NOT trigger uniqueness_violation (Review Focus #5)
+    assert!(
+        !violations
+            .iter()
+            .any(|v| v.column.as_deref() == Some("coupon_code")),
+        "nullable unique column with NULLs must pass uniqueness: {violations:?}"
+    );
+    let uniq_v = violations
+        .iter()
+        .find(|v| v.column.as_deref() == Some("order_id") && v.rule == "uniqueness_violation")
+        .expect("order_id uniqueness violation");
+    assert_eq!(uniq_v.violation_count, 1);
+
+    let acc_v = violations
+        .iter()
+        .find(|v| v.column.as_deref() == Some("status") && v.rule == "accepted_values_violation")
+        .expect("status accepted_values violation");
+    assert_eq!(acc_v.violation_count, 1);
+
+    // EC-11: 0-row relation passes nullable/unique/acceptedValues, flags freshness & missing_column
+    let empty_contract = DatasetContractDef {
+        columns: vec![
+            ColumnContractDef {
+                name: "order_id".into(),
+                expected_type: ContractColumnType::Int64,
+                nullable: false,
+                unique: Some(true),
+                accepted_values: None,
+                description: None,
+            },
+            ColumnContractDef {
+                name: "status".into(),
+                expected_type: ContractColumnType::String,
+                nullable: false,
+                unique: None,
+                accepted_values: Some(vec!["paid".into()]),
+                description: None,
+            },
+            ColumnContractDef {
+                name: "ghost_col".into(),
+                expected_type: ContractColumnType::String,
+                nullable: true,
+                unique: None,
+                accepted_values: None,
+                description: None,
+            },
+        ],
+        freshness: Some(FreshnessContractDef {
+            timestamp_column: "updated_at".into(),
+            max_age_seconds: 3600,
+        }),
+    };
+    let (empty_passed, empty_rows, empty_violations, _) = evaluate_sql_contract(
+        &engine,
+        &ctx,
+        SqlDialect::LocalFile,
+        "SELECT order_id, status, updated_at FROM orders WHERE 1 = 0",
+        &empty_contract,
+        &caps,
+    )
+    .await
+    .unwrap();
+    assert!(!empty_passed);
+    assert_eq!(empty_rows, 0);
+    assert!(empty_violations
+        .iter()
+        .any(|v| v.column.as_deref() == Some("ghost_col") && v.rule == "missing_column"));
+    assert!(empty_violations
+        .iter()
+        .any(|v| v.rule == "freshness_violation" && v.actual == "no_rows"));
+    assert!(!empty_violations.iter().any(|v| matches!(
+        v.rule.as_str(),
+        "null_violation" | "uniqueness_violation" | "accepted_values_violation"
+    )));
+}

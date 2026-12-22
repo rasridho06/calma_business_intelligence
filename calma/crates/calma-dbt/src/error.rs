@@ -13,6 +13,7 @@ pub enum DbtError {
     NotFound(String),
     Forbidden(String),
     Upstream(String),
+    Engine(ApiError),
 }
 
 impl DbtError {
@@ -28,6 +29,7 @@ impl DbtError {
             DbtError::NotFound(msg) => ApiError::new(404, ErrorCode::NotFound, msg),
             DbtError::Forbidden(msg) => ApiError::new(403, ErrorCode::Forbidden, msg),
             DbtError::Upstream(msg) => ApiError::new(502, ErrorCode::UpstreamError, msg),
+            DbtError::Engine(err) => err,
         }
     }
 }
@@ -47,6 +49,7 @@ impl fmt::Display for DbtError {
             | DbtError::NotFound(m)
             | DbtError::Forbidden(m)
             | DbtError::Upstream(m) => f.write_str(m),
+            DbtError::Engine(err) => write!(f, "{err}"),
         }
     }
 }
