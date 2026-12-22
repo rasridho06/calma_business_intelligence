@@ -8,6 +8,7 @@ pub mod error;
 pub mod local_path;
 pub mod runner;
 pub mod runtime;
+pub mod worker;
 
 pub use artifacts::{
     parse_manifest_json, parse_run_results_json, ParsedManifest, MAX_ARTIFACT_BYTES,
@@ -32,3 +33,4 @@ pub use runtime::{
     runtime_cannot_be_provisioned, DbtRuntimeMode, DbtRuntimeStatus, PinnedDbtVersions,
     ResolvedDbtRuntime, VenvLockGuard,
 };
+pub use worker::{DbtWorker, DbtWorkerConfig};

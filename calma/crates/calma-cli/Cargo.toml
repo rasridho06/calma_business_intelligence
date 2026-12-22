@@ -14,6 +14,7 @@ calma-store = { workspace = true }
 calma-auth = { workspace = true }
 calma-api = { workspace = true }
 calma-sync = { workspace = true }
+calma-dbt = { workspace = true }
 calma-bi = { path = "../calma-bi" }
 
 axum = { workspace = true }

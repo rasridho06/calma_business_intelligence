@@ -13,8 +13,9 @@ use calma_api::state::{LOGIN_RATE_WINDOW_SECS, MAX_LOGIN_FAILURES};
 use calma_api::{build_api_router, hash_bootstrap_token, AppState};
 use calma_auth::{hash_password, normalize_email, LoginRateLimiter};
 use calma_core::{AppConfig, SecretCipher};
+use calma_dbt::{DbtWorker, DbtWorkerConfig};
 use calma_store::{SqliteStore, User, UserRepo, UserRole};
-use calma_sync::{SyncError, SyncWorker, WorkerConfig};
+use calma_sync::{SyncWorker, WorkerConfig};
 use rand::{rngs::OsRng, RngCore};
 use uuid::Uuid;
 
@@ -94,32 +95,55 @@ impl ShutdownSignal {
 
 type WorkerTask = (
     tokio::sync::watch::Sender<bool>,
-    tokio::task::JoinHandle<Result<(), SyncError>>,
+    tokio::task::JoinHandle<Result<(), String>>,
 );
 
-fn build_worker(config: &AppConfig, store: &SqliteStore) -> SyncWorker<SqliteStore> {
+fn spawn_workers(config: &AppConfig, store: &SqliteStore) -> WorkerTask {
+    let (worker_tx, sync_rx) = tokio::sync::watch::channel(false);
+    let dbt_rx = worker_tx.subscribe();
     let cipher = Arc::new(SecretCipher::from_key_bytes(config.master_key));
-    SyncWorker::new(
+    let sync_worker = SyncWorker::new(
         Arc::new(store.clone()),
-        cipher,
+        Arc::clone(&cipher),
         config.host_allowlist.clone(),
         WorkerConfig::default(),
-    )
+    );
+    let dbt_worker = DbtWorker::new(
+        Arc::new(store.clone()),
+        config.clone(),
+        cipher,
+        DbtWorkerConfig::default(),
+    );
+    let handle = tokio::spawn(async move {
+        let sync_fut = async {
+            sync_worker
+                .run(sync_rx)
+                .await
+                .map_err(|e| format!("the sync worker failed: {e}"))
+        };
+        let dbt_fut = async {
+            dbt_worker
+                .run(dbt_rx)
+                .await
+                .map_err(|e| format!("the dbt worker failed: {e}"))
+        };
+        tokio::try_join!(sync_fut, dbt_fut)?;
+        Ok(())
+    });
+    (worker_tx, handle)
 }
 
-fn map_worker_join(
-    res: Result<Result<(), SyncError>, tokio::task::JoinError>,
-) -> Result<(), String> {
+fn map_worker_join(res: Result<Result<(), String>, tokio::task::JoinError>) -> Result<(), String> {
     match res {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(err)) => Err(format!("the sync worker failed: {err}")),
-        Err(err) => Err(format!("the sync worker task panicked: {err}")),
+        Ok(Err(err)) => Err(err),
+        Err(err) => Err(format!("the background worker task panicked: {err}")),
     }
 }
 
 async fn drain_worker_task(
     worker_tx: Option<&tokio::sync::watch::Sender<bool>>,
-    worker_handle: Option<&mut tokio::task::JoinHandle<Result<(), SyncError>>>,
+    worker_handle: Option<&mut tokio::task::JoinHandle<Result<(), String>>>,
     shutdown_timeout_secs: u64,
 ) -> Result<(), String> {
     if let Some(tx) = worker_tx {
@@ -154,9 +178,8 @@ pub async fn serve(role: Role, port: Option<u16>, shutdown: ShutdownSignal) -> R
     match role {
         Role::Worker => {
             // The worker role initializes the metadata store and runs the sync
-            // worker loop without binding an HTTP port (`FR-1`, `FR-19`).
-            let (worker_tx, worker_rx) = tokio::sync::watch::channel(false);
-            let mut worker_handle = tokio::spawn(build_worker(&config, &store).run(worker_rx));
+            // and dbt worker loops without binding an HTTP port (`FR-1`, `FR-19`, `Spec 02 FR-9`).
+            let (worker_tx, mut worker_handle) = spawn_workers(&config, &store);
 
             tracing::info!(
                 role = role.as_str(),
@@ -211,11 +234,7 @@ pub async fn serve(role: Role, port: Option<u16>, shutdown: ShutdownSignal) -> R
                 .map_err(|err| format!("failed to bind the HTTP port {}: {err}", config.port))?;
 
             let worker: Option<WorkerTask> = match role {
-                Role::All => {
-                    let (worker_tx, worker_rx) = tokio::sync::watch::channel(false);
-                    let handle = tokio::spawn(build_worker(&config, &store).run(worker_rx));
-                    Some((worker_tx, handle))
-                }
+                Role::All => Some(spawn_workers(&config, &store)),
                 Role::Api => None,
                 Role::Worker => unreachable!(),
             };
@@ -293,7 +312,7 @@ async fn serve_with_graceful_shutdown(
         /// The server stopped on its own (an accept error).
         Server(std::io::Result<()>),
         /// The background worker stopped on its own.
-        Worker(Result<Result<(), SyncError>, tokio::task::JoinError>),
+        Worker(Result<Result<(), String>, tokio::task::JoinError>),
         /// A termination signal arrived.
         Signal,
     }

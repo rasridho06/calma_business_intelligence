@@ -332,3 +332,182 @@ async fn subprocess_runner_env_clear_timeout_process_group_kill_and_cancel() {
     sd_task.await.unwrap();
     assert_eq!(res_sd.outcome, SubprocessOutcome::ServerShutdown);
 }
+
+#[tokio::test]
+async fn dbt_worker_enforces_host_allowlist_toctou_local_path_and_reaps_stale_runs() {
+    use std::sync::Arc;
+
+    use calma_core::{HostAllowlist, SecretCipher};
+    use calma_dbt::{DbtWorker, DbtWorkerConfig};
+    use calma_store::{
+        ConnectorRepo, DbtCommand, DbtProjectRecord, DbtRepo, DbtRunStatus, DbtSourceMode,
+        NewDbtRun, SqliteStore, User, UserRepo, UserRole,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(
+        SqliteStore::connect(&dir.path().join("calma.db"))
+            .await
+            .unwrap(),
+    );
+    let now = "2026-12-22T00:00:00.000Z";
+    store
+        .create_user(&User {
+            id: "u1".into(),
+            email: "admin@example.com".into(),
+            name: "Admin".into(),
+            password_hash: "hash".into(),
+            role: UserRole::Admin,
+            disabled: false,
+            created_at: now.into(),
+            updated_at: now.into(),
+        })
+        .await
+        .unwrap();
+
+    // Connector pointing to 10.99.99.99 (disallowed by allowlist 127.0.0.1/32)
+    store
+        .create_connector(&sample_connector("postgres", "10.99.99.99", 5432, false))
+        .await
+        .unwrap();
+
+    let projects_root = dir.path().join("dbt_root");
+    let local_proj = projects_root.join("my_proj");
+    std::fs::create_dir_all(local_proj.join("models")).unwrap();
+    std::fs::write(
+        local_proj.join("dbt_project.yml"),
+        "name: 'my_proj'\nprofile: 'my_proj'\n",
+    )
+    .unwrap();
+    std::fs::write(local_proj.join("models/m1.sql"), "select 1 as id\n").unwrap();
+
+    store
+        .create_dbt_project(&DbtProjectRecord {
+            id: "p1".into(),
+            name: "Local Proj".into(),
+            source_mode: DbtSourceMode::LocalPath,
+            local_path: Some(local_proj.display().to_string()),
+            bundle_hash: None,
+            dbt_project_name: Some("my_proj".into()),
+            target_connector_id: "c1".into(),
+            target_schema: "public".into(),
+            threads: 2,
+            timeout_secs: 60,
+            allow_network_packages: false,
+            last_manifest_hash: None,
+            last_manifest_at: None,
+            created_by: "u1".into(),
+            created_at: now.into(),
+            updated_at: now.into(),
+        })
+        .await
+        .unwrap();
+
+    let mut cfg = test_app_config(dir.path().to_path_buf());
+    cfg.dbt_projects_root = Some(projects_root.clone());
+    cfg.host_allowlist = Some(HostAllowlist::parse("127.0.0.1/32").unwrap());
+    let cipher = Arc::new(SecretCipher::from_key_bytes(cfg.master_key));
+    let worker = DbtWorker::new(
+        Arc::clone(&store),
+        cfg.clone(),
+        Arc::clone(&cipher),
+        DbtWorkerConfig {
+            worker_id: "test-w1".into(),
+            poll_interval: Duration::from_millis(20),
+            heartbeat_interval: Duration::from_secs(10),
+            stale_threshold: Duration::from_secs(30),
+        },
+    );
+
+    // 1. EC-9: Disallowed host rejected pre-spawn
+    store
+        .enqueue_dbt_run(&NewDbtRun {
+            id: "r-host".into(),
+            project_id: "p1".into(),
+            command: DbtCommand::Parse,
+            select_expr: None,
+            exclude_expr: None,
+            full_refresh: false,
+            timeout_secs: 60,
+            triggered_by: "u1".into(),
+            created_at: now.into(),
+        })
+        .await
+        .unwrap();
+    let (_sd_tx, sd_rx) = watch::channel(false);
+    assert!(worker.run_once(&sd_rx).await.unwrap());
+    let (r_host, _) = store.get_dbt_run("r-host").await.unwrap().unwrap();
+    assert_eq!(r_host.status, DbtRunStatus::Failed);
+    assert!(
+        r_host
+            .error_summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("ALLOWLIST")
+            || r_host
+                .error_summary
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("allowlist")
+    );
+
+    // 2. Review Focus #2 (TOCTOU): Add .py model after registration -> rejected before spawn
+    std::fs::write(local_proj.join("models/evil.py"), "def model(): pass\n").unwrap();
+    let mut cfg_open = cfg.clone();
+    cfg_open.host_allowlist = None;
+    let worker2 = DbtWorker::new(
+        Arc::clone(&store),
+        cfg_open,
+        Arc::clone(&cipher),
+        DbtWorkerConfig::default(),
+    );
+    store
+        .enqueue_dbt_run(&NewDbtRun {
+            id: "r-toctou".into(),
+            project_id: "p1".into(),
+            command: DbtCommand::Parse,
+            select_expr: None,
+            exclude_expr: None,
+            full_refresh: false,
+            timeout_secs: 60,
+            triggered_by: "u1".into(),
+            created_at: now.into(),
+        })
+        .await
+        .unwrap();
+    assert!(worker2.run_once(&sd_rx).await.unwrap());
+    let (r_toctou, _) = store.get_dbt_run("r-toctou").await.unwrap().unwrap();
+    assert_eq!(r_toctou.status, DbtRunStatus::Failed);
+    assert!(r_toctou
+        .error_summary
+        .as_deref()
+        .unwrap_or("")
+        .contains("Python"));
+
+    // 3. AC-7: Reap stale running run as WORKER_LOST
+    store
+        .enqueue_dbt_run(&NewDbtRun {
+            id: "r-stale".into(),
+            project_id: "p1".into(),
+            command: DbtCommand::Run,
+            select_expr: None,
+            exclude_expr: None,
+            full_refresh: false,
+            timeout_secs: 60,
+            triggered_by: "u1".into(),
+            created_at: "2020-01-01T00:00:00.000Z".into(),
+        })
+        .await
+        .unwrap();
+    store
+        .claim_next_dbt_run("dead-worker", "2020-01-01T00:00:00.000Z")
+        .await
+        .unwrap()
+        .unwrap();
+    let reaped = worker2.reap_stale_once().await;
+    assert_eq!(reaped, vec!["r-stale".to_string()]);
+    let (r_stale, _) = store.get_dbt_run("r-stale").await.unwrap().unwrap();
+    assert_eq!(r_stale.status, DbtRunStatus::Failed);
+    assert_eq!(r_stale.error_summary.as_deref(), Some("WORKER_LOST"));
+}
