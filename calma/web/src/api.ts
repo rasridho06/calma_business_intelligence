@@ -537,3 +537,328 @@ export function listSyncRuns(id: string, limit?: number): Promise<SyncRunDto[]> 
     { method: "GET" },
   );
 }
+
+// ---------------------------------------------------------------------------
+// Milestone M4: BI Authoring & Immutable VCS DTOs / Client Functions
+// ---------------------------------------------------------------------------
+
+export type AssetKind = "dataset" | "metric" | "chart" | "dashboard";
+export type ChangeAction = "create" | "update" | "delete";
+export type TimeGrain = "hour" | "day" | "week" | "month" | "quarter" | "year";
+export type ChartType = "bar" | "line" | "area" | "pie" | "scatter" | "table" | "kpi";
+export type FilterOperator = "eq" | "in" | "gte" | "lte" | "between";
+export type SortDirection = "asc" | "desc";
+export type DiffChangeKind = "added" | "removed" | "modified";
+
+export interface SortSpec {
+  column: string;
+  direction: SortDirection;
+}
+
+export interface DatasetDef {
+  name: string;
+  description?: string | undefined;
+  connectorId: string;
+  sql: string;
+}
+
+export interface MetricDef {
+  name: string;
+  description?: string | undefined;
+  datasetId: string;
+  expression: string;
+  defaultTimeGrain?: TimeGrain | undefined;
+  filterSql?: string | undefined;
+}
+
+export interface ChartDef {
+  name: string;
+  description?: string | undefined;
+  datasetId: string;
+  chartType: ChartType;
+  metricIds: string[];
+  dimensionColumns: string[];
+  timeColumn?: string | undefined;
+  timeGrain?: TimeGrain | undefined;
+  limit?: number | undefined;
+  sort?: SortSpec[] | undefined;
+  echartsOptions?: Record<string, unknown> | undefined;
+}
+
+export interface DashboardLayoutItem {
+  chartId: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface DashboardFilterDef {
+  id: string;
+  column: string;
+  operator: FilterOperator;
+  defaultValue?: unknown;
+}
+
+export interface DashboardDef {
+  title: string;
+  description?: string | undefined;
+  layout: DashboardLayoutItem[];
+  filters: DashboardFilterDef[];
+}
+
+export type AssetDefinition = DatasetDef | MetricDef | ChartDef | DashboardDef;
+
+export interface WorkspaceAssetDto<T = unknown> {
+  id: string;
+  name: string;
+  definition: T;
+  blobHash: string;
+  updatedAt: string;
+  headCommitId?: string | undefined;
+  publishedCommitId?: string | null | undefined;
+  warnings?: string[] | undefined;
+}
+
+export interface WorkspaceResponse {
+  mode: "head" | "published";
+  headCommitId?: string | undefined;
+  datasets: WorkspaceAssetDto<DatasetDef>[];
+  metrics: WorkspaceAssetDto<MetricDef>[];
+  charts: WorkspaceAssetDto<ChartDef>[];
+  dashboards: WorkspaceAssetDto<DashboardDef>[];
+}
+
+export interface DashboardDto {
+  id: string;
+  name: string;
+  publishedCommitId: string | null;
+  headCommitId?: string | undefined;
+  updatedAt: string;
+  blobHash: string;
+  definition: DashboardDef;
+}
+
+export interface DatasetPreviewRequest {
+  timeoutMs?: number | undefined;
+  maxRows?: number | undefined;
+  maxBytes?: number | undefined;
+}
+
+export interface DatasetPreviewResponse extends QueryExecuteResponse {
+  warnings: string[];
+}
+
+export interface RuntimeFilterInput {
+  filterId: string;
+  value: unknown;
+}
+
+export interface ChartDataRequest {
+  filters?: RuntimeFilterInput[] | undefined;
+  timeoutMs?: number | undefined;
+  maxRows?: number | undefined;
+  maxBytes?: number | undefined;
+}
+
+export interface AssetMutation {
+  assetType: AssetKind;
+  assetId: string;
+  action: ChangeAction;
+  baseBlobHash: string | null;
+  payload: unknown | null;
+}
+
+export interface CreateCommitRequest {
+  parentCommitId: string | null;
+  message: string;
+  mutations: AssetMutation[];
+}
+
+export interface AssetChangeSummaryDto {
+  assetType: AssetKind;
+  assetId: string;
+  action: ChangeAction;
+}
+
+export interface CommitDto {
+  id: string;
+  branch: string;
+  parentCommitId: string | null;
+  authorId: string;
+  authorEmail: string;
+  message: string;
+  contentHash: string;
+  changedAssets: AssetChangeSummaryDto[];
+  createdAt: string;
+}
+
+export interface FieldDiff {
+  path: string;
+  before: unknown;
+  after: unknown;
+}
+
+export interface AssetDiffEntry {
+  assetType: AssetKind;
+  assetId: string;
+  changeKind: DiffChangeKind;
+  fieldDiffs: FieldDiff[];
+}
+
+export interface StructuralDiffResponse {
+  fromCommitId: string;
+  toCommitId: string;
+  entries: AssetDiffEntry[];
+}
+
+export interface BlameField {
+  path: string;
+  commitId: string;
+  authorEmail: string;
+  message: string;
+  updatedAt: string;
+}
+
+export interface BlameResponse {
+  assetType: AssetKind;
+  assetId: string;
+  fields: BlameField[];
+}
+
+export interface AssetTarget {
+  assetType: AssetKind;
+  assetId: string;
+}
+
+export interface RollbackRequest {
+  message?: string | undefined;
+  assetTargets?: AssetTarget[] | undefined;
+}
+
+/** `GET /api/v1/workspace?mode=head|published`. */
+export function getWorkspace(mode?: "head" | "published"): Promise<WorkspaceResponse> {
+  const qs = mode ? `?mode=${encodeURIComponent(mode)}` : "";
+  return request<WorkspaceResponse>(`/workspace${qs}`, { method: "GET" });
+}
+
+/** `GET /api/v1/dashboards`. */
+export function listDashboards(): Promise<DashboardDto[]> {
+  return request<DashboardDto[]>("/dashboards", { method: "GET" });
+}
+
+/** `POST /api/v1/dashboards/:id/publish`. */
+export function publishDashboard(id: string): Promise<DashboardDto> {
+  return request<DashboardDto>(`/dashboards/${encodeURIComponent(id)}/publish`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
+/** `DELETE /api/v1/dashboards/:id/publish`. */
+export function unpublishDashboard(id: string): Promise<void> {
+  return request<void>(`/dashboards/${encodeURIComponent(id)}/publish`, {
+    method: "DELETE",
+  });
+}
+
+/** `POST /api/v1/datasets/:id/preview` (always sends a JSON body for `ValidJson`). */
+export function previewDataset(
+  id: string,
+  payload: DatasetPreviewRequest = {},
+): Promise<DatasetPreviewResponse> {
+  const timeoutMs = Math.min(
+    (payload.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS) + 5_000,
+    LONG_REQUEST_TIMEOUT_MS,
+  );
+  return request<DatasetPreviewResponse>(
+    `/datasets/${encodeURIComponent(id)}/preview`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    timeoutMs,
+  );
+}
+
+/** `POST /api/v1/charts/:id/data` (always sends a JSON body for `ValidJson`). */
+export function getHeadChartData(
+  id: string,
+  payload: ChartDataRequest = {},
+): Promise<QueryExecuteResponse> {
+  const timeoutMs = Math.min(
+    (payload.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS) + 5_000,
+    LONG_REQUEST_TIMEOUT_MS,
+  );
+  return request<QueryExecuteResponse>(
+    `/charts/${encodeURIComponent(id)}/data`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    timeoutMs,
+  );
+}
+
+/** `POST /api/v1/dashboards/:id/charts/:chartId/data` (always sends a JSON body for `ValidJson`). */
+export function getPublishedChartData(
+  dashboardId: string,
+  chartId: string,
+  payload: ChartDataRequest = {},
+): Promise<QueryExecuteResponse> {
+  const timeoutMs = Math.min(
+    (payload.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS) + 5_000,
+    LONG_REQUEST_TIMEOUT_MS,
+  );
+  return request<QueryExecuteResponse>(
+    `/dashboards/${encodeURIComponent(dashboardId)}/charts/${encodeURIComponent(chartId)}/data`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    timeoutMs,
+  );
+}
+
+/** `GET /api/v1/commits?limit=&cursor=`. */
+export function listCommits(limit = 50, cursor?: string): Promise<CommitDto[]> {
+  const params = new URLSearchParams();
+  params.set("limit", String(limit));
+  if (cursor) {
+    params.set("cursor", cursor);
+  }
+  return request<CommitDto[]>(`/commits?${params.toString()}`, { method: "GET" });
+}
+
+/** `POST /api/v1/commits`. */
+export function createCommit(payload: CreateCommitRequest): Promise<CommitDto> {
+  return request<CommitDto>("/commits", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+/** `GET /api/v1/commits/diff?from=&to=`. */
+export function diffCommits(from: string, to: string): Promise<StructuralDiffResponse> {
+  const params = new URLSearchParams({ from, to });
+  return request<StructuralDiffResponse>(`/commits/diff?${params.toString()}`, {
+    method: "GET",
+  });
+}
+
+/** `GET /api/v1/blame?assetType=&assetId=`. */
+export function blameAsset(assetType: AssetKind, assetId: string): Promise<BlameResponse> {
+  const params = new URLSearchParams({ assetType, assetId });
+  return request<BlameResponse>(`/blame?${params.toString()}`, { method: "GET" });
+}
+
+/** `POST /api/v1/commits/:id/rollback` (always sends a JSON body for `ValidJson`). */
+export function rollbackCommit(
+  commitId: string,
+  payload: RollbackRequest = {},
+): Promise<CommitDto> {
+  return request<CommitDto>(`/commits/${encodeURIComponent(commitId)}/rollback`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}

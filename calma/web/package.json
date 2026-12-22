@@ -12,6 +12,7 @@
     "test:e2e": "playwright test"
   },
   "dependencies": {
+    "echarts": "^6.1.0",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },

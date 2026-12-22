@@ -1,16 +1,17 @@
 # Calma
 
 Calma is the **single-binary control plane and query plane** of the Lentera BI
-platform (Spec 01, Milestones M1–M3). One executable serves the JSON API, the
+platform (Spec 01, Milestones M1–M4). One executable serves the JSON API, the
 embedded single-page application, the guarded read-only connector engines
 (PostgreSQL, ClickHouse, local CSV/Parquet via Apache DataFusion), the native
-Apache Arrow streaming sync engine (`PostgreSQL → ClickHouse`), and the
-operational commands — there is no separate frontend server, no external
-service dependency and no runtime dependency on Node.js.
+Apache Arrow streaming sync engine (`PostgreSQL → ClickHouse`), the BI Studio
+with Apache ECharts and immutable workspace VCS, and the operational commands —
+there is no separate frontend server, no external service dependency and no
+runtime dependency on Node.js.
 
-This document is the operator/developer guide for Milestones M1–M3. Everything
+This document is the operator/developer guide for Milestones M1–M4. Everything
 below is checked against the source of this branch
-(`calma/crates/calma-{core,store,auth,connector,sync,api,cli}`).
+(`calma/crates/calma-{core,store,auth,connector,sync,bi,api,cli}`).
 
 ---
 
@@ -21,6 +22,8 @@ below is checked against the source of this branch
 | `calma serve` | Runs the HTTP API, the embedded SPA and (role `all`) the worker. |
 | `calma bootstrap-admin` | Creates the very first administrator account (only while the `users` table is empty). |
 | `calma backup --output <path>` | Writes a consistent online backup of the SQLite metadata store. |
+| `calma bench seed [--assets 500] [--commits 2000]` | Seeds a synthetic BI workspace and immutable VCS commit history into SQLite WAL (`NFR-2`, `NFR-10`). |
+| `calma bench run [--iterations 40] [--max-p95-ms 200]` | Measures `p50`/`p95`/`p99`/`max` control-plane latencies in-process against the seeded store and fails non-zero if p95 exceeds `--max-p95-ms`. |
 
 The binary never panics, never prints a secret and always exits with a
 non-zero code and a message on stderr when a command fails.
@@ -379,18 +382,93 @@ drains within `CALMA_SHUTDOWN_TIMEOUT_SECS`.
 
 ---
 
+## 8c. BI Authoring, Immutable VCS & Published Viewer (Milestone M4)
+
+Calma Milestone M4 delivers the complete virtual BI layer and Git-like
+workspace version control through `calma-bi`, SQLite migration
+`0003_m4_bi_vcs.sql`, `/api/v1/{workspace,dashboards,datasets,charts,commits,blame}`,
+and the embedded SPA (**BI Studio** + **Dashboards** viewer).
+
+### Content-addressed immutable VCS (`FR-14`, `FR-17`, `FR-18`, `AC-12`)
+
+* **All BI writes go through VCS:** there are no separate mutable CRUD write
+  endpoints for `dataset`, `metric`, `chart`, or `dashboard`. Every create,
+  update, delete, and rollback appends an immutable commit on branch `main` via
+  `POST /api/v1/commits` or `POST /api/v1/commits/:id/rollback`. Connectors and
+  secrets are excluded from VCS (`NFR-1`).
+* **RFC 8785 JCS & SHA-256 blobs:** asset payloads are stored in `asset_blobs`
+  keyed by the SHA-256 hex digest of their JCS canonical JSON. Dashboard
+  `layout` arrays are keyed by `chartId` (`/layout/<chartId>/w`) and `filters`
+  arrays by `id` (`/filters/<id>/operator`), so reordering items produces zero
+  diff churn.
+* **Optimistic concurrency (`EC-3`):** commits compare each mutated asset's
+  `baseBlobHash` against `HEAD`. Stale `parentCommitId` edits touching disjoint
+  assets fast-forward cleanly; overlapping edits fail with `409 HEAD_MOVED`.
+* **Integrity guards (`EC-7`, `FR-6`):** deleting referenced assets, deleting a
+  published dashboard without unpublishing first, deleting a connector used by
+  a Dataset in `HEAD` or a published dashboard's pinned commit, or partial
+  rollbacks that break live references return `409 Conflict`.
+
+### Dashboard-pinned publishing (`FR-15`, `AC-4`, `AC-10`, `AC-15`)
+
+* Only `dashboards` carry `published_commit_id`. `viewer` calls to
+  `GET /api/v1/dashboards`, `GET /api/v1/workspace`, and
+  `POST /api/v1/dashboards/:id/charts/:chartId/data` resolve the dashboard and
+  every chart, metric, and dataset strictly from the dashboard's pinned commit
+  tree — never from `HEAD`.
+* Unattached chart IDs return `404 NOT_FOUND`.
+* The SPA uses **Apache ECharts (`echarts ^6.1.0`, Apache-2.0)** with
+  tree-shaken `bar`, `line`, `area`, `pie`, `scatter`, plus responsive `table`
+  and `kpi` cards.
+
+### ClickHouse `FINAL` syntax note (`FR-11`)
+
+* Dataset SQL, Metric expressions/`filterSql`, and composed chart SQL are all
+  validated by `calma_connector::sqlguard` at commit time and before execution
+  (`FR-10a.5`, `AC-13`). Runtime filter values are always bound via typed
+  engine parameters (`$1` in PostgreSQL/DataFusion, `{calma_pN:Type}` in
+  ClickHouse).
+* `sqlparser 0.63.0` accepts **unaliased** ClickHouse `FINAL` modifiers
+  (e.g. `SELECT * FROM raw_orders FINAL`), but rejects aliased syntax
+  (`SELECT * FROM raw_orders AS o FINAL`). Prefer unaliased table names in
+  ClickHouse datasets querying `ReplacingMergeTree` tables.
+
+### Client-side Undo/Redo & keyboard shortcuts (`FR-16`, `AC-11`, `OS-13`)
+
+* **BI Studio** keeps a `100`-step immutable Undo/Redo stack (`>= 50`-step
+  spec requirement) with `400 ms` coalescing for text edits.
+* Shortcuts: `Ctrl/Cmd+Z` (Undo), `Ctrl/Cmd+Y` or `Ctrl/Cmd+Shift+Z` (Redo),
+  and `Ctrl/Cmd+S` (open Commit modal).
+* Navigating away or closing the tab with uncommitted drafts triggers the
+  browser `beforeunload` warning.
+
+### Control-plane benchmark (`NFR-2`, `NFR-10`)
+
+```console
+$ CALMA_DATA_DIR=/tmp/calma-bench calma bench seed --assets 500 --commits 2000
+$ CALMA_DATA_DIR=/tmp/calma-bench calma bench run --iterations 40 --max-p95-ms 200
+```
+
+`calma bench run` drives `build_api_router` in-process across
+`GET /api/v1/workspace`, `GET /api/v1/dashboards`, `GET /api/v1/commits`,
+`GET /api/v1/commits/diff`, and `GET /api/v1/blame`, exiting non-zero if any
+endpoint exceeds `--max-p95-ms`.
+
+---
+
 ## 9. Repository layout
 
 ```
 calma/
   crates/calma-core/       config, query caps, host allowlist, AES-256-GCM crypto, error envelope
-  crates/calma-store/      SQLite (WAL) metadata store, discovered tables, sync metadata, traits
+  crates/calma-store/      SQLite (WAL) metadata store, discovered tables, sync & VCS tables, traits
   crates/calma-auth/       argon2id hashing, sessions, CSRF origin guard, RBAC
   crates/calma-connector/  PostgreSQL, ClickHouse, DataFusion engines, redaction, and SQL AST guard
   crates/calma-sync/       PostgreSQL -> Arrow -> ClickHouse sync engine, DDL/drift guard, SyncWorker
-  crates/calma-api/        the HTTP API: routes, DTOs, middleware, multipart upload, query & sync planes
-  crates/calma-cli/        the binary: serve / bootstrap-admin / backup, embedded SPA
-  web/                     the Vite + React SPA and Playwright E2E QA suite (`npm run test:e2e`)
+  crates/calma-bi/         BI asset models, RFC 8785 JCS, diff/blame, integrity, SQL dialect compiler
+  crates/calma-api/        the HTTP API: routes, DTOs, middleware, query, sync, BI & VCS planes
+  crates/calma-cli/        the binary: serve / bootstrap-admin / backup / bench, embedded SPA
+  web/                     the Vite + React + ECharts SPA and Playwright E2E QA suite (`npm run test:e2e`)
 ```
 
 The specs of the platform live in `../docs/superpowers/specs/`, the plan and

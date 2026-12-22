@@ -503,6 +503,8 @@ test.describe.serial("Calma Spec 01 M1–M2 Browser E2E QA", () => {
     await page.getByRole("button", { name: "Sign in" }).click();
     await expect(page.getByRole("heading", { name: "Welcome, QA Viewer" })).toBeVisible();
 
+    await expect(page.getByRole("button", { name: "Dashboards" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "BI Studio" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Sync Pipelines" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Connectors" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Query Console" })).toHaveCount(0);

@@ -19,7 +19,9 @@ import type {
   UserRole,
   UserRoleValue,
 } from "./api";
+import { BiStudioPanel } from "./BiStudioPanel";
 import { ConnectorsPanel } from "./ConnectorsPanel";
+import { PublishedDashboardsView } from "./PublishedDashboardsView";
 import { QueryConsole } from "./QueryConsole";
 import { SyncPipelinesPanel } from "./SyncPipelinesPanel";
 
@@ -417,14 +419,23 @@ export function App(): React.JSX.Element {
   const [showBootstrap, setShowBootstrap] = useState(false);
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [signOutError, setSignOutError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<"connectors" | "query" | "pipelines" | "users">(
-    "connectors",
-  );
+  const [activeTab, setActiveTab] = useState<
+    "dashboards" | "bi" | "connectors" | "query" | "pipelines" | "users"
+  >("connectors");
   const [connectors, setConnectors] = useState<ConnectorDto[]>([]);
   const [connectorsLoading, setConnectorsLoading] = useState(false);
   const [connectorsError, setConnectorsError] = useState<string | null>(null);
 
   const canWrite = user !== null && (user.role === "admin" || user.role === "editor");
+
+  useEffect(() => {
+    if (user === null) {
+      return;
+    }
+    if (!canWrite && activeTab !== "dashboards") {
+      setActiveTab("dashboards");
+    }
+  }, [user, canWrite, activeTab]);
 
   const refreshConnectors = useCallback(async () => {
     setConnectorsLoading(true);
@@ -555,6 +566,7 @@ export function App(): React.JSX.Element {
             {showBootstrap ? (
               <BootstrapForm
                 onBootstrapped={(created) => {
+                  setShowBootstrap(false);
                   setSignOutError(null);
                   setUser(created);
                   setSessionState("authenticated");
@@ -626,59 +638,85 @@ export function App(): React.JSX.Element {
                 You are signed in as {user.email} with the {user.role} role.
               </p>
             </div>
-            {canWrite && (
-              <nav aria-label="Workspace sections" className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("connectors")}
-                  className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
-                    activeTab === "connectors"
-                      ? "bg-indigo-600 text-white"
-                      : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
-                  }`}
-                >
-                  Connectors
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("query")}
-                  className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
-                    activeTab === "query"
-                      ? "bg-indigo-600 text-white"
-                      : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
-                  }`}
-                >
-                  Query Console
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("pipelines")}
-                  className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
-                    activeTab === "pipelines"
-                      ? "bg-indigo-600 text-white"
-                      : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
-                  }`}
-                >
-                  Sync Pipelines
-                </button>
-                {user.role === "admin" && (
+            <nav aria-label="Workspace sections" className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setActiveTab("dashboards")}
+                className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
+                  activeTab === "dashboards" || !canWrite
+                    ? "bg-indigo-600 text-white"
+                    : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                }`}
+              >
+                Dashboards
+              </button>
+              {canWrite && (
+                <>
                   <button
                     type="button"
-                    onClick={() => setActiveTab("users")}
+                    onClick={() => setActiveTab("bi")}
                     className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
-                      activeTab === "users"
+                      activeTab === "bi"
                         ? "bg-indigo-600 text-white"
                         : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
                     }`}
                   >
-                    Users
+                    BI Studio
                   </button>
-                )}
-              </nav>
-            )}
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("connectors")}
+                    className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
+                      activeTab === "connectors"
+                        ? "bg-indigo-600 text-white"
+                        : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                    }`}
+                  >
+                    Connectors
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("query")}
+                    className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
+                      activeTab === "query"
+                        ? "bg-indigo-600 text-white"
+                        : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                    }`}
+                  >
+                    Query Console
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("pipelines")}
+                    className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
+                      activeTab === "pipelines"
+                        ? "bg-indigo-600 text-white"
+                        : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                    }`}
+                  >
+                    Sync Pipelines
+                  </button>
+                  {user.role === "admin" && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("users")}
+                      className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
+                        activeTab === "users"
+                          ? "bg-indigo-600 text-white"
+                          : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                      }`}
+                    >
+                      Users
+                    </button>
+                  )}
+                </>
+              )}
+            </nav>
           </div>
         </section>
 
+        {(activeTab === "dashboards" || !canWrite) && <PublishedDashboardsView />}
+        {canWrite && activeTab === "bi" && <BiStudioPanel connectors={connectors} />}
         {canWrite && activeTab === "connectors" && (
           <ConnectorsPanel
             user={user}
