@@ -485,3 +485,109 @@ async fn dbt_run_queue_claim_heartbeat_cancel_reap_and_completion_lifecycle() {
     assert_eq!(proj_after.last_manifest_hash.as_deref(), Some("sha-m2"));
     assert_eq!(store.count_dbt_nodes("proj-q").await.unwrap(), 1);
 }
+
+#[tokio::test]
+async fn complete_dbt_run_fences_terminal_runs_cancel_beats_failed_and_reap_uses_unixepoch() {
+    use calma_store::{DbtCommand, DbtManifestSnapshot, DbtRunCompletion, DbtRunStatus, NewDbtRun};
+
+    let (_dir, store, user_id, conn_id) = setup_store().await;
+    store
+        .create_dbt_project(&sample_project("proj-f", "Fence Shop", &conn_id, &user_id))
+        .await
+        .unwrap();
+
+    // 1. Important #6: Mixed fractional-second RFC 3339 format ('.500Z' vs 'Z' — '.' < 'Z' in ASCII).
+    // A healthy run with heartbeat at 12:00:00.500Z must NOT be reaped against stale_before 12:00:00Z.
+    store
+        .enqueue_dbt_run(&NewDbtRun {
+            id: "run-ts".into(),
+            project_id: "proj-f".into(),
+            command: DbtCommand::Run,
+            select_expr: None,
+            exclude_expr: None,
+            full_refresh: false,
+            timeout_secs: 60,
+            triggered_by: user_id.clone(),
+            created_at: "2026-12-22T12:00:00Z".into(),
+        })
+        .await
+        .unwrap();
+    store
+        .claim_next_dbt_run("w1", "2026-12-22T12:00:00.500Z")
+        .await
+        .unwrap()
+        .unwrap();
+    let reaped_none = store
+        .reap_stale_dbt_runs("2026-12-22T12:00:00Z", "2026-12-22T12:00:31Z")
+        .await
+        .unwrap();
+    assert!(
+        reaped_none.is_empty(),
+        "healthy run with .500Z heartbeat must not be reaped against Z threshold"
+    );
+
+    // 2. Important #7: cancel_requested = 1 + non-zero Failed exit -> Cancelled (not Failed).
+    store
+        .request_cancel_dbt_run("run-ts", "2026-12-22T12:00:01Z")
+        .await
+        .unwrap();
+    store
+        .complete_dbt_run(&DbtRunCompletion {
+            run_id: "run-ts".into(),
+            project_id: "proj-f".into(),
+            status: DbtRunStatus::Failed,
+            log_tail: "terminated".into(),
+            error_summary: Some("dbt run exited with code 2".into()),
+            finished_at: "2026-12-22T12:00:02Z".into(),
+            manifest_snapshot: None,
+            node_results: vec![],
+        })
+        .await
+        .unwrap();
+    let (r_cancelled, _) = store.get_dbt_run("run-ts").await.unwrap().unwrap();
+    assert_eq!(r_cancelled.status, DbtRunStatus::Cancelled);
+
+    // 3. Critical #3: Late complete_dbt_run on already-terminal run must fail 409 Conflict
+    // and must NOT overwrite status or clobber dbt_nodes / last_manifest_hash.
+    let stale_node = DbtNodeRecord {
+        project_id: "proj-f".into(),
+        unique_id: "model.shop.stale".into(),
+        resource_type: DbtResourceType::Model,
+        package_name: "shop".into(),
+        name: "stale".into(),
+        database_name: None,
+        schema_name: "public".into(),
+        relation_name: "stale".into(),
+        materialization: Some("table".into()),
+        description: None,
+        tags: vec![],
+        contract_enforced: false,
+        raw_sql: None,
+        compiled_sql: None,
+        depends_on: vec![],
+        updated_at: "2026-12-22T12:00:02Z".into(),
+    };
+    let err = store
+        .complete_dbt_run(&DbtRunCompletion {
+            run_id: "run-ts".into(),
+            project_id: "proj-f".into(),
+            status: DbtRunStatus::Success,
+            log_tail: "stale late write".into(),
+            error_summary: None,
+            finished_at: "2026-12-22T12:01:00Z".into(),
+            manifest_snapshot: Some(DbtManifestSnapshot {
+                manifest_hash: "stale-hash".into(),
+                updated_at: "2026-12-22T12:01:00Z".into(),
+                nodes: vec![stale_node],
+                columns: vec![],
+            }),
+            node_results: vec![],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, 409);
+    assert_eq!(err.code, ErrorCode::Conflict);
+    let proj_after = store.get_dbt_project("proj-f").await.unwrap().unwrap();
+    assert!(proj_after.last_manifest_hash.is_none());
+    assert_eq!(store.count_dbt_nodes("proj-f").await.unwrap(), 0);
+}

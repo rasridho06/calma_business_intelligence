@@ -33,4 +33,4 @@ pub use runtime::{
     runtime_cannot_be_provisioned, DbtRuntimeMode, DbtRuntimeStatus, PinnedDbtVersions,
     ResolvedDbtRuntime, VenvLockGuard,
 };
-pub use worker::{DbtWorker, DbtWorkerConfig};
+pub use worker::{merge_discovered_tables, DbtWorker, DbtWorkerConfig};

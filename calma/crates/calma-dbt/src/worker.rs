@@ -64,10 +64,15 @@ fn now_rfc3339_millis() -> String {
 }
 
 fn redact_secret(raw: &str, secret: &str) -> String {
-    if secret.is_empty() || !raw.contains(secret) {
-        raw.to_string()
+    let sanitized = if secret.is_empty() {
+        calma_connector::sanitize_error(raw)
     } else {
-        raw.replace(secret, "[REDACTED]")
+        calma_connector::sanitize_error_with_secret(raw, secret)
+    };
+    if !secret.is_empty() && sanitized.contains(secret) {
+        sanitized.replace(secret, "[REDACTED]")
+    } else {
+        sanitized
     }
 }
 
@@ -173,14 +178,22 @@ where
             let _ = cancel_tx.send(CancelReason::ServerShutdown);
             return;
         }
+        let mut shutdown_closed = false;
         loop {
             tokio::select! {
                 biased;
                 _ = &mut stop_rx => break,
-                res = shutdown_rx.changed() => {
-                    if res.is_ok() && *shutdown_rx.borrow() {
-                        let _ = cancel_tx.send(CancelReason::ServerShutdown);
-                        break;
+                res = shutdown_rx.changed(), if !shutdown_closed => {
+                    match res {
+                        Ok(()) if *shutdown_rx.borrow() => {
+                            let _ = cancel_tx.send(CancelReason::ServerShutdown);
+                            break;
+                        }
+                        Ok(()) => {}
+                        Err(_) => {
+                            // Avoid 100% CPU busy-loop when shutdown_tx is dropped (Important #4).
+                            shutdown_closed = true;
+                        }
                     }
                 }
                 _ = tokio::time::sleep(CANCEL_POLL_INTERVAL) => {
@@ -636,24 +649,46 @@ where
         let manifest_path = target_dir.join("manifest.json");
         let run_results_path = target_dir.join("run_results.json");
 
-        let manifest_snapshot = if manifest_path.is_file() {
+        // Only replace the active manifest snapshot when dbt exited normally
+        // (code 0 or non-zero test failure per EC-4); aborted runs must not
+        // clobber the last known-good catalog (Important #10).
+        let manifest_snapshot = if matches!(sub_res.outcome, SubprocessOutcome::Exited { .. })
+            && manifest_path.is_file()
+        {
             let pid = project.id.clone();
             let ts = finished_at.clone();
             let path = manifest_path.clone();
-            tokio::task::spawn_blocking(move || {
-                fs::read(&path)
-                    .ok()
-                    .and_then(|bytes| parse_manifest_json(&pid, &bytes, &ts).ok())
+            match tokio::task::spawn_blocking(move || {
+                let bytes = fs::read(&path).map_err(|e| format!("read error: {e}"))?;
+                parse_manifest_json(&pid, &bytes, &ts).map_err(|e| e.to_string())
             })
             .await
-            .ok()
-            .flatten()
-            .map(|m| DbtManifestSnapshot {
-                manifest_hash: m.manifest_hash,
-                updated_at: finished_at.clone(),
-                nodes: m.nodes,
-                columns: m.columns,
-            })
+            {
+                Ok(Ok(m)) => Some(DbtManifestSnapshot {
+                    manifest_hash: m.manifest_hash,
+                    updated_at: finished_at.clone(),
+                    nodes: m.nodes,
+                    columns: m.columns,
+                }),
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        dbt_project_id = %run.project_id,
+                        dbt_run_id = %run.id,
+                        error = %redact_secret(&err, &secret_plain),
+                        "failed to parse dbt manifest.json"
+                    );
+                    None
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        dbt_project_id = %run.project_id,
+                        dbt_run_id = %run.id,
+                        error = %err,
+                        "manifest parse task panicked"
+                    );
+                    None
+                }
+            }
         } else {
             None
         };
@@ -662,20 +697,37 @@ where
             let rid = run.id.clone();
             let sec = secret_plain.clone();
             let path = run_results_path.clone();
-            tokio::task::spawn_blocking(move || {
+            match tokio::task::spawn_blocking(move || {
+                let bytes = fs::read(&path).map_err(|e| format!("read error: {e}"))?;
                 let secrets: Vec<&str> = if sec.is_empty() {
                     Vec::new()
                 } else {
                     vec![sec.as_str()]
                 };
-                fs::read(&path)
-                    .ok()
-                    .and_then(|bytes| parse_run_results_json(&rid, &bytes, &secrets).ok())
+                parse_run_results_json(&rid, &bytes, &secrets).map_err(|e| e.to_string())
             })
             .await
-            .ok()
-            .flatten()
-            .unwrap_or_default()
+            {
+                Ok(Ok(res)) => res,
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        dbt_project_id = %run.project_id,
+                        dbt_run_id = %run.id,
+                        error = %redact_secret(&err, &secret_plain),
+                        "failed to parse dbt run_results.json"
+                    );
+                    Vec::new()
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        dbt_project_id = %run.project_id,
+                        dbt_run_id = %run.id,
+                        error = %err,
+                        "run_results parse task panicked"
+                    );
+                    Vec::new()
+                }
+            }
         } else {
             Vec::new()
         };
@@ -731,30 +783,19 @@ where
         let ctx = EngineContext::new(connector, secret, self.config.host_allowlist.as_ref());
         match engine.discover(&ctx).await {
             Ok(tables) => {
-                let mapped: Vec<DiscoveredTable> = tables
-                    .into_iter()
-                    .map(|t| DiscoveredTable {
-                        id: Uuid::new_v4().to_string(),
-                        connector_id: connector.id.clone(),
-                        schema_name: t.schema_name,
-                        name: t.name,
-                        table_type: t.table_type,
-                        row_count: t.row_count,
-                        file_path: None,
-                        columns: t
-                            .columns
-                            .into_iter()
-                            .map(|c| DiscoveredColumn {
-                                name: c.name,
-                                data_type: c.data_type,
-                                nullable: c.nullable,
-                                is_primary_key: c.is_primary_key,
-                            })
-                            .collect(),
-                        is_queryable: true,
-                        updated_at: discovered_at.to_string(),
-                    })
-                    .collect();
+                let existing = match self.store.list_discovered_tables(&connector.id).await {
+                    Ok(rows) => rows,
+                    Err(err) => {
+                        tracing::warn!(
+                            connector_id = %connector.id,
+                            error = %err,
+                            "failed to load existing discovered tables before dbt catalog refresh"
+                        );
+                        return;
+                    }
+                };
+                let mapped =
+                    merge_discovered_tables(&connector.id, &existing, tables, discovered_at);
                 if let Err(err) = self
                     .store
                     .replace_discovered_tables(&connector.id, &mapped)
@@ -776,6 +817,51 @@ where
             }
         }
     }
+}
+
+/// Merges freshly discovered warehouse tables with existing `data_source_tables`
+/// rows, preserving stable table `id` and admin `is_queryable` ACLs (Critical #1).
+pub fn merge_discovered_tables(
+    connector_id: &str,
+    existing: &[DiscoveredTable],
+    incoming: Vec<calma_connector::DiscoveredTable>,
+    updated_at: &str,
+) -> Vec<DiscoveredTable> {
+    let existing_by_key: std::collections::HashMap<(&str, &str), &DiscoveredTable> = existing
+        .iter()
+        .map(|t| ((t.schema_name.as_str(), t.name.as_str()), t))
+        .collect();
+    incoming
+        .into_iter()
+        .map(|t| {
+            let prev = existing_by_key
+                .get(&(t.schema_name.as_str(), t.name.as_str()))
+                .copied();
+            DiscoveredTable {
+                id: prev
+                    .map(|p| p.id.clone())
+                    .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                connector_id: connector_id.to_string(),
+                schema_name: t.schema_name,
+                name: t.name,
+                table_type: t.table_type,
+                row_count: t.row_count,
+                file_path: prev.and_then(|p| p.file_path.clone()),
+                columns: t
+                    .columns
+                    .into_iter()
+                    .map(|c| DiscoveredColumn {
+                        name: c.name,
+                        data_type: c.data_type,
+                        nullable: c.nullable,
+                        is_primary_key: c.is_primary_key,
+                    })
+                    .collect(),
+                is_queryable: prev.map(|p| p.is_queryable).unwrap_or(true),
+                updated_at: updated_at.to_string(),
+            }
+        })
+        .collect()
 }
 
 fn map_subprocess_outcome(

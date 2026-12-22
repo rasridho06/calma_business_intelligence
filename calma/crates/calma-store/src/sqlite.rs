@@ -3469,22 +3469,38 @@ impl DbtRepo for SqliteStore {
             }
         }
 
-        // Review Focus #5: never overwrite a cancelled run with 'success'.
+        // Fence against stale/reaped workers (Critical #3) and ensure
+        // cancel_requested + non-zero exit records Cancelled rather than Failed
+        // (Important #7, preserving SERVER_SHUTDOWN as Failed per EC-6).
         let existing_status: Option<(String, i64)> =
             sqlx::query_as("SELECT status, cancel_requested FROM dbt_runs WHERE id = ?")
                 .bind(&completion.run_id)
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(db_error)?;
-        let final_status = match existing_status {
-            Some((ref st, cancel_req))
-                if st == "cancelled"
-                    || (cancel_req != 0 && completion.status == DbtRunStatus::Success) =>
-            {
-                DbtRunStatus::Cancelled
-            }
-            _ => completion.status,
+        let Some((existing_st, cancel_req)) = existing_status else {
+            return Err(ApiError::new(
+                404,
+                ErrorCode::NotFound,
+                format!("dbt run '{}' not found", completion.run_id),
+            ));
         };
+        if existing_st != "running" {
+            return Err(ApiError::new(
+                409,
+                ErrorCode::Conflict,
+                format!(
+                    "dbt run '{}' is no longer running (status='{existing_st}')",
+                    completion.run_id
+                ),
+            ));
+        }
+        let final_status =
+            if cancel_req != 0 && completion.error_summary.as_deref() != Some("SERVER_SHUTDOWN") {
+                DbtRunStatus::Cancelled
+            } else {
+                completion.status
+            };
 
         sqlx::query(
             "UPDATE dbt_runs
@@ -3639,37 +3655,24 @@ impl DbtRepo for SqliteStore {
         stale_before: &str,
         now: &str,
     ) -> Result<Vec<String>, ApiError> {
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_error)?;
-
-        let stale_ids: Vec<String> = sqlx::query_scalar(
-            "SELECT id FROM dbt_runs
+        // Parse RFC 3339 timestamps with unixepoch(..., 'subsec') instead of raw
+        // TEXT comparison so mixed fractional-second formats (`.500Z` vs `Z`)
+        // never falsely reap a healthy run (Important #6).
+        sqlx::query_scalar::<_, String>(
+            "UPDATE dbt_runs
+             SET status = 'failed', error_summary = 'WORKER_LOST', finished_at = ?
              WHERE status = 'running'
-               AND (heartbeat_at IS NULL OR heartbeat_at < ?)",
+               AND (
+                   heartbeat_at IS NULL
+                   OR unixepoch(heartbeat_at, 'subsec') < unixepoch(?, 'subsec')
+               )
+             RETURNING id",
         )
+        .bind(now)
         .bind(stale_before)
-        .fetch_all(&mut *tx)
+        .fetch_all(&self.pool)
         .await
-        .map_err(db_error)?;
-
-        for id in &stale_ids {
-            sqlx::query(
-                "UPDATE dbt_runs
-                 SET status = 'failed', error_summary = 'WORKER_LOST', finished_at = ?
-                 WHERE id = ? AND status = 'running'",
-            )
-            .bind(now)
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_error)?;
-        }
-
-        tx.commit().await.map_err(db_error)?;
-        Ok(stale_ids)
+        .map_err(db_error)
     }
 }
 

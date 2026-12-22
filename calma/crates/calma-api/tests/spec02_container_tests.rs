@@ -700,13 +700,18 @@ async fn ac_03_and_ac_04_real_dbt_postgres_and_clickhouse_build_with_secret_isol
         "ephemeral profiles/ dir must be deleted after run"
     );
     assert!(!pg_done.to_string().contains(pg_secret));
-    let db_bytes = std::fs::read(dir.path().join("calma.db")).unwrap();
-    assert!(
-        !db_bytes
-            .windows(pg_secret.len())
-            .any(|w| w == pg_secret.as_bytes()),
-        "connector password leaked into calma.db"
-    );
+    for db_file in ["calma.db", "calma.db-wal"] {
+        let p = dir.path().join(db_file);
+        if p.is_file() {
+            let db_bytes = std::fs::read(&p).unwrap();
+            assert!(
+                !db_bytes
+                    .windows(pg_secret.len())
+                    .any(|w| w == pg_secret.as_bytes()),
+                "connector password leaked into {db_file}"
+            );
+        }
+    }
 
     // AC-3: Verify auto-refreshed data_source_tables & live query on fct_daily_revenue
     let (st, _, pg_tables) = json_req(

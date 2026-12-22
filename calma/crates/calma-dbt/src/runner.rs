@@ -103,23 +103,28 @@ pub fn render_ephemeral_profiles_yml(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| DbtError::Validation("target connector has no host configured".into()))?;
-    let user = connector
-        .username
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("default");
-    let database = connector
-        .database_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("default");
     let threads = threads.clamp(1, 8);
 
     let mut output_map = serde_norway::Mapping::new();
     match connector.connector_type.as_str() {
         "postgres" => {
+            // Match calma-connector::postgres defaults (Important #11).
+            let user = connector
+                .username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    DbtError::Validation(
+                        "target postgres connector has no username configured".into(),
+                    )
+                })?;
+            let database = connector
+                .database_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("postgres");
             let port = connector.port.unwrap_or(5432);
             output_map.insert("type".into(), "postgres".into());
             output_map.insert("host".into(), host.into());
@@ -138,6 +143,18 @@ pub fn render_ephemeral_profiles_yml(
             );
         }
         "clickhouse" => {
+            let user = connector
+                .username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default");
+            let database = connector
+                .database_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default");
             let default_port = if connector.tls { 8443 } else { 8123 };
             let port = connector.port.unwrap_or(default_port);
             output_map.insert("type".into(), "clickhouse".into());
@@ -279,8 +296,11 @@ impl BoundedLogTail {
         }
         let mut body = String::from_utf8_lossy(&raw).into_owned();
         for secret in redact_secrets {
-            if !secret.is_empty() && body.contains(secret) {
-                body = body.replace(secret, "[REDACTED]");
+            if !secret.is_empty() {
+                body = calma_connector::sanitize_error_with_secret(&body, secret);
+                if body.contains(secret) {
+                    body = body.replace(secret, "[REDACTED]");
+                }
             }
         }
         if dropped > 0 {
@@ -367,6 +387,7 @@ pub async fn run_dbt_subprocess(
     cmd.args(&spec.args)
         .current_dir(&spec.cwd)
         .env_clear()
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -427,6 +448,7 @@ pub async fn run_dbt_subprocess(
 
     let sleep = tokio::time::sleep(spec.timeout);
     tokio::pin!(sleep);
+    let mut cancel_closed = false;
 
     let outcome = loop {
         tokio::select! {
@@ -439,7 +461,7 @@ pub async fn run_dbt_subprocess(
                 terminate_process_group(&mut child, spec.grace_period).await;
                 break SubprocessOutcome::TimedOut;
             }
-            changed = cancel_rx.changed() => {
+            changed = cancel_rx.changed(), if !cancel_closed => {
                 let reason = *cancel_rx.borrow();
                 match reason {
                     CancelReason::UserCancelled => {
@@ -452,8 +474,8 @@ pub async fn run_dbt_subprocess(
                     }
                     CancelReason::None => {
                         if changed.is_err() {
-                            // Sender dropped without cancellation; wait on process or timeout.
-                            std::future::pending::<()>().await;
+                            // Disable this select! branch instead of awaiting pending() (Critical #2).
+                            cancel_closed = true;
                         }
                     }
                 }
@@ -461,11 +483,18 @@ pub async fn run_dbt_subprocess(
         }
     };
 
-    if let Some(t) = stdout_task {
-        let _ = t.await;
+    // Bound pipe drain awaits so a surviving grandchild holding stdout/stderr
+    // cannot hang the worker forever (Important #5).
+    let pipe_drain = Duration::from_secs(2);
+    if let Some(mut t) = stdout_task {
+        if tokio::time::timeout(pipe_drain, &mut t).await.is_err() {
+            t.abort();
+        }
     }
-    if let Some(t) = stderr_task {
-        let _ = t.await;
+    if let Some(mut t) = stderr_task {
+        if tokio::time::timeout(pipe_drain, &mut t).await.is_err() {
+            t.abort();
+        }
     }
 
     let secrets: Vec<&str> = if spec.target_password.is_empty() {

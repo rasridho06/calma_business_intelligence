@@ -511,3 +511,96 @@ async fn dbt_worker_enforces_host_allowlist_toctou_local_path_and_reaps_stale_ru
     assert_eq!(r_stale.status, DbtRunStatus::Failed);
     assert_eq!(r_stale.error_summary.as_deref(), Some("WORKER_LOST"));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn m2_review_fixes_dropped_cancel_tx_does_not_deadlock_and_pg_defaults_match() {
+    use calma_dbt::merge_discovered_tables;
+    use calma_store::DiscoveredTable;
+
+    // 1. Critical #2: Dropping cancel_tx before subprocess finishes must NOT deadlock.
+    let dir = TempDir::new().unwrap();
+    let (tx, rx) = watch::channel(CancelReason::None);
+    drop(tx);
+    let res = tokio::time::timeout(
+        Duration::from_secs(3),
+        run_dbt_subprocess(
+            SubprocessSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".into(), "echo done".into()],
+                cwd: dir.path().to_path_buf(),
+                home_dir: dir.path().to_path_buf(),
+                venv_dir: None,
+                target_password: String::new(),
+                timeout: Duration::from_secs(5),
+                grace_period: Duration::from_millis(200),
+            },
+            rx,
+        ),
+    )
+    .await
+    .expect("run_dbt_subprocess deadlocked when cancel_tx was dropped")
+    .unwrap();
+    assert_eq!(res.outcome, SubprocessOutcome::Exited { code: 0 });
+    assert!(res.log_tail.contains("done"));
+
+    // 2. Important #11: Postgres connector with database_name=None defaults to "postgres" (not "default"),
+    // and empty username is rejected for Postgres.
+    let mut pg_no_db = sample_connector("postgres", "127.0.0.1", 5432, false);
+    pg_no_db.database_name = None;
+    let pg_yml = render_ephemeral_profiles_yml("shop", &pg_no_db, "public", 2).unwrap();
+    let parsed_pg: serde_norway::Value = serde_norway::from_str(&pg_yml).unwrap();
+    assert_eq!(
+        parsed_pg["shop"]["outputs"]["calma"]["dbname"].as_str(),
+        Some("postgres")
+    );
+    let mut pg_no_user = sample_connector("postgres", "127.0.0.1", 5432, false);
+    pg_no_user.username = None;
+    assert!(render_ephemeral_profiles_yml("shop", &pg_no_user, "public", 2).is_err());
+
+    // 3. Critical #1: merge_discovered_tables preserves existing table id & is_queryable=false ACL.
+    let existing = vec![DiscoveredTable {
+        id: "stable-tbl-id".into(),
+        connector_id: "c1".into(),
+        schema_name: "public".into(),
+        name: "secret_payroll".into(),
+        table_type: "BASE TABLE".into(),
+        row_count: Some(10),
+        file_path: None,
+        columns: vec![],
+        is_queryable: false,
+        updated_at: "2026-12-22T00:00:00Z".into(),
+    }];
+    let incoming = vec![
+        DiscoveredTable {
+            id: "new-id-ignored".into(),
+            connector_id: "c1".into(),
+            schema_name: "public".into(),
+            name: "secret_payroll".into(),
+            table_type: "BASE TABLE".into(),
+            row_count: Some(12),
+            file_path: None,
+            columns: vec![],
+            is_queryable: true,
+            updated_at: "2026-12-22T01:00:00Z".into(),
+        },
+        DiscoveredTable {
+            id: "new-fct-id".into(),
+            connector_id: "c1".into(),
+            schema_name: "public".into(),
+            name: "fct_orders".into(),
+            table_type: "BASE TABLE".into(),
+            row_count: Some(50),
+            file_path: None,
+            columns: vec![],
+            is_queryable: true,
+            updated_at: "2026-12-22T01:00:00Z".into(),
+        },
+    ];
+    let merged = merge_discovered_tables("c1", &existing, incoming, "2026-12-22T01:00:00Z");
+    let payroll = merged.iter().find(|t| t.name == "secret_payroll").unwrap();
+    assert_eq!(payroll.id, "stable-tbl-id");
+    assert!(!payroll.is_queryable);
+    let fct = merged.iter().find(|t| t.name == "fct_orders").unwrap();
+    assert!(fct.is_queryable);
+}

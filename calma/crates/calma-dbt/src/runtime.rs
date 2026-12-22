@@ -466,7 +466,7 @@ pub fn resolve_or_provision_runtime(
     let pins = pinned_dbt_versions();
     let mut venv_cmd = Command::new(&uv_bin);
     venv_cmd
-        .args(["venv", "--python", &pins.python])
+        .args(["venv", "--clear", "--python", &pins.python])
         .arg(&venv_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -474,9 +474,7 @@ pub fn resolve_or_provision_runtime(
     if config.dbt_offline {
         venv_cmd.arg("--offline");
     }
-    let venv_out = venv_cmd
-        .output()
-        .map_err(|e| DbtError::RuntimeUnavailable(format!("failed to run uv venv: {e}")))?;
+    let venv_out = run_cmd_with_timeout(venv_cmd, Duration::from_secs(120), "uv venv")?;
     if !venv_out.status.success() {
         return Err(DbtError::RuntimeUnavailable(format!(
             "uv venv failed: {}",
@@ -503,9 +501,7 @@ pub fn resolve_or_provision_runtime(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let pip_out = pip_cmd
-        .output()
-        .map_err(|e| DbtError::RuntimeUnavailable(format!("failed to run uv pip install: {e}")))?;
+    let pip_out = run_cmd_with_timeout(pip_cmd, Duration::from_secs(300), "uv pip install")?;
     if !pip_out.status.success() {
         return Err(DbtError::RuntimeUnavailable(format!(
             "uv pip install failed: {}",
@@ -525,4 +521,40 @@ pub fn resolve_or_provision_runtime(
         venv_dir: Some(venv_dir),
         mode: DbtRuntimeMode::ManagedUv,
     })
+}
+
+fn run_cmd_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+    label: &str,
+) -> Result<std::process::Output, DbtError> {
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| DbtError::RuntimeUnavailable(format!("failed to run {label}: {e}")))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return child.wait_with_output().map_err(|e| {
+                    DbtError::RuntimeUnavailable(format!("failed to collect {label} output: {e}"))
+                });
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(DbtError::RuntimeUnavailable(format!(
+                        "{label} timed out after {}s",
+                        timeout.as_secs()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                return Err(DbtError::RuntimeUnavailable(format!(
+                    "failed waiting on {label}: {e}"
+                )));
+            }
+        }
+    }
 }
