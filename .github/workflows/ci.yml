@@ -1,0 +1,187 @@
+name: Calma CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+      - "feature/**"
+      - "rebuild-**"
+  pull_request:
+
+jobs:
+  spec-validate:
+    name: Spec & Versions Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify pinned versions manifest
+        run: |
+          python3 - <<'PY'
+          import pathlib, tomllib
+
+          versions_path = pathlib.Path("calma/ci/versions.toml")
+          assert versions_path.is_file(), "calma/ci/versions.toml is missing"
+          data = tomllib.loads(versions_path.read_text(encoding="utf-8"))
+          images = data.get("images", {})
+          assert images.get("postgres") == "postgres:16-alpine", f"unexpected postgres pin: {images}"
+          assert images.get("clickhouse") == "clickhouse/clickhouse-server:24.8", f"unexpected clickhouse pin: {images}"
+          print("Verified calma/ci/versions.toml:", images)
+          PY
+
+      - name: Validate approved spec markdown (strict >= 80)
+        run: |
+          python3 scripts/spec_validator.py \
+            --file docs/superpowers/specs/2026-12-19-calma-spec-01-foundation-vertical-slice-v2.md \
+            --strict
+
+  web-build:
+    name: Web Typecheck & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: calma/web/package-lock.json
+
+      - name: Install, typecheck, and build SPA
+        run: cd calma/web && npm ci && npx tsc --noEmit && npm run build
+
+      - name: Upload web dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: calma-web-dist
+          path: calma/web/dist
+          if-no-files-found: error
+
+  rust-checks:
+    name: Rust Format, Clippy, Test & Audit
+    needs: [spec-validate, web-build]
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    defaults:
+      run:
+        working-directory: calma
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download web dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: calma-web-dist
+          path: calma/web/dist
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: calma
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Security audit (NFR-7)
+        run: cargo audit
+
+  container-tests:
+    name: Real-Container AC Tests (Postgres 16 & ClickHouse 24.8)
+    needs: [spec-validate, web-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    defaults:
+      run:
+        working-directory: calma
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download web dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: calma-web-dist
+          path: calma/web/dist
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: calma
+
+      - name: Run real-container M2 AC-5/AC-7/AC-13 tests
+        run: cargo test -p calma-connector --test m2_connector_tests -- --ignored --nocapture
+
+      - name: Run real-container M3 AC-8/AC-9/AC-14/EC-6/EC-14/NFR-3 tests
+        run: cargo test -p calma-sync --test m3_sync_tests -- --ignored --nocapture --test-threads=1
+
+      - name: Run real-container M4 AC-4/AC-10/AC-12/AC-13/AC-15 vertical-slice tests
+        run: cargo test -p calma-api --test m4_container_tests -- --ignored --nocapture --test-threads=1
+
+  browser-e2e:
+    name: Browser E2E QA (Playwright 1280x720)
+    needs: [spec-validate, web-build]
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download web dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: calma-web-dist
+          path: calma/web/dist
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: calma
+
+      - name: Build calma single binary
+        working-directory: calma
+        run: cargo build -p calma-cli
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: calma/web/package-lock.json
+
+      - name: Install Playwright & Chromium
+        working-directory: calma/web
+        run: npm ci && npx playwright install --with-deps chromium
+
+      - name: Run Playwright E2E QA suite against real calma binary
+        working-directory: calma/web
+        run: npm run test:e2e
+
+      - name: Upload Playwright failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-failure-artifacts
+          path: calma/web/test-results/
+          if-no-files-found: ignore

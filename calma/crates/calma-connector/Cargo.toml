@@ -1,0 +1,31 @@
+[package]
+name = "calma-connector"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Calma data-plane drivers: PostgreSQL, ClickHouse and local file connectors (Calma Spec 01, Milestone M2)."
+
+[dependencies]
+calma-core = { workspace = true }
+calma-store = { workspace = true }
+
+arrow = { workspace = true }
+async-trait = { workspace = true }
+chrono = { workspace = true }
+datafusion = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
+parquet = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlparser = { workspace = true }
+sqlx = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+testcontainers = { workspace = true }
+testcontainers-modules = { workspace = true }

@@ -1,0 +1,3 @@
+[images]
+postgres = "postgres:16-alpine"
+clickhouse = "clickhouse/clickhouse-server:24.8"

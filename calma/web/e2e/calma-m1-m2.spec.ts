@@ -1,0 +1,524 @@
+import { spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { expect, test } from "@playwright/test";
+import type { Page } from "@playwright/test";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_CALMA_BIN = path.resolve(__dirname, "../../target/debug/calma");
+
+const CUSTOMERS_CSV = [
+  "customer_id,name,city,tier",
+  "1,Siti Rahma,Jakarta,gold",
+  "2,Budi Santoso,Bandung,silver",
+  "3,Ayu Lestari,Surabaya,gold",
+  "4,Raka Pratama,Yogyakarta,bronze",
+  "5,Dewi Kartika,Jakarta,silver",
+  "",
+].join("\n");
+
+const ORDERS_CSV = [
+  "order_id,customer_id,order_date,amount,status",
+  "101,1,2026-12-01,250000,paid",
+  "102,2,2026-12-02,120000,paid",
+  "103,1,2026-12-05,410000,paid",
+  "104,3,2026-12-06,890000,paid",
+  "105,4,2026-12-07,75000,cancelled",
+  "106,5,2026-12-10,330000,paid",
+  "107,3,2026-12-12,540000,pending",
+  "",
+].join("\n");
+
+interface RunningServer {
+  baseUrl: string;
+  bootstrapToken: string;
+  dataDir: string;
+  samplesDir: string;
+  child: ChildProcess;
+  stop: () => Promise<void>;
+}
+
+async function allocateFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.unref();
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      if (!addr || typeof addr === "string") {
+        server.close(() => reject(new Error("failed to allocate free TCP port")));
+        return;
+      }
+      const { port } = addr;
+      server.close((err) => {
+        if (err) {
+          reject(err);
+        } else {
+          resolve(port);
+        }
+      });
+    });
+  });
+}
+
+async function startCalmaServer(): Promise<RunningServer> {
+  const calmaBin = process.env.CALMA_BIN ?? DEFAULT_CALMA_BIN;
+  if (!fs.existsSync(calmaBin)) {
+    throw new Error(
+      `Calma binary not found at ${calmaBin}. Build it first with: cargo build -p calma-cli`,
+    );
+  }
+
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "calma-e2e-"));
+  const dataDir = path.join(rootDir, "data");
+  const samplesDir = path.join(rootDir, "samples");
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(samplesDir, { recursive: true });
+  fs.writeFileSync(path.join(samplesDir, "customers.csv"), CUSTOMERS_CSV, "utf8");
+  fs.writeFileSync(path.join(samplesDir, "orders.csv"), ORDERS_CSV, "utf8");
+
+  const port = await allocateFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  const child = spawn(calmaBin, ["serve", "--port", String(port)], {
+    env: {
+      ...process.env,
+      CALMA_DATA_DIR: dataDir,
+      CALMA_ENV: "development",
+      CALMA_LOG: "info",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  let combinedOutput = "";
+  const tokenRegex = /first-run bootstrap token \(printed once\):\s*([0-9a-f]+)/i;
+  let bootstrapToken = "";
+
+  const capture = (chunk: Buffer): void => {
+    const text = chunk.toString("utf8");
+    combinedOutput += text;
+    if (!bootstrapToken) {
+      const match = combinedOutput.match(tokenRegex);
+      if (match?.[1]) {
+        bootstrapToken = match[1];
+      }
+    }
+  };
+  child.stdout?.on("data", capture);
+  child.stderr?.on("data", capture);
+
+  const deadline = Date.now() + 20_000;
+  let healthy = false;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) {
+      throw new Error(
+        `calma serve exited prematurely with code ${child.exitCode}:\n${combinedOutput}`,
+      );
+    }
+    try {
+      const res = await fetch(`${baseUrl}/api/v1/health`);
+      if (res.ok && bootstrapToken) {
+        healthy = true;
+        break;
+      }
+    } catch {
+      // Server not listening yet.
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+
+  if (!healthy || !bootstrapToken) {
+    child.kill("SIGKILL");
+    throw new Error(`Timed out waiting for calma serve on ${baseUrl}:\n${combinedOutput}`);
+  }
+
+  const stop = async (): Promise<void> => {
+    if (child.exitCode === null) {
+      await new Promise<void>((resolve) => {
+        const killTimer = setTimeout(() => {
+          child.kill("SIGKILL");
+          resolve();
+        }, 5_000);
+        child.once("exit", () => {
+          clearTimeout(killTimer);
+          resolve();
+        });
+        child.kill("SIGTERM");
+      });
+    }
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  };
+
+  return { baseUrl, bootstrapToken, dataDir, samplesDir, child, stop };
+}
+
+async function assertNoHorizontalOverflow(page: Page): Promise<void> {
+  const { scrollWidth, clientWidth } = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    clientWidth: document.documentElement.clientWidth,
+  }));
+  expect(scrollWidth, "viewport must not overflow horizontally (NFR-8)").toBeLessThanOrEqual(
+    clientWidth,
+  );
+}
+
+test.describe.serial("Calma Spec 01 M1–M2 Browser E2E QA", () => {
+  let server: RunningServer;
+  const adminEmail = "qa-admin@calma.local";
+  const adminPassword = "QaAdminPass!2026";
+  const editorEmail = "qa-editor@calma.local";
+  const editorPassword = "QaEditorPass!2026";
+
+  test.beforeAll(async () => {
+    server = await startCalmaServer();
+  });
+
+  test.afterAll(async () => {
+    if (server) {
+      await server.stop();
+    }
+  });
+
+  test("AC-3 & NFR-8: first-run bootstrap auto-signs in with persistent session cookie", async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") {
+        consoleErrors.push(msg.text());
+      }
+    });
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await page.goto(server.baseUrl);
+    await expect(page.getByText(/healthy · v0\.1\.0/i)).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Sign in to Calma" })).toBeVisible();
+    await assertNoHorizontalOverflow(page);
+
+    // Switch to bootstrap form and verify wrong token is rejected.
+    await page.getByRole("button", { name: "First-run admin bootstrap" }).click();
+    await expect(page.getByRole("heading", { name: "First-run admin bootstrap" })).toBeVisible();
+    await page.getByLabel("Bootstrap token").fill("wrong-token");
+    await page.getByLabel("Display name").fill("QA Admin");
+    await page.getByLabel("Email").fill(adminEmail);
+    await page.getByLabel("Password").fill(adminPassword);
+    await page.getByRole("button", { name: "Create the administrator" }).click();
+    await expect(page.getByRole("alert")).toContainText(/invalid bootstrap token/i);
+
+    // Submit real token -> must auto-login and load connectors with NO 401 error.
+    await page.getByLabel("Bootstrap token").fill(server.bootstrapToken);
+    await page.getByRole("button", { name: "Create the administrator" }).click();
+
+    await expect(page.getByRole("heading", { name: "Welcome, QA Admin" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Configured connectors (0)" })).toBeVisible();
+    await expect(page.getByText(/authentication required/i)).toHaveCount(0);
+    await assertNoHorizontalOverflow(page);
+
+    // Reload verifies the real HttpOnly session cookie persists across navigations.
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "Welcome, QA Admin" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Configured connectors (0)" })).toBeVisible();
+
+    expect(pageErrors).toEqual([]);
+    // Ignore expected 401 console resource logs from the initial unauthenticated `/auth/me`
+    // and the intentional wrong-token bootstrap negative test.
+    const unexpectedConsoleErrors = consoleErrors.filter((e) => !e.includes("401"));
+    expect(unexpectedConsoleErrors).toEqual([]);
+  });
+
+  test("AC-6, AC-7, AC-13 & EC-5: multi-table CSV upload, JOIN, truncation, and SQL guard", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await page.goto(server.baseUrl);
+    await page.getByLabel("Email").fill(adminEmail);
+    await page.getByLabel("Password").fill(adminPassword);
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await expect(page.getByRole("heading", { name: "Welcome, QA Admin" })).toBeVisible();
+
+    // 1. Upload customers.csv into a new local_file connector.
+    const uploadSection = page.locator("section", { hasText: "Upload CSV / Parquet dataset" });
+    await uploadSection.getByLabel("Connector name").fill("qa_sales");
+    await uploadSection.getByLabel("Table name (SQL identifier)").fill("customers");
+    await uploadSection
+      .getByLabel("File (.csv or .parquet)")
+      .setInputFiles(path.join(server.samplesDir, "customers.csv"));
+    await uploadSection.getByRole("button", { name: "Upload file" }).click();
+
+    await expect(page.getByRole("status")).toContainText('Uploaded table to "qa_sales"');
+    await expect(page.getByRole("heading", { name: "Configured connectors (1)" })).toBeVisible();
+
+    const connectorCard = page.locator("section", { hasText: "Configured connectors" });
+    await expect(connectorCard).toContainText("qa_sales");
+    await expect(connectorCard).toContainText(/connected/i);
+    await expect(connectorCard).toContainText("customers");
+
+    // 2. Attach orders.csv to the same local_file connector (multi-table).
+    await uploadSection
+      .getByLabel("Attach to existing local_file connector (optional)")
+      .selectOption({ label: "qa_sales" });
+    await uploadSection.getByLabel("Table name (SQL identifier)").fill("orders");
+    await uploadSection
+      .getByLabel("File (.csv or .parquet)")
+      .setInputFiles(path.join(server.samplesDir, "orders.csv"));
+    await uploadSection.getByRole("button", { name: "Upload file" }).click();
+
+    await expect(page.getByRole("status")).toContainText("2 table(s) registered");
+    await expect(connectorCard).toContainText("orders");
+
+    // Verify Test & discover reports both tables cleanly.
+    await connectorCard.getByRole("button", { name: "Test & discover" }).click();
+    await expect(page.getByRole("status")).toContainText(
+      '"qa_sales" connected — discovered 2 table(s).',
+    );
+    await assertNoHorizontalOverflow(page);
+
+    // 3. Switch to Query Console and run multi-table JOIN.
+    await page.getByRole("button", { name: "Query Console" }).click();
+    await expect(page.getByRole("heading", { name: "Read-only SQL Query Console" })).toBeVisible();
+
+    const sqlInput = page.getByLabel("SQL query");
+    await sqlInput.fill(
+      [
+        "SELECT c.city, COUNT(o.order_id) AS orders, SUM(o.amount) AS total_amount",
+        "FROM orders o",
+        "JOIN customers c ON o.customer_id = c.customer_id",
+        "WHERE o.status = 'paid'",
+        "GROUP BY c.city",
+        "ORDER BY total_amount DESC",
+      ].join("\n"),
+    );
+    await page.getByRole("button", { name: "Run query" }).click();
+
+    const resultTable = page.locator("table");
+    await expect(resultTable).toBeVisible();
+    await expect(resultTable).toContainText("Jakarta");
+    await expect(resultTable).toContainText("990000");
+    await expect(resultTable).toContainText("Surabaya");
+    await expect(resultTable).toContainText("890000");
+    await expect(resultTable).toContainText("Bandung");
+    await expect(resultTable).toContainText("120000");
+    await assertNoHorizontalOverflow(page);
+
+    // 4. Verify row-cap enforcement & `Truncated at row limit` badge.
+    await page.getByLabel(/Max rows/i).fill("2");
+    await sqlInput.fill("SELECT order_id, amount FROM orders ORDER BY order_id");
+    await page.getByRole("button", { name: "Run query" }).click();
+
+    await expect(page.getByText("Truncated at row limit")).toBeVisible();
+    await expect(page.locator("tbody tr")).toHaveCount(2);
+
+    // 5. Verify fail-closed SQL Guard rejections in UI (AC-7 & AC-13).
+    await page.getByLabel(/Max rows/i).fill("100");
+    for (const forbiddenSql of [
+      "DROP TABLE orders",
+      "SELECT 1; SELECT 2",
+      "EXPLAIN ANALYZE SELECT COUNT(*) FROM orders",
+      "SELEC ??? FROM !!!",
+    ]) {
+      await sqlInput.fill(forbiddenSql);
+      await page.getByRole("button", { name: "Run query" }).click();
+      await expect(page.getByRole("alert")).toContainText("QUERY_NOT_READ_ONLY");
+    }
+
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("AC-4 & FR-10a: admin queryable toggle, editor RBAC isolation, Users tab, and sign-out", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await page.goto(server.baseUrl);
+    await page.getByLabel("Email").fill(adminEmail);
+    await page.getByLabel("Password").fill(adminPassword);
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await expect(page.getByRole("heading", { name: "Welcome, QA Admin" })).toBeVisible();
+
+    // Provision an editor account using the admin's authenticated session.
+    const createUserRes = await page.request.post(`${server.baseUrl}/api/v1/users`, {
+      headers: { Origin: server.baseUrl },
+      data: {
+        email: editorEmail,
+        name: "QA Editor",
+        password: editorPassword,
+        role: "editor",
+      },
+    });
+    expect(createUserRes.status()).toBe(201);
+
+    // Verify Users tab lists both accounts and has no overflow.
+    await page.getByRole("button", { name: "Users" }).click();
+    await expect(page.getByRole("heading", { name: "Users" })).toBeVisible();
+    await expect(page.locator("table")).toContainText(adminEmail);
+    await expect(page.locator("table")).toContainText(editorEmail);
+    await assertNoHorizontalOverflow(page);
+
+    // Block `orders` table via admin toggle (server-controlled async checkbox).
+    await page.getByRole("button", { name: "Connectors" }).click();
+    const ordersRow = page.locator("tbody tr", { hasText: "orders" });
+    await expect(ordersRow).toContainText("Yes");
+    await ordersRow.locator('input[type="checkbox"]').click();
+    await expect(ordersRow.locator('input[type="checkbox"]')).not.toBeChecked();
+    await expect(ordersRow).toContainText("Blocked");
+
+    // Sign out and sign in as editor.
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await expect(page.getByRole("heading", { name: "Sign in to Calma" })).toBeVisible();
+
+    await page.getByLabel("Email").fill(editorEmail);
+    await page.getByLabel("Password").fill(editorPassword);
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await expect(page.getByRole("heading", { name: "Welcome, QA Editor" })).toBeVisible();
+
+    // Editor must NOT see admin-only Users tab.
+    await expect(page.getByRole("button", { name: "Users" })).toHaveCount(0);
+
+    // Editor cannot query blocked `orders` table (403 FORBIDDEN), but can query `customers`.
+    await page.getByRole("button", { name: "Query Console" }).click();
+    const sqlInput = page.getByLabel("SQL query");
+    await sqlInput.fill("SELECT COUNT(*) AS cnt FROM orders");
+    await page.getByRole("button", { name: "Run query" }).click();
+    await expect(page.getByRole("alert")).toContainText("FORBIDDEN");
+
+    await sqlInput.fill("SELECT COUNT(*) AS cnt FROM customers");
+    await page.getByRole("button", { name: "Run query" }).click();
+    await expect(page.locator("tbody")).toContainText("5");
+
+    // Editor signs out cleanly.
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await expect(page.getByRole("heading", { name: "Sign in to Calma" })).toBeVisible();
+
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("FR-11 & NFR-8: Sync Pipelines tab RBAC, hard-delete notice, and structured validation error", async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    const viewerEmail = "qa-viewer@calma.local";
+    const viewerPassword = "QaViewerPass!2026";
+
+    await page.goto(server.baseUrl);
+    await page.getByLabel("Email").fill(adminEmail);
+    await page.getByLabel("Password").fill(adminPassword);
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await expect(page.getByRole("heading", { name: "Welcome, QA Admin" })).toBeVisible();
+
+    // Start collecting console errors after initial unauthenticated `/auth/me`
+    // mount check so any unexpected 401/4xx/5xx error after login fails this test.
+    page.on("console", (msg) => {
+      if (msg.type() === "error") {
+        consoleErrors.push(msg.text());
+      }
+    });
+
+    // Provision a viewer account using the admin's authenticated session.
+    const createViewerRes = await page.request.post(`${server.baseUrl}/api/v1/users`, {
+      headers: { Origin: server.baseUrl },
+      data: {
+        email: viewerEmail,
+        name: "QA Viewer",
+        password: viewerPassword,
+        role: "viewer",
+      },
+    });
+    expect(createViewerRes.status()).toBe(201);
+
+    // Admin sees Sync Pipelines tab, renders cleanly at 1280×720 with no overflow.
+    await expect(page.getByRole("button", { name: "Sync Pipelines" })).toBeVisible();
+    await page.getByRole("button", { name: "Sync Pipelines" }).click();
+    await expect(page.getByRole("heading", { name: "Create sync pipeline" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Sync pipelines (0)" })).toBeVisible();
+    await assertNoHorizontalOverflow(page);
+
+    // Incremental mode shows the explicit FR-11 hard-delete limitation notice.
+    const modeSelect = page.getByLabel("Mode");
+    await expect(modeSelect).toHaveValue("incremental");
+    const deleteNotice = page.getByRole("note");
+    await expect(deleteNotice).toContainText(/Hard deletes in the source/i);
+    await expect(deleteNotice).toContainText(/full_snapshot/i);
+
+    await modeSelect.selectOption("full_snapshot");
+    await expect(deleteNotice).toContainText(/EXCHANGE TABLES/i);
+    await modeSelect.selectOption("incremental");
+    await expect(deleteNotice).toContainText(/Hard deletes in the source/i);
+
+    // Non-integer numeric input must fail visibly instead of silently falling back to defaults.
+    await page.getByLabel("Batch size (rows)").fill("10.5");
+    await page.getByRole("button", { name: "Create pipeline" }).click();
+    const alert = page.getByRole("alert");
+    await expect(alert).toBeVisible();
+    await expect(alert).toContainText("VALIDATION_ERROR");
+    await expect(alert).toContainText(/batchSize must be an integer/i);
+    await page.getByLabel("Batch size (rows)").fill("10000");
+
+    // Submitting invalid pipeline input surfaces the structured error alert cleanly.
+    await page.getByLabel("Pipeline name").fill("Invalid Pipeline");
+    await page.getByLabel("Source PostgreSQL connector").fill("missing-pg");
+    await page.getByLabel("Source table").fill("orders; DROP TABLE x");
+    await page.getByLabel("Target ClickHouse connector").fill("missing-ch");
+    await page.getByLabel("Target table").fill("orders_copy");
+    await page.getByLabel("Primary key (comma-separated)").fill("id");
+    await page.getByLabel("Cursor column").fill("updated_at");
+    await page.getByRole("button", { name: "Create pipeline" }).click();
+
+    await expect(alert).toBeVisible();
+    await expect(alert).toContainText("VALIDATION_ERROR");
+    await expect(alert).not.toContainText(/batchSize must be an integer/i);
+    await assertNoHorizontalOverflow(page);
+
+    // Editor sees Sync Pipelines tab and has zero horizontal overflow.
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await expect(page.getByRole("heading", { name: "Sign in to Calma" })).toBeVisible();
+
+    await page.getByLabel("Email").fill(editorEmail);
+    await page.getByLabel("Password").fill(editorPassword);
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await expect(page.getByRole("heading", { name: "Welcome, QA Editor" })).toBeVisible();
+
+    await expect(page.getByRole("button", { name: "Sync Pipelines" })).toBeVisible();
+    await page.getByRole("button", { name: "Sync Pipelines" }).click();
+    await expect(page.getByRole("heading", { name: "Create sync pipeline" })).toBeVisible();
+    await assertNoHorizontalOverflow(page);
+
+    // Viewer must NOT see Sync Pipelines (or other writer/admin workspace tabs).
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await expect(page.getByRole("heading", { name: "Sign in to Calma" })).toBeVisible();
+
+    await page.getByLabel("Email").fill(viewerEmail);
+    await page.getByLabel("Password").fill(viewerPassword);
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await expect(page.getByRole("heading", { name: "Welcome, QA Viewer" })).toBeVisible();
+
+    await expect(page.getByRole("button", { name: "Dashboards" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "BI Studio" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Sync Pipelines" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Connectors" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Query Console" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Users" })).toHaveCount(0);
+    await assertNoHorizontalOverflow(page);
+
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await expect(page.getByRole("heading", { name: "Sign in to Calma" })).toBeVisible();
+
+    expect(pageErrors).toEqual([]);
+    // Allow strictly the single expected HTTP 400 from the intentional invalid-pipeline submit.
+    const expected400s = consoleErrors.filter((e) => /\bstatus of 400\b/.test(e));
+    const unexpectedConsoleErrors = consoleErrors.filter((e) => !/\bstatus of 400\b/.test(e));
+    expect(expected400s).toHaveLength(1);
+    expect(unexpectedConsoleErrors).toEqual([]);
+  });
+});

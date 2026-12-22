@@ -1,0 +1,864 @@
+/**
+ * Typed client for the Calma control-plane API (`/api/v1`).
+ *
+ * Every request is same-origin, carries the `HttpOnly` session cookie
+ * (`credentials: "include"`), and enforces an `AbortSignal` timeout so a hung
+ * backend can never freeze the UI (M1 review finding #3).
+ */
+
+/** Base path of the API, always relative to the origin root. */
+const API_BASE = "/api/v1";
+
+/** Default HTTP request timeout in milliseconds. */
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+
+/** Timeout for file uploads and long-running queries in milliseconds. */
+const LONG_REQUEST_TIMEOUT_MS = 65_000;
+
+/** The roles the backend can assign (`UserRole` in the spec). */
+export type UserRole = "admin" | "editor" | "viewer";
+
+/** The role of a user as it arrives from the API. */
+export type UserRoleValue = UserRole | (string & {});
+
+const KNOWN_ROLES: ReadonlySet<string> = new Set<UserRole>(["admin", "editor", "viewer"]);
+
+/** The public representation of a user (`UserDto` in the spec). */
+export interface UserDto {
+  id: string;
+  email: string;
+  name: string;
+  role: UserRoleValue;
+  disabled: boolean;
+  createdAt: string;
+}
+
+/** The payload of `GET /api/v1/health`. */
+export interface HealthDto {
+  status: string;
+  db: string;
+  version: string;
+}
+
+/** The body of `POST /api/v1/auth/bootstrap`. */
+export interface BootstrapPayload {
+  bootstrapToken: string;
+  name: string;
+  email: string;
+  password: string;
+}
+
+/** The body of `POST /api/v1/auth/login`. */
+export interface LoginPayload {
+  email: string;
+  password: string;
+}
+
+/** Connector engine types (`FR-6`). */
+export type ConnectorType = "postgres" | "clickhouse" | "local_file";
+
+/** A discovered column (`FR-7`). */
+export interface DiscoveredColumnDto {
+  name: string;
+  dataType: string;
+  nullable: boolean;
+  isPrimaryKey: boolean;
+}
+
+/** A discovered table or Parquet dataset (`FR-7`, `FR-8`). */
+export interface DiscoveredTableDto {
+  id: string;
+  schemaName: string;
+  name: string;
+  tableType: "table" | "view" | "materialized_view" | "parquet" | string;
+  isQueryable: boolean;
+  rowCount: number | null;
+  columns: DiscoveredColumnDto[];
+}
+
+/** Public connector representation (`ConnectorDto` in the spec). */
+export interface ConnectorDto {
+  id: string;
+  name: string;
+  type: ConnectorType | string;
+  host: string | null;
+  port: number | null;
+  database: string | null;
+  schema: string | null;
+  username: string | null;
+  hasPassword: boolean;
+  tls: boolean;
+  status: "connected" | "disconnected" | "error" | string;
+  lastError: string | null;
+  lastTestedAt: string | null;
+  tables: DiscoveredTableDto[];
+}
+
+/** Body of `POST /api/v1/connectors`. */
+export interface CreateConnectorPayload {
+  name: string;
+  type: ConnectorType;
+  host?: string | undefined;
+  port?: number | undefined;
+  database?: string | undefined;
+  schema?: string | undefined;
+  username?: string | undefined;
+  password?: string | undefined;
+  tls?: boolean | undefined;
+}
+
+/** Response of `POST /api/v1/connectors/:id/test` (`AC-5`). */
+export interface TestConnectorResponse {
+  success: boolean;
+  status: string;
+  error: string | null;
+  tables: DiscoveredTableDto[];
+}
+
+/** Body of `POST /api/v1/query/execute` (`FR-9`, `NFR-4`). */
+export interface QueryExecuteRequest {
+  connectorId: string;
+  sql: string;
+  timeoutMs?: number | undefined;
+  maxRows?: number | undefined;
+  maxBytes?: number | undefined;
+}
+
+/** Column header in `QueryExecuteResponse`. */
+export interface QueryColumnDto {
+  name: string;
+  arrowType: string;
+}
+
+/** Response of `POST /api/v1/query/execute` (`AC-7`). */
+export interface QueryExecuteResponse {
+  columns: QueryColumnDto[];
+  rows: unknown[][];
+  rowCount: number;
+  truncated: boolean;
+  elapsedMs: number;
+}
+
+/** Sync execution mode (`FR-12`). */
+export type SyncMode = "full_snapshot" | "incremental";
+
+/** Cursor column kind (`FR-12`). */
+export type CursorType = "timestamp" | "int64" | "text";
+
+/** Schema drift policy (`FR-13`, `AC-9`). */
+export type SchemaPolicy = "auto_add_nullable" | "pause_and_warn";
+
+/** Sync run lifecycle status (`FR-12`, `FR-19`, `AC-9`). */
+export type SyncRunStatus =
+  | "queued"
+  | "running"
+  | "success"
+  | "failed"
+  | "paused_schema_drift";
+
+/** Public representation of a sync pipeline (`SyncPipelineDto` in `sync_pipelines.rs`). */
+export interface SyncPipelineDto {
+  id: string;
+  name: string;
+  sourceConnectorId: string;
+  sourceSchema: string;
+  sourceTable: string;
+  targetConnectorId: string;
+  targetDatabase: string;
+  targetTable: string;
+  primaryKey: string[];
+  mode: SyncMode;
+  cursorColumn: string | null;
+  cursorType: CursorType | null;
+  lastCursorValue: string | null;
+  schemaPolicy: SchemaPolicy;
+  batchSize: number;
+  cursorLookbackSeconds: number;
+  cursorSafetyLagSeconds: number;
+  excludeColumns: string[];
+  deletesPropagated: boolean;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Column type mapping preview included in `GET /api/v1/sync-pipelines/:id`. */
+export interface SyncPipelineColumnPreviewDto {
+  name: string;
+  pgType: string;
+  clickhouseType: string;
+  nullable: boolean;
+  isUnconstrainedNumeric: boolean;
+}
+
+/** Detail response of `GET /api/v1/sync-pipelines/:id`. */
+export interface SyncPipelineDetailDto extends SyncPipelineDto {
+  columns: SyncPipelineColumnPreviewDto[];
+  warnings: string[];
+}
+
+/** Body of `POST /api/v1/sync-pipelines`. */
+export interface CreateSyncPipelinePayload {
+  name: string;
+  sourceConnectorId: string;
+  sourceSchema: string;
+  sourceTable: string;
+  targetConnectorId: string;
+  targetDatabase: string;
+  targetTable: string;
+  primaryKey: string[];
+  mode: SyncMode;
+  cursorColumn?: string | null | undefined;
+  cursorType?: CursorType | null | undefined;
+  schemaPolicy: SchemaPolicy;
+  batchSize?: number | undefined;
+  cursorLookbackSeconds?: number | undefined;
+  cursorSafetyLagSeconds?: number | undefined;
+  excludeColumns?: string[] | undefined;
+}
+
+/** Public representation of a sync run (`SyncRunDto` in `sync_pipelines.rs`). */
+export interface SyncRunDto {
+  id: string;
+  pipelineId: string;
+  status: SyncRunStatus;
+  rowsRead: number;
+  rowsWritten: number;
+  bytesWritten: number;
+  rowsSkippedNullCursor: number;
+  runSeq: number;
+  cursorBefore: string | null;
+  cursorAfter: string | null;
+  errorSummary: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  createdAt: string;
+}
+
+/**
+ * A failed API call.
+ *
+ * `code` is the backend error code of the envelope (`UNAUTHORIZED`,
+ * `QUERY_NOT_READ_ONLY`, `QUERY_TIMEOUT`, `BYTE_LIMIT_EXCEEDED`, ...).
+ */
+export class ApiError extends Error {
+  readonly code: string;
+  readonly status: number;
+  readonly details: unknown;
+
+  constructor(code: string, message: string, status: number, details?: unknown) {
+    super(message);
+    this.name = "ApiError";
+    this.code = code;
+    this.status = status;
+    this.details = details;
+  }
+}
+
+interface ErrorEnvelope {
+  error?: {
+    code?: unknown;
+    message?: unknown;
+    details?: unknown;
+  };
+}
+
+function isErrorEnvelope(body: unknown): body is ErrorEnvelope {
+  return typeof body === "object" && body !== null && "error" in body;
+}
+
+/**
+ * Perform an API request with an enforced `AbortSignal` timeout.
+ */
+async function request<T>(
+  path: string,
+  init?: RequestInit,
+  timeoutMs: number = DEFAULT_REQUEST_TIMEOUT_MS,
+): Promise<T> {
+  const headers = new Headers(init?.headers);
+  headers.set("Accept", "application/json");
+  const isFormData = typeof FormData !== "undefined" && init?.body instanceof FormData;
+  if (init?.body !== undefined && !isFormData && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+
+  const controller = new AbortController();
+  const externalSignal = init?.signal;
+  const onExternalAbort = (): void => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      ...init,
+      headers,
+      credentials: "include",
+      signal: controller.signal,
+    });
+  } catch (cause) {
+    if (cause instanceof DOMException && cause.name === "AbortError") {
+      throw new ApiError("REQUEST_TIMEOUT", "the request timed out", 408);
+    }
+    throw cause;
+  } finally {
+    window.clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
+  }
+
+  if (!response.ok) {
+    throw await toApiError(response);
+  }
+
+  if (response.status === 204) {
+    return undefined as T;
+  }
+
+  const text = await response.text();
+  if (text.length === 0) {
+    return undefined as T;
+  }
+  return JSON.parse(text) as T;
+}
+
+async function toApiError(response: Response): Promise<ApiError> {
+  let code = `HTTP_${response.status}`;
+  let message = `the request failed with status ${response.status}`;
+  let details: unknown;
+
+  try {
+    const body: unknown = await response.json();
+    if (isErrorEnvelope(body) && body.error) {
+      if (typeof body.error.code === "string") {
+        code = body.error.code;
+      }
+      if (typeof body.error.message === "string") {
+        message = body.error.message;
+      }
+      details = body.error.details;
+    }
+  } catch {
+    // Non-JSON body keeps defaults.
+  }
+
+  return new ApiError(code, message, response.status, details);
+}
+
+function toUserDto(raw: unknown): UserDto {
+  const source = (
+    typeof raw === "object" && raw !== null ? raw : {}
+  ) as Record<string, unknown>;
+  const rawRole = typeof source.role === "string" ? source.role.trim() : "";
+  const normalized = rawRole.toLowerCase();
+  return {
+    id: typeof source.id === "string" ? source.id : "",
+    email: typeof source.email === "string" ? source.email : "",
+    name: typeof source.name === "string" ? source.name : "",
+    role: KNOWN_ROLES.has(normalized)
+      ? (normalized as UserRole)
+      : rawRole.length > 0
+        ? rawRole
+        : "unknown",
+    disabled: source.disabled === true,
+    createdAt: typeof source.createdAt === "string" ? source.createdAt : "",
+  };
+}
+
+/** `GET /api/v1/health` → `{ status, db, version }`. */
+export function health(): Promise<HealthDto> {
+  return request<HealthDto>("/health", { method: "GET" }, 10_000);
+}
+
+/** `GET /api/v1/auth/me` → the current `UserDto`; rejects with `401`. */
+export function me(): Promise<UserDto> {
+  return request<unknown>("/auth/me", { method: "GET" }).then(toUserDto);
+}
+
+/** `POST /api/v1/auth/bootstrap` — creates the first administrator. */
+export function bootstrap(payload: BootstrapPayload): Promise<UserDto> {
+  return request<unknown>("/auth/bootstrap", {
+    method: "POST",
+    body: JSON.stringify({
+      bootstrapToken: payload.bootstrapToken,
+      name: payload.name,
+      email: payload.email,
+      password: payload.password,
+    }),
+  }).then(toUserDto);
+}
+
+/** `POST /api/v1/auth/login` — sets the session cookie. */
+export function login(payload: LoginPayload): Promise<UserDto> {
+  return request<unknown>("/auth/login", {
+    method: "POST",
+    body: JSON.stringify({
+      email: payload.email,
+      password: payload.password,
+    }),
+  }).then(toUserDto);
+}
+
+/** `POST /api/v1/auth/logout` — revokes the session and clears the cookie. */
+export function logout(): Promise<void> {
+  return request<void>("/auth/logout", { method: "POST" });
+}
+
+/** `GET /api/v1/users` → users (administrators only). */
+export function listUsers(): Promise<UserDto[]> {
+  return request<unknown[]>("/users", { method: "GET" }).then((rows) =>
+    Array.isArray(rows) ? rows.map(toUserDto) : [],
+  );
+}
+
+/** `GET /api/v1/connectors` → connectors with their discovered tables. */
+export function listConnectors(): Promise<ConnectorDto[]> {
+  return request<ConnectorDto[]>("/connectors", { method: "GET" });
+}
+
+/** `POST /api/v1/connectors` → create a PostgreSQL or ClickHouse connector. */
+export function createConnector(payload: CreateConnectorPayload): Promise<ConnectorDto> {
+  return request<ConnectorDto>("/connectors", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+/** `DELETE /api/v1/connectors/:id` → remove a connector. */
+export function deleteConnector(id: string): Promise<void> {
+  return request<void>(`/connectors/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+/** `POST /api/v1/connectors/:id/test` → run real connection & schema discovery. */
+export function testConnector(id: string): Promise<TestConnectorResponse> {
+  return request<TestConnectorResponse>(
+    `/connectors/${encodeURIComponent(id)}/test`,
+    { method: "POST", body: JSON.stringify({}) },
+    35_000,
+  );
+}
+
+/** `POST /api/v1/connectors/upload` → upload a CSV/Parquet file as a `local_file` table. */
+export function uploadConnectorFile(formData: FormData): Promise<ConnectorDto> {
+  return request<ConnectorDto>(
+    "/connectors/upload",
+    { method: "POST", body: formData },
+    LONG_REQUEST_TIMEOUT_MS,
+  );
+}
+
+/** `PATCH /api/v1/connectors/:id/tables/:tableId` → toggle `isQueryable` (admin only). */
+export function toggleTableQueryable(
+  connectorId: string,
+  tableId: string,
+  isQueryable: boolean,
+): Promise<{ id: string; isQueryable: boolean }> {
+  return request<{ id: string; isQueryable: boolean }>(
+    `/connectors/${encodeURIComponent(connectorId)}/tables/${encodeURIComponent(tableId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ isQueryable }),
+    },
+  );
+}
+
+/** `POST /api/v1/query/execute` → execute a guarded read-only SQL query. */
+export function executeQuery(payload: QueryExecuteRequest): Promise<QueryExecuteResponse> {
+  const timeoutMs = Math.min(
+    (payload.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS) + 5_000,
+    LONG_REQUEST_TIMEOUT_MS,
+  );
+  return request<QueryExecuteResponse>(
+    "/query/execute",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    timeoutMs,
+  );
+}
+
+/** `GET /api/v1/sync-pipelines` → all configured sync pipelines (`admin` / `editor`). */
+export function listSyncPipelines(): Promise<SyncPipelineDto[]> {
+  return request<SyncPipelineDto[]>("/sync-pipelines", { method: "GET" });
+}
+
+/** `POST /api/v1/sync-pipelines` → create a PostgreSQL → ClickHouse sync pipeline. */
+export function createSyncPipeline(
+  payload: CreateSyncPipelinePayload,
+): Promise<SyncPipelineDto> {
+  return request<SyncPipelineDto>("/sync-pipelines", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+/** `GET /api/v1/sync-pipelines/:id` → pipeline details, column preview, and warnings. */
+export function getSyncPipeline(id: string): Promise<SyncPipelineDetailDto> {
+  return request<SyncPipelineDetailDto>(
+    `/sync-pipelines/${encodeURIComponent(id)}`,
+    { method: "GET" },
+  );
+}
+
+/** `DELETE /api/v1/sync-pipelines/:id` → delete a sync pipeline with no active run. */
+export function deleteSyncPipeline(id: string): Promise<void> {
+  return request<void>(`/sync-pipelines/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+/** `POST /api/v1/sync-pipelines/:id/run` → enqueue a sync run (optionally wait). */
+export function triggerSyncRun(id: string, wait?: boolean): Promise<SyncRunDto> {
+  const qs = wait ? "?wait=true" : "";
+  return request<SyncRunDto>(
+    `/sync-pipelines/${encodeURIComponent(id)}/run${qs}`,
+    { method: "POST" },
+    wait ? LONG_REQUEST_TIMEOUT_MS : DEFAULT_REQUEST_TIMEOUT_MS,
+  );
+}
+
+/** `GET /api/v1/sync-pipelines/:id/runs` → run history for a sync pipeline. */
+export function listSyncRuns(id: string, limit?: number): Promise<SyncRunDto[]> {
+  const qs =
+    limit !== undefined ? `?limit=${encodeURIComponent(String(limit))}` : "";
+  return request<SyncRunDto[]>(
+    `/sync-pipelines/${encodeURIComponent(id)}/runs${qs}`,
+    { method: "GET" },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Milestone M4: BI Authoring & Immutable VCS DTOs / Client Functions
+// ---------------------------------------------------------------------------
+
+export type AssetKind = "dataset" | "metric" | "chart" | "dashboard";
+export type ChangeAction = "create" | "update" | "delete";
+export type TimeGrain = "hour" | "day" | "week" | "month" | "quarter" | "year";
+export type ChartType = "bar" | "line" | "area" | "pie" | "scatter" | "table" | "kpi";
+export type FilterOperator = "eq" | "in" | "gte" | "lte" | "between";
+export type SortDirection = "asc" | "desc";
+export type DiffChangeKind = "added" | "removed" | "modified";
+
+export interface SortSpec {
+  column: string;
+  direction: SortDirection;
+}
+
+export interface DatasetDef {
+  name: string;
+  description?: string | undefined;
+  connectorId: string;
+  sql: string;
+}
+
+export interface MetricDef {
+  name: string;
+  description?: string | undefined;
+  datasetId: string;
+  expression: string;
+  defaultTimeGrain?: TimeGrain | undefined;
+  filterSql?: string | undefined;
+}
+
+export interface ChartDef {
+  name: string;
+  description?: string | undefined;
+  datasetId: string;
+  chartType: ChartType;
+  metricIds: string[];
+  dimensionColumns: string[];
+  timeColumn?: string | undefined;
+  timeGrain?: TimeGrain | undefined;
+  limit?: number | undefined;
+  sort?: SortSpec[] | undefined;
+  echartsOptions?: Record<string, unknown> | undefined;
+}
+
+export interface DashboardLayoutItem {
+  chartId: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface DashboardFilterDef {
+  id: string;
+  column: string;
+  operator: FilterOperator;
+  defaultValue?: unknown;
+}
+
+export interface DashboardDef {
+  title: string;
+  description?: string | undefined;
+  layout: DashboardLayoutItem[];
+  filters: DashboardFilterDef[];
+}
+
+export type AssetDefinition = DatasetDef | MetricDef | ChartDef | DashboardDef;
+
+export interface WorkspaceAssetDto<T = unknown> {
+  id: string;
+  name: string;
+  definition: T;
+  blobHash: string;
+  updatedAt: string;
+  headCommitId?: string | undefined;
+  publishedCommitId?: string | null | undefined;
+  warnings?: string[] | undefined;
+}
+
+export interface WorkspaceResponse {
+  mode: "head" | "published";
+  headCommitId?: string | undefined;
+  datasets: WorkspaceAssetDto<DatasetDef>[];
+  metrics: WorkspaceAssetDto<MetricDef>[];
+  charts: WorkspaceAssetDto<ChartDef>[];
+  dashboards: WorkspaceAssetDto<DashboardDef>[];
+}
+
+export interface DashboardDto {
+  id: string;
+  name: string;
+  publishedCommitId: string | null;
+  headCommitId?: string | undefined;
+  updatedAt: string;
+  blobHash: string;
+  definition: DashboardDef;
+}
+
+export interface DatasetPreviewRequest {
+  timeoutMs?: number | undefined;
+  maxRows?: number | undefined;
+  maxBytes?: number | undefined;
+}
+
+export interface DatasetPreviewResponse extends QueryExecuteResponse {
+  warnings: string[];
+}
+
+export interface RuntimeFilterInput {
+  filterId: string;
+  value: unknown;
+}
+
+export interface ChartDataRequest {
+  filters?: RuntimeFilterInput[] | undefined;
+  timeoutMs?: number | undefined;
+  maxRows?: number | undefined;
+  maxBytes?: number | undefined;
+}
+
+export interface AssetMutation {
+  assetType: AssetKind;
+  assetId: string;
+  action: ChangeAction;
+  baseBlobHash: string | null;
+  payload: unknown | null;
+}
+
+export interface CreateCommitRequest {
+  parentCommitId: string | null;
+  message: string;
+  mutations: AssetMutation[];
+}
+
+export interface AssetChangeSummaryDto {
+  assetType: AssetKind;
+  assetId: string;
+  action: ChangeAction;
+}
+
+export interface CommitDto {
+  id: string;
+  branch: string;
+  parentCommitId: string | null;
+  authorId: string;
+  authorEmail: string;
+  message: string;
+  contentHash: string;
+  changedAssets: AssetChangeSummaryDto[];
+  createdAt: string;
+}
+
+export interface FieldDiff {
+  path: string;
+  before: unknown;
+  after: unknown;
+}
+
+export interface AssetDiffEntry {
+  assetType: AssetKind;
+  assetId: string;
+  changeKind: DiffChangeKind;
+  fieldDiffs: FieldDiff[];
+}
+
+export interface StructuralDiffResponse {
+  fromCommitId: string;
+  toCommitId: string;
+  entries: AssetDiffEntry[];
+}
+
+export interface BlameField {
+  path: string;
+  commitId: string;
+  authorEmail: string;
+  message: string;
+  updatedAt: string;
+}
+
+export interface BlameResponse {
+  assetType: AssetKind;
+  assetId: string;
+  fields: BlameField[];
+}
+
+export interface AssetTarget {
+  assetType: AssetKind;
+  assetId: string;
+}
+
+export interface RollbackRequest {
+  message?: string | undefined;
+  assetTargets?: AssetTarget[] | undefined;
+}
+
+/** `GET /api/v1/workspace?mode=head|published`. */
+export function getWorkspace(mode?: "head" | "published"): Promise<WorkspaceResponse> {
+  const qs = mode ? `?mode=${encodeURIComponent(mode)}` : "";
+  return request<WorkspaceResponse>(`/workspace${qs}`, { method: "GET" });
+}
+
+/** `GET /api/v1/dashboards`. */
+export function listDashboards(): Promise<DashboardDto[]> {
+  return request<DashboardDto[]>("/dashboards", { method: "GET" });
+}
+
+/** `POST /api/v1/dashboards/:id/publish`. */
+export function publishDashboard(id: string): Promise<DashboardDto> {
+  return request<DashboardDto>(`/dashboards/${encodeURIComponent(id)}/publish`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
+/** `DELETE /api/v1/dashboards/:id/publish`. */
+export function unpublishDashboard(id: string): Promise<void> {
+  return request<void>(`/dashboards/${encodeURIComponent(id)}/publish`, {
+    method: "DELETE",
+  });
+}
+
+/** `POST /api/v1/datasets/:id/preview` (always sends a JSON body for `ValidJson`). */
+export function previewDataset(
+  id: string,
+  payload: DatasetPreviewRequest = {},
+): Promise<DatasetPreviewResponse> {
+  const timeoutMs = Math.min(
+    (payload.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS) + 5_000,
+    LONG_REQUEST_TIMEOUT_MS,
+  );
+  return request<DatasetPreviewResponse>(
+    `/datasets/${encodeURIComponent(id)}/preview`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    timeoutMs,
+  );
+}
+
+/** `POST /api/v1/charts/:id/data` (always sends a JSON body for `ValidJson`). */
+export function getHeadChartData(
+  id: string,
+  payload: ChartDataRequest = {},
+): Promise<QueryExecuteResponse> {
+  const timeoutMs = Math.min(
+    (payload.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS) + 5_000,
+    LONG_REQUEST_TIMEOUT_MS,
+  );
+  return request<QueryExecuteResponse>(
+    `/charts/${encodeURIComponent(id)}/data`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    timeoutMs,
+  );
+}
+
+/** `POST /api/v1/dashboards/:id/charts/:chartId/data` (always sends a JSON body for `ValidJson`). */
+export function getPublishedChartData(
+  dashboardId: string,
+  chartId: string,
+  payload: ChartDataRequest = {},
+): Promise<QueryExecuteResponse> {
+  const timeoutMs = Math.min(
+    (payload.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS) + 5_000,
+    LONG_REQUEST_TIMEOUT_MS,
+  );
+  return request<QueryExecuteResponse>(
+    `/dashboards/${encodeURIComponent(dashboardId)}/charts/${encodeURIComponent(chartId)}/data`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    timeoutMs,
+  );
+}
+
+/** `GET /api/v1/commits?limit=&cursor=`. */
+export function listCommits(limit = 50, cursor?: string): Promise<CommitDto[]> {
+  const params = new URLSearchParams();
+  params.set("limit", String(limit));
+  if (cursor) {
+    params.set("cursor", cursor);
+  }
+  return request<CommitDto[]>(`/commits?${params.toString()}`, { method: "GET" });
+}
+
+/** `POST /api/v1/commits`. */
+export function createCommit(payload: CreateCommitRequest): Promise<CommitDto> {
+  return request<CommitDto>("/commits", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+/** `GET /api/v1/commits/diff?from=&to=`. */
+export function diffCommits(from: string, to: string): Promise<StructuralDiffResponse> {
+  const params = new URLSearchParams({ from, to });
+  return request<StructuralDiffResponse>(`/commits/diff?${params.toString()}`, {
+    method: "GET",
+  });
+}
+
+/** `GET /api/v1/blame?assetType=&assetId=`. */
+export function blameAsset(assetType: AssetKind, assetId: string): Promise<BlameResponse> {
+  const params = new URLSearchParams({ assetType, assetId });
+  return request<BlameResponse>(`/blame?${params.toString()}`, { method: "GET" });
+}
+
+/** `POST /api/v1/commits/:id/rollback` (always sends a JSON body for `ValidJson`). */
+export function rollbackCommit(
+  commitId: string,
+  payload: RollbackRequest = {},
+): Promise<CommitDto> {
+  return request<CommitDto>(`/commits/${encodeURIComponent(commitId)}/rollback`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}

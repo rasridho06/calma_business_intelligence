@@ -1,0 +1,73 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/calma-core",
+  "crates/calma-store",
+  "crates/calma-auth",
+  "crates/calma-api",
+  "crates/calma-cli",
+  "crates/calma-connector",
+  "crates/calma-sync",
+  "crates/calma-bi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+calma-core = { path = "crates/calma-core" }
+calma-store = { path = "crates/calma-store" }
+calma-auth = { path = "crates/calma-auth" }
+calma-api = { path = "crates/calma-api" }
+calma-connector = { path = "crates/calma-connector" }
+calma-sync = { path = "crates/calma-sync" }
+
+axum = { version = "0.8", features = ["multipart"] }
+tokio = { version = "1", features = ["full"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "tls-rustls-ring", "migrate", "macros", "chrono", "uuid", "json"] }
+futures-util = "0.3"
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+aes-gcm = "0.10"
+argon2 = "0.5"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+rand = { version = "0.8", features = ["getrandom"] }
+ipnet = "2"
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter", "fmt"] }
+rust-embed = { version = "8", features = ["debug-embed"] }
+mime_guess = "2"
+percent-encoding = "2"
+tower = { version = "0.5", features = ["util"] }
+http = "1"
+tempfile = "3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "cookies"] }
+
+# Milestone M2 — the data plane (FR-6 … FR-10a).
+# One Arrow generation for the whole workspace: `datafusion 56` depends on
+# `arrow ^60.1` and `parquet ^60.1` (crates.io, verified 2026-12-21), so the
+# Arrow crates must not float to a different major.
+arrow = "60"
+parquet = "60"
+datafusion = "56"
+sqlparser = { version = "0.63", features = ["visitor"] }
+testcontainers = "0.29"
+testcontainers-modules = { version = "0.16", features = ["postgres", "clickhouse"] }
+
+# No DWARF debuginfo (DataFusion / Arrow are huge) so local `target/` stays
+# compact and linking uses far less RAM. For backtrace line numbers, run with
+# CARGO_PROFILE_DEV_DEBUG=line-tables-only.
+[profile.dev]
+debug = 0
+
+[profile.dev.package."*"]
+debug = 0
+

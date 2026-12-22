@@ -1,0 +1,18 @@
+[package]
+name = "calma-auth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+argon2.workspace = true
+calma-core.workspace = true
+calma-store.workspace = true
+hex.workspace = true
+http.workspace = true
+rand.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+sha2.workspace = true

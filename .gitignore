@@ -4,3 +4,16 @@
 lentera-bi-platform-lean/
 lentera-bi-platform/my-project
 .DS_Store
+
+# Rust build artifacts
+calma/target/
+
+# Node dependencies and the built SPA bundle (the Rust build embeds it)
+calma/web/node_modules/
+calma/web/dist/*
+!calma/web/dist/.gitkeep
+calma/web/playwright-report/
+calma/web/test-results/
+
+# Local curl probe artifacts — never tracked
+cookies.txt

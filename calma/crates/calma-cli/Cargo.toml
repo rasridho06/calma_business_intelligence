@@ -1,0 +1,40 @@
+[package]
+name = "calma-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "calma"
+path = "src/main.rs"
+
+[dependencies]
+calma-core = { workspace = true }
+calma-store = { workspace = true }
+calma-auth = { workspace = true }
+calma-api = { workspace = true }
+calma-sync = { workspace = true }
+calma-bi = { path = "../calma-bi" }
+
+axum = { workspace = true }
+http = { workspace = true }
+tower = { workspace = true }
+tokio = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+rust-embed = { workspace = true }
+mime_guess = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true }
+tokio = { workspace = true }
+sqlx = { workspace = true }
+tempfile = { workspace = true }
