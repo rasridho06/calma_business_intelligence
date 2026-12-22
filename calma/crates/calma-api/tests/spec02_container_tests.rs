@@ -20,6 +20,7 @@ use tempfile::TempDir;
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{GenericImage, ImageExt};
+use testcontainers_modules::clickhouse::ClickHouse;
 use tower::ServiceExt;
 
 const BOOTSTRAP_TOKEN: &str = "spec02-container-bootstrap";
@@ -126,12 +127,12 @@ async fn bootstrap_admin_cookie(router: &Router) -> String {
 #[tokio::test]
 #[ignore = "requires Docker (ClickHouse 24.8 LTS)"]
 async fn ac_11_clickhouse_15000_row_dataset_contract_verification() {
-    let ch = GenericImage::new("clickhouse/clickhouse-server", "24.8")
-        .with_exposed_port(8123.tcp())
-        .with_wait_for(WaitFor::message_on_stderr("Ready for connections"))
+    let ch = ClickHouse::default()
+        .with_tag("24.8")
         .with_env_var("CLICKHOUSE_DB", "analytics")
         .with_env_var("CLICKHOUSE_USER", "default")
         .with_env_var("CLICKHOUSE_PASSWORD", "ch_test_pass")
+        .with_env_var("CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "1")
         .start()
         .await
         .expect("start ClickHouse 24.8 container");
