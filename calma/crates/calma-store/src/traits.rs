@@ -8,8 +8,9 @@ use async_trait::async_trait;
 use calma_core::ApiError;
 
 use crate::models::{
-    AuditEvent, ConnectorRecord, DiscoveredTable, PublishedDashboardSummary, Session, SyncPipeline,
-    SyncRun, SyncRunCompletion, User,
+    AssetBlobRecord, AssetChangeHistoryRow, AssetKind, AuditEvent, ConnectorRecord,
+    DiscoveredTable, MaterializedAssetRow, NewWorkspaceCommit, PublishedDashboardSummary, Session,
+    SyncPipeline, SyncRun, SyncRunCompletion, TreeEntry, User, WorkspaceCommitRecord,
 };
 
 /// CRUD access to the `users` table.
@@ -208,4 +209,98 @@ pub trait SyncRepo {
 
     /// Returns `true` when the pipeline has a `queued` or `running` run.
     async fn has_active_sync_run(&self, pipeline_id: &str) -> Result<bool, ApiError>;
+}
+
+/// Content-addressed BI workspace VCS and HEAD materialization repository
+/// (`FR-6`, `FR-14`, `FR-15`, `FR-17`, `FR-18`, `EC-3`, `EC-7`).
+///
+/// Timestamp parameters (`created_at`, `updated_at`) should be formatted
+/// uniformly as RFC 3339 UTC with millisecond precision
+/// (`chrono::SecondsFormat::Millis`, `use_z = true`, e.g.
+/// `YYYY-MM-DDTHH:MM:SS.sssZ`).
+#[async_trait]
+pub trait WorkspaceRepo {
+    /// Returns the current HEAD commit ID of `branch`, or `None` before the
+    /// first commit.
+    async fn get_branch_head(&self, branch: &str) -> Result<Option<String>, ApiError>;
+
+    /// Atomically appends an immutable workspace commit inside `BEGIN IMMEDIATE`
+    /// with per-asset optimistic concurrency (disjoint fast-forward vs
+    /// `409 HEAD_MOVED`), set-based tree copy, `content_hash` calculation, and
+    /// HEAD materialization updates.
+    async fn append_workspace_commit(
+        &self,
+        req: &NewWorkspaceCommit,
+    ) -> Result<WorkspaceCommitRecord, ApiError>;
+
+    /// Fetches one commit and its asset change summaries by ID.
+    async fn get_workspace_commit(
+        &self,
+        commit_id: &str,
+    ) -> Result<Option<WorkspaceCommitRecord>, ApiError>;
+
+    /// Lists commits on `branch` newest-first using deterministic monotonic
+    /// `seq` cursor pagination.
+    async fn list_workspace_commits(
+        &self,
+        branch: &str,
+        limit: i64,
+        cursor_commit_id: Option<&str>,
+    ) -> Result<Vec<WorkspaceCommitRecord>, ApiError>;
+
+    /// Lists all tree entries for `commit_id`, sorted by `(asset_type, asset_id)`.
+    async fn list_commit_tree(&self, commit_id: &str) -> Result<Vec<TreeEntry>, ApiError>;
+
+    /// Lists all tree entries together with their `canonical_json` blobs for
+    /// `commit_id`, sorted by `(asset_type, asset_id)`.
+    async fn get_commit_blobs(&self, commit_id: &str)
+        -> Result<Vec<(TreeEntry, String)>, ApiError>;
+
+    /// Batch-fetches `asset_blobs` rows for the given SHA-256 hashes.
+    async fn get_blobs_by_hashes(
+        &self,
+        hashes: &[String],
+    ) -> Result<Vec<AssetBlobRecord>, ApiError>;
+
+    /// Lists an asset's change history newest-to-oldest (optionally bounded to
+    /// commits at or before `up_to_commit_id` on the same branch).
+    async fn list_asset_change_history(
+        &self,
+        asset_type: AssetKind,
+        asset_id: &str,
+        up_to_commit_id: Option<&str>,
+    ) -> Result<Vec<AssetChangeHistoryRow>, ApiError>;
+
+    /// Lists all materialized HEAD assets across `datasets`, `metrics`,
+    /// `charts`, and `dashboards`.
+    async fn list_head_assets(&self) -> Result<Vec<MaterializedAssetRow>, ApiError>;
+
+    /// Fetches one materialized HEAD asset by type and ID.
+    async fn get_head_asset(
+        &self,
+        asset_type: AssetKind,
+        id: &str,
+    ) -> Result<Option<MaterializedAssetRow>, ApiError>;
+
+    /// Pins (or unpins when `commit_id` is `None`) a dashboard to a commit
+    /// containing that dashboard (`FR-15`). Returns `None` when no such
+    /// dashboard exists in HEAD.
+    async fn set_dashboard_published_commit(
+        &self,
+        dashboard_id: &str,
+        commit_id: Option<&str>,
+        updated_at: &str,
+    ) -> Result<Option<MaterializedAssetRow>, ApiError>;
+
+    /// Lists published dashboards using their pinned `published_commit_id` blob
+    /// (`title`, `canonical_json`, `blob_hash`) so HEAD drafts never leak to
+    /// viewers (`FR-15`, `AC-10`).
+    async fn list_published_dashboard_rows(&self) -> Result<Vec<MaterializedAssetRow>, ApiError>;
+
+    /// Returns sorted distinct dataset IDs referencing `connector_id` in either
+    /// HEAD `datasets` or any published dashboard's pinned commit tree (`FR-6`).
+    async fn list_datasets_referencing_connector(
+        &self,
+        connector_id: &str,
+    ) -> Result<Vec<String>, ApiError>;
 }

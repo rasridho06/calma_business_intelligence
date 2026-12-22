@@ -380,3 +380,194 @@ pub struct SyncRunCompletion {
     pub target_schema_snapshot_json: Option<String>,
     pub finished_at: String,
 }
+
+/// Kind of versioned BI asset stored in VCS (`FR-17`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AssetKind {
+    Dataset,
+    Metric,
+    Chart,
+    Dashboard,
+}
+
+impl AssetKind {
+    /// Canonical lowercase representation stored in SQLite.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AssetKind::Dataset => "dataset",
+            AssetKind::Metric => "metric",
+            AssetKind::Chart => "chart",
+            AssetKind::Dashboard => "dashboard",
+        }
+    }
+}
+
+impl FromStr for AssetKind {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "dataset" => Ok(AssetKind::Dataset),
+            "metric" => Ok(AssetKind::Metric),
+            "chart" => Ok(AssetKind::Chart),
+            "dashboard" => Ok(AssetKind::Dashboard),
+            other => Err(ApiError::new(
+                400,
+                ErrorCode::ValidationError,
+                format!("unknown asset kind: {other:?}"),
+            )),
+        }
+    }
+}
+
+/// Action recorded in `workspace_asset_changes.action` (`FR-17`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChangeAction {
+    Create,
+    Update,
+    Delete,
+}
+
+impl ChangeAction {
+    /// Canonical lowercase representation stored in SQLite.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ChangeAction::Create => "create",
+            ChangeAction::Update => "update",
+            ChangeAction::Delete => "delete",
+        }
+    }
+}
+
+impl FromStr for ChangeAction {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "create" => Ok(ChangeAction::Create),
+            "update" => Ok(ChangeAction::Update),
+            "delete" => Ok(ChangeAction::Delete),
+            other => Err(ApiError::new(
+                400,
+                ErrorCode::ValidationError,
+                format!("unknown change action: {other:?}"),
+            )),
+        }
+    }
+}
+
+/// Immutable content-addressed row in `asset_blobs` (`FR-17`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetBlobRecord {
+    pub hash: String,
+    pub asset_type: AssetKind,
+    pub canonical_json: String,
+}
+
+/// One entry in a commit's tree (`commit_tree_entries`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeEntry {
+    pub asset_type: AssetKind,
+    pub asset_id: String,
+    pub blob_hash: String,
+}
+
+/// Computes the deterministic SHA-256 hex content hash over a commit tree (`FR-17`, `AC-12`).
+///
+/// Entries are sorted by `(asset_type.as_str(), asset_id.as_str())`, and each
+/// entry contributes `"<asset_type>:<asset_id>:<blob_hash>\n"`. An empty slice
+/// hashes the empty string `""`.
+pub fn compute_tree_content_hash(entries: &[TreeEntry]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut sorted: Vec<&TreeEntry> = entries.iter().collect();
+    sorted.sort_by(|a, b| {
+        (a.asset_type.as_str(), a.asset_id.as_str())
+            .cmp(&(b.asset_type.as_str(), b.asset_id.as_str()))
+    });
+
+    let mut hasher = Sha256::new();
+    for entry in sorted {
+        hasher.update(entry.asset_type.as_str().as_bytes());
+        hasher.update(b":");
+        hasher.update(entry.asset_id.as_bytes());
+        hasher.update(b":");
+        hasher.update(entry.blob_hash.as_bytes());
+        hasher.update(b"\n");
+    }
+    hex::encode(hasher.finalize())
+}
+
+/// One validated asset mutation ready to be persisted inside a commit transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreparedAssetChange {
+    pub asset_type: AssetKind,
+    pub asset_id: String,
+    pub action: ChangeAction,
+    pub base_blob_hash: Option<String>,
+    pub after_blob: Option<AssetBlobRecord>,
+    pub head_name: Option<String>,
+    pub connector_id: Option<String>,
+}
+
+/// Request passed to `WorkspaceRepo::append_workspace_commit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewWorkspaceCommit {
+    pub id: String,
+    pub branch: String,
+    pub expected_parent_commit_id: Option<String>,
+    pub author_id: String,
+    pub message: String,
+    pub created_at: String,
+    pub changes: Vec<PreparedAssetChange>,
+}
+
+/// Summary of one asset change attached to a `WorkspaceCommitRecord`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetChangeSummary {
+    pub asset_type: AssetKind,
+    pub asset_id: String,
+    pub action: ChangeAction,
+}
+
+/// Commit metadata returned by `WorkspaceRepo` queries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceCommitRecord {
+    pub id: String,
+    pub branch: String,
+    pub parent_commit_id: Option<String>,
+    pub author_id: String,
+    pub author_email: String,
+    pub message: String,
+    pub content_hash: String,
+    pub changed_assets: Vec<AssetChangeSummary>,
+    pub created_at: String,
+}
+
+/// One newest-to-oldest change record for an asset, used by field blame (`FR-18`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetChangeHistoryRow {
+    pub commit_id: String,
+    pub author_email: String,
+    pub message: String,
+    pub created_at: String,
+    pub action: ChangeAction,
+    pub before_canonical_json: Option<String>,
+    pub after_canonical_json: Option<String>,
+}
+
+/// Materialized asset row from `datasets`, `metrics`, `charts`, or `dashboards`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaterializedAssetRow {
+    pub id: String,
+    pub asset_type: AssetKind,
+    pub name: String,
+    pub definition_json: String,
+    pub blob_hash: String,
+    pub head_commit_id: String,
+    pub published_commit_id: Option<String>,
+    pub updated_by: String,
+    pub updated_at: String,
+}

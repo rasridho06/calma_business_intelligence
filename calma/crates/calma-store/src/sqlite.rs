@@ -1,5 +1,6 @@
 //! SQLite (WAL) implementation of the repository traits.
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Duration;
 
@@ -9,11 +10,15 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row, Sqlite, SqlitePool};
 
 use crate::models::{
-    AuditEvent, ConnectorRecord, CursorType, DiscoveredColumn, DiscoveredTable,
-    PublishedDashboardSummary, SchemaPolicy, Session, SyncMode, SyncPipeline, SyncRun,
-    SyncRunCompletion, SyncRunStatus, User, UserRole,
+    compute_tree_content_hash, AssetBlobRecord, AssetChangeHistoryRow, AssetChangeSummary,
+    AssetKind, AuditEvent, ChangeAction, ConnectorRecord, CursorType, DiscoveredColumn,
+    DiscoveredTable, MaterializedAssetRow, NewWorkspaceCommit, PublishedDashboardSummary,
+    SchemaPolicy, Session, SyncMode, SyncPipeline, SyncRun, SyncRunCompletion, SyncRunStatus,
+    TreeEntry, User, UserRole, WorkspaceCommitRecord,
 };
-use crate::traits::{AuditRepo, ConnectorRepo, DashboardReadRepo, SessionRepo, SyncRepo, UserRepo};
+use crate::traits::{
+    AuditRepo, ConnectorRepo, DashboardReadRepo, SessionRepo, SyncRepo, UserRepo, WorkspaceRepo,
+};
 
 /// Busy timeout applied to every connection (`FR-2`, `EC-8`).
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
@@ -668,10 +673,19 @@ fn discovered_table_from_row(
 impl DashboardReadRepo for SqliteStore {
     async fn list_published_dashboards(&self) -> Result<Vec<PublishedDashboardSummary>, ApiError> {
         let rows = sqlx::query(
-            "SELECT id, name, published_commit_id, updated_at
-             FROM dashboards
-             WHERE published_commit_id IS NOT NULL
-             ORDER BY updated_at DESC, id DESC",
+            "SELECT d.id,
+                    COALESCE(json_extract(b.canonical_json, '$.title'), d.name) AS name,
+                    d.published_commit_id,
+                    d.updated_at
+             FROM dashboards d
+             LEFT JOIN commit_tree_entries cte
+               ON cte.commit_id = d.published_commit_id
+              AND cte.asset_type = 'dashboard'
+              AND cte.asset_id = d.id
+             LEFT JOIN asset_blobs b
+               ON b.hash = cte.blob_hash
+             WHERE d.published_commit_id IS NOT NULL
+             ORDER BY d.updated_at DESC, d.id DESC",
         )
         .fetch_all(&self.pool)
         .await
@@ -1265,6 +1279,1187 @@ impl SyncRepo for SqliteStore {
         )
         .bind(pipeline_id)
         .fetch_one(&self.pool)
+        .await
+        .map_err(db_error)
+    }
+}
+
+fn tree_entry_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<TreeEntry, sqlx::Error> {
+    let asset_type_raw: String = row.try_get("asset_type")?;
+    Ok(TreeEntry {
+        asset_type: asset_type_raw
+            .parse::<AssetKind>()
+            .map_err(decode_api_err)?,
+        asset_id: row.try_get("asset_id")?,
+        blob_hash: row.try_get("blob_hash")?,
+    })
+}
+
+fn materialized_asset_from_row(
+    row: &sqlx::sqlite::SqliteRow,
+) -> Result<MaterializedAssetRow, sqlx::Error> {
+    let asset_type_raw: String = row.try_get("asset_type")?;
+    Ok(MaterializedAssetRow {
+        id: row.try_get("id")?,
+        asset_type: asset_type_raw
+            .parse::<AssetKind>()
+            .map_err(decode_api_err)?,
+        name: row.try_get("name")?,
+        definition_json: row.try_get("definition_json")?,
+        blob_hash: row.try_get("blob_hash")?,
+        head_commit_id: row.try_get("head_commit_id")?,
+        published_commit_id: row.try_get("published_commit_id")?,
+        updated_by: row.try_get("updated_by")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+async fn fetch_change_summaries_for_commits(
+    pool: &SqlitePool,
+    commit_ids: &[String],
+) -> Result<HashMap<String, Vec<AssetChangeSummary>>, ApiError> {
+    if commit_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut builder = sqlx::query_builder::QueryBuilder::<Sqlite>::new(
+        "SELECT commit_id, asset_type, asset_id, action
+         FROM workspace_asset_changes
+         WHERE commit_id IN (",
+    );
+    let mut separated = builder.separated(", ");
+    for id in commit_ids {
+        separated.push_bind(id);
+    }
+    separated.push_unseparated(") ORDER BY rowid ASC");
+
+    let rows = builder.build().fetch_all(pool).await.map_err(db_error)?;
+    let mut map: HashMap<String, Vec<AssetChangeSummary>> = HashMap::new();
+    for row in rows {
+        let commit_id: String = row.try_get("commit_id").map_err(db_error)?;
+        let asset_type_raw: String = row.try_get("asset_type").map_err(db_error)?;
+        let asset_id: String = row.try_get("asset_id").map_err(db_error)?;
+        let action_raw: String = row.try_get("action").map_err(db_error)?;
+        map.entry(commit_id).or_default().push(AssetChangeSummary {
+            asset_type: asset_type_raw
+                .parse::<AssetKind>()
+                .map_err(decode_api_err)
+                .map_err(db_error)?,
+            asset_id,
+            action: action_raw
+                .parse::<ChangeAction>()
+                .map_err(decode_api_err)
+                .map_err(db_error)?,
+        });
+    }
+    Ok(map)
+}
+
+#[async_trait]
+impl WorkspaceRepo for SqliteStore {
+    async fn get_branch_head(&self, branch: &str) -> Result<Option<String>, ApiError> {
+        let row = sqlx::query("SELECT head_commit_id FROM workspace_branches WHERE name = ?")
+            .bind(branch)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_error)?;
+        let Some(row) = row else {
+            return Err(ApiError::new(
+                404,
+                ErrorCode::NotFound,
+                format!("unknown branch: {branch}"),
+            ));
+        };
+        row.try_get("head_commit_id").map_err(db_error)
+    }
+
+    async fn append_workspace_commit(
+        &self,
+        req: &NewWorkspaceCommit,
+    ) -> Result<WorkspaceCommitRecord, ApiError> {
+        // Validate mutation shape and uniqueness before touching SQLite.
+        let mut seen_keys = BTreeSet::new();
+        for change in &req.changes {
+            if !seen_keys.insert((change.asset_type.as_str(), change.asset_id.as_str())) {
+                return Err(ApiError::new(
+                    400,
+                    ErrorCode::ValidationError,
+                    format!(
+                        "duplicate mutation for {} '{}'",
+                        change.asset_type.as_str(),
+                        change.asset_id
+                    ),
+                ));
+            }
+            match change.action {
+                ChangeAction::Create => {
+                    if change.base_blob_hash.is_some() {
+                        return Err(ApiError::new(
+                            400,
+                            ErrorCode::ValidationError,
+                            format!(
+                                "create mutation for '{}' must have base_blob_hash = null",
+                                change.asset_id
+                            ),
+                        ));
+                    }
+                    let Some(blob) = &change.after_blob else {
+                        return Err(ApiError::new(
+                            400,
+                            ErrorCode::ValidationError,
+                            format!(
+                                "create mutation for '{}' requires after_blob",
+                                change.asset_id
+                            ),
+                        ));
+                    };
+                    if blob.asset_type != change.asset_type {
+                        return Err(ApiError::new(
+                            400,
+                            ErrorCode::ValidationError,
+                            format!("blob asset_type mismatch for '{}'", change.asset_id),
+                        ));
+                    }
+                    if change.head_name.is_none() {
+                        return Err(ApiError::new(
+                            400,
+                            ErrorCode::ValidationError,
+                            format!(
+                                "create mutation for '{}' requires head_name",
+                                change.asset_id
+                            ),
+                        ));
+                    }
+                    if change.asset_type == AssetKind::Dataset && change.connector_id.is_none() {
+                        return Err(ApiError::new(
+                            400,
+                            ErrorCode::ValidationError,
+                            format!(
+                                "create mutation for dataset '{}' requires connector_id",
+                                change.asset_id
+                            ),
+                        ));
+                    }
+                }
+                ChangeAction::Update => {
+                    if change.base_blob_hash.is_none() {
+                        return Err(ApiError::new(
+                            400,
+                            ErrorCode::ValidationError,
+                            format!(
+                                "update mutation for '{}' requires base_blob_hash",
+                                change.asset_id
+                            ),
+                        ));
+                    }
+                    let Some(blob) = &change.after_blob else {
+                        return Err(ApiError::new(
+                            400,
+                            ErrorCode::ValidationError,
+                            format!(
+                                "update mutation for '{}' requires after_blob",
+                                change.asset_id
+                            ),
+                        ));
+                    };
+                    if blob.asset_type != change.asset_type {
+                        return Err(ApiError::new(
+                            400,
+                            ErrorCode::ValidationError,
+                            format!("blob asset_type mismatch for '{}'", change.asset_id),
+                        ));
+                    }
+                    if change.head_name.is_none() {
+                        return Err(ApiError::new(
+                            400,
+                            ErrorCode::ValidationError,
+                            format!(
+                                "update mutation for '{}' requires head_name",
+                                change.asset_id
+                            ),
+                        ));
+                    }
+                    if change.asset_type == AssetKind::Dataset && change.connector_id.is_none() {
+                        return Err(ApiError::new(
+                            400,
+                            ErrorCode::ValidationError,
+                            format!(
+                                "update mutation for dataset '{}' requires connector_id",
+                                change.asset_id
+                            ),
+                        ));
+                    }
+                }
+                ChangeAction::Delete => {
+                    if change.base_blob_hash.is_none() {
+                        return Err(ApiError::new(
+                            400,
+                            ErrorCode::ValidationError,
+                            format!(
+                                "delete mutation for '{}' requires base_blob_hash",
+                                change.asset_id
+                            ),
+                        ));
+                    }
+                    if change.after_blob.is_some() {
+                        return Err(ApiError::new(
+                            400,
+                            ErrorCode::ValidationError,
+                            format!(
+                                "delete mutation for '{}' must not include after_blob",
+                                change.asset_id
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_error)?;
+
+        let branch_row =
+            sqlx::query("SELECT head_commit_id FROM workspace_branches WHERE name = ?")
+                .bind(&req.branch)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_error)?;
+        let Some(branch_row) = branch_row else {
+            return Err(ApiError::new(
+                404,
+                ErrorCode::NotFound,
+                format!("unknown branch: {}", req.branch),
+            ));
+        };
+        let head_commit_id: Option<String> =
+            branch_row.try_get("head_commit_id").map_err(db_error)?;
+
+        // Validate `expected_parent_commit_id` against branch history.
+        match (&head_commit_id, &req.expected_parent_commit_id) {
+            (None, None) => {}
+            (None, Some(_)) => {
+                return Err(ApiError::new(
+                    400,
+                    ErrorCode::ValidationError,
+                    "expected_parent_commit_id must be null before the first commit",
+                ));
+            }
+            (Some(_), None) => {
+                return Err(ApiError::new(
+                    400,
+                    ErrorCode::ValidationError,
+                    "expected_parent_commit_id is required once the branch has a commit",
+                ));
+            }
+            (Some(_), Some(expected_parent)) => {
+                let exists: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM workspace_commits WHERE id = ? AND branch = ?
+                     )",
+                )
+                .bind(expected_parent)
+                .bind(&req.branch)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_error)?;
+                if !exists {
+                    return Err(ApiError::new(
+                        400,
+                        ErrorCode::ValidationError,
+                        format!(
+                            "expected_parent_commit_id '{expected_parent}' not found on branch '{}'",
+                            req.branch
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // Optimistic concurrency per mutated asset: disjoint edits fast-forward;
+        // overlapping base_blob_hash mismatches return 409 HEAD_MOVED (`EC-3`).
+        let mut conflicting_ids = BTreeSet::new();
+        for change in &req.changes {
+            let current_blob_hash: Option<String> = match &head_commit_id {
+                Some(head_id) => sqlx::query_scalar(
+                    "SELECT blob_hash FROM commit_tree_entries
+                     WHERE commit_id = ? AND asset_type = ? AND asset_id = ?",
+                )
+                .bind(head_id)
+                .bind(change.asset_type.as_str())
+                .bind(&change.asset_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_error)?,
+                None => None,
+            };
+            if change.base_blob_hash.as_deref() != current_blob_hash.as_deref() {
+                conflicting_ids.insert(change.asset_id.clone());
+            }
+        }
+        if !conflicting_ids.is_empty() {
+            let conflicts: Vec<String> = conflicting_ids.into_iter().collect();
+            return Err(ApiError::new(
+                409,
+                ErrorCode::HeadMoved,
+                "workspace HEAD moved with conflicting edits",
+            )
+            .with_details(serde_json::json!({
+                "headCommitId": head_commit_id,
+                "conflictingAssetIds": conflicts,
+            })));
+        }
+
+        // Prevent deleting a published dashboard without unpublishing first (`FR-15`).
+        for change in &req.changes {
+            if change.asset_type == AssetKind::Dashboard && change.action == ChangeAction::Delete {
+                let published_commit_id: Option<Option<String>> =
+                    sqlx::query_scalar("SELECT published_commit_id FROM dashboards WHERE id = ?")
+                        .bind(&change.asset_id)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(db_error)?;
+                if let Some(Some(pub_cid)) = published_commit_id {
+                    return Err(ApiError::new(
+                        409,
+                        ErrorCode::Conflict,
+                        format!(
+                            "cannot delete published dashboard '{}'; unpublish first",
+                            change.asset_id
+                        ),
+                    )
+                    .with_details(serde_json::json!({
+                        "blockingAssetIds": [change.asset_id],
+                        "publishedCommitId": pub_cid,
+                    })));
+                }
+            }
+        }
+
+        let author_email: String = sqlx::query_scalar("SELECT email FROM users WHERE id = ?")
+            .bind(&req.author_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_error)?
+            .ok_or_else(|| {
+                ApiError::new(
+                    409,
+                    ErrorCode::Conflict,
+                    format!("author user not found: {}", req.author_id),
+                )
+            })?;
+
+        let next_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM workspace_commits WHERE branch = ?",
+        )
+        .bind(&req.branch)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_error)?;
+
+        sqlx::query(
+            "INSERT INTO workspace_commits
+                 (id, seq, branch, parent_commit_id, author_id, message, content_hash, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, '', ?)",
+        )
+        .bind(&req.id)
+        .bind(next_seq)
+        .bind(&req.branch)
+        .bind(&head_commit_id)
+        .bind(&req.author_id)
+        .bind(&req.message)
+        .bind(&req.created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+
+        // Persist immutable content-addressed blobs for creates/updates.
+        for change in &req.changes {
+            if let Some(blob) = &change.after_blob {
+                sqlx::query(
+                    "INSERT OR IGNORE INTO asset_blobs (hash, asset_type, canonical_json)
+                     VALUES (?, ?, ?)",
+                )
+                .bind(&blob.hash)
+                .bind(blob.asset_type.as_str())
+                .bind(&blob.canonical_json)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
+            }
+        }
+
+        // Copy unchanged parent tree entries in a single set-based INSERT...SELECT.
+        if let Some(parent_id) = &head_commit_id {
+            sqlx::query(
+                "INSERT INTO commit_tree_entries (commit_id, asset_type, asset_id, blob_hash)
+                 SELECT ?, asset_type, asset_id, blob_hash
+                 FROM commit_tree_entries
+                 WHERE commit_id = ?",
+            )
+            .bind(&req.id)
+            .bind(parent_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        }
+
+        // Apply tree mutations and record workspace_asset_changes.
+        let mut changed_assets = Vec::with_capacity(req.changes.len());
+        for change in &req.changes {
+            let after_hash = change.after_blob.as_ref().map(|b| b.hash.as_str());
+            match change.action {
+                ChangeAction::Create | ChangeAction::Update => {
+                    sqlx::query(
+                        "INSERT OR REPLACE INTO commit_tree_entries
+                             (commit_id, asset_type, asset_id, blob_hash)
+                         VALUES (?, ?, ?, ?)",
+                    )
+                    .bind(&req.id)
+                    .bind(change.asset_type.as_str())
+                    .bind(&change.asset_id)
+                    .bind(after_hash)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_error)?;
+                }
+                ChangeAction::Delete => {
+                    sqlx::query(
+                        "DELETE FROM commit_tree_entries
+                         WHERE commit_id = ? AND asset_type = ? AND asset_id = ?",
+                    )
+                    .bind(&req.id)
+                    .bind(change.asset_type.as_str())
+                    .bind(&change.asset_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_error)?;
+                }
+            }
+
+            sqlx::query(
+                "INSERT INTO workspace_asset_changes
+                     (id, commit_id, asset_type, asset_id, action, before_blob_hash, after_blob_hash)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(&req.id)
+            .bind(change.asset_type.as_str())
+            .bind(&change.asset_id)
+            .bind(change.action.as_str())
+            .bind(&change.base_blob_hash)
+            .bind(after_hash)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+
+            changed_assets.push(AssetChangeSummary {
+                asset_type: change.asset_type,
+                asset_id: change.asset_id.clone(),
+                action: change.action,
+            });
+        }
+
+        // Compute deterministic content_hash over the resulting commit tree.
+        let tree_rows = sqlx::query(
+            "SELECT asset_type, asset_id, blob_hash
+             FROM commit_tree_entries
+             WHERE commit_id = ?
+             ORDER BY asset_type ASC, asset_id ASC",
+        )
+        .bind(&req.id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        let tree_entries = tree_rows
+            .iter()
+            .map(|r| tree_entry_from_row(r).map_err(db_error))
+            .collect::<Result<Vec<_>, _>>()?;
+        let content_hash = compute_tree_content_hash(&tree_entries);
+
+        sqlx::query("UPDATE workspace_commits SET content_hash = ? WHERE id = ?")
+            .bind(&content_hash)
+            .bind(&req.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+
+        // Update HEAD materialization tables (`datasets`, `metrics`, `charts`, `dashboards`).
+        for change in &req.changes {
+            match (change.asset_type, change.action) {
+                (AssetKind::Dataset, ChangeAction::Create | ChangeAction::Update) => {
+                    let blob = change.after_blob.as_ref().ok_or_else(|| {
+                        ApiError::new(500, ErrorCode::InternalError, "missing dataset blob")
+                    })?;
+                    let name = change.head_name.as_deref().ok_or_else(|| {
+                        ApiError::new(500, ErrorCode::InternalError, "missing dataset name")
+                    })?;
+                    let connector_id = change.connector_id.as_deref().ok_or_else(|| {
+                        ApiError::new(
+                            500,
+                            ErrorCode::InternalError,
+                            "missing dataset connector_id",
+                        )
+                    })?;
+                    sqlx::query(
+                        "INSERT INTO datasets
+                             (id, name, connector_id, definition_json, blob_hash, head_commit_id, updated_by, updated_at)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                         ON CONFLICT(id) DO UPDATE SET
+                             name = excluded.name,
+                             connector_id = excluded.connector_id,
+                             definition_json = excluded.definition_json,
+                             blob_hash = excluded.blob_hash,
+                             head_commit_id = excluded.head_commit_id,
+                             updated_by = excluded.updated_by,
+                             updated_at = excluded.updated_at",
+                    )
+                    .bind(&change.asset_id)
+                    .bind(name)
+                    .bind(connector_id)
+                    .bind(&blob.canonical_json)
+                    .bind(&blob.hash)
+                    .bind(&req.id)
+                    .bind(&req.author_id)
+                    .bind(&req.created_at)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_error)?;
+                }
+                (AssetKind::Dataset, ChangeAction::Delete) => {
+                    sqlx::query("DELETE FROM datasets WHERE id = ?")
+                        .bind(&change.asset_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db_error)?;
+                }
+                (AssetKind::Metric, ChangeAction::Create | ChangeAction::Update) => {
+                    let blob = change.after_blob.as_ref().ok_or_else(|| {
+                        ApiError::new(500, ErrorCode::InternalError, "missing metric blob")
+                    })?;
+                    let name = change.head_name.as_deref().ok_or_else(|| {
+                        ApiError::new(500, ErrorCode::InternalError, "missing metric name")
+                    })?;
+                    sqlx::query(
+                        "INSERT INTO metrics
+                             (id, name, definition_json, blob_hash, head_commit_id, updated_by, updated_at)
+                         VALUES (?, ?, ?, ?, ?, ?, ?)
+                         ON CONFLICT(id) DO UPDATE SET
+                             name = excluded.name,
+                             definition_json = excluded.definition_json,
+                             blob_hash = excluded.blob_hash,
+                             head_commit_id = excluded.head_commit_id,
+                             updated_by = excluded.updated_by,
+                             updated_at = excluded.updated_at",
+                    )
+                    .bind(&change.asset_id)
+                    .bind(name)
+                    .bind(&blob.canonical_json)
+                    .bind(&blob.hash)
+                    .bind(&req.id)
+                    .bind(&req.author_id)
+                    .bind(&req.created_at)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_error)?;
+                }
+                (AssetKind::Metric, ChangeAction::Delete) => {
+                    sqlx::query("DELETE FROM metrics WHERE id = ?")
+                        .bind(&change.asset_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db_error)?;
+                }
+                (AssetKind::Chart, ChangeAction::Create | ChangeAction::Update) => {
+                    let blob = change.after_blob.as_ref().ok_or_else(|| {
+                        ApiError::new(500, ErrorCode::InternalError, "missing chart blob")
+                    })?;
+                    let name = change.head_name.as_deref().ok_or_else(|| {
+                        ApiError::new(500, ErrorCode::InternalError, "missing chart name")
+                    })?;
+                    sqlx::query(
+                        "INSERT INTO charts
+                             (id, name, definition_json, blob_hash, head_commit_id, updated_by, updated_at)
+                         VALUES (?, ?, ?, ?, ?, ?, ?)
+                         ON CONFLICT(id) DO UPDATE SET
+                             name = excluded.name,
+                             definition_json = excluded.definition_json,
+                             blob_hash = excluded.blob_hash,
+                             head_commit_id = excluded.head_commit_id,
+                             updated_by = excluded.updated_by,
+                             updated_at = excluded.updated_at",
+                    )
+                    .bind(&change.asset_id)
+                    .bind(name)
+                    .bind(&blob.canonical_json)
+                    .bind(&blob.hash)
+                    .bind(&req.id)
+                    .bind(&req.author_id)
+                    .bind(&req.created_at)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_error)?;
+                }
+                (AssetKind::Chart, ChangeAction::Delete) => {
+                    sqlx::query("DELETE FROM charts WHERE id = ?")
+                        .bind(&change.asset_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db_error)?;
+                }
+                (AssetKind::Dashboard, ChangeAction::Create | ChangeAction::Update) => {
+                    let blob = change.after_blob.as_ref().ok_or_else(|| {
+                        ApiError::new(500, ErrorCode::InternalError, "missing dashboard blob")
+                    })?;
+                    let name = change.head_name.as_deref().ok_or_else(|| {
+                        ApiError::new(500, ErrorCode::InternalError, "missing dashboard name")
+                    })?;
+                    // Preserve `published_commit_id` on update so draft commits never alter the live viewer pin.
+                    sqlx::query(
+                        "INSERT INTO dashboards
+                             (id, name, definition_json, blob_hash, head_commit_id, published_commit_id, updated_by, updated_at)
+                         VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
+                         ON CONFLICT(id) DO UPDATE SET
+                             name = excluded.name,
+                             definition_json = excluded.definition_json,
+                             blob_hash = excluded.blob_hash,
+                             head_commit_id = excluded.head_commit_id,
+                             updated_by = excluded.updated_by,
+                             updated_at = excluded.updated_at",
+                    )
+                    .bind(&change.asset_id)
+                    .bind(name)
+                    .bind(&blob.canonical_json)
+                    .bind(&blob.hash)
+                    .bind(&req.id)
+                    .bind(&req.author_id)
+                    .bind(&req.created_at)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_error)?;
+                }
+                (AssetKind::Dashboard, ChangeAction::Delete) => {
+                    sqlx::query("DELETE FROM dashboards WHERE id = ?")
+                        .bind(&change.asset_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db_error)?;
+                }
+            }
+        }
+
+        sqlx::query(
+            "UPDATE workspace_branches SET head_commit_id = ?, updated_at = ? WHERE name = ?",
+        )
+        .bind(&req.id)
+        .bind(&req.created_at)
+        .bind(&req.branch)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+
+        tx.commit().await.map_err(db_error)?;
+
+        Ok(WorkspaceCommitRecord {
+            id: req.id.clone(),
+            branch: req.branch.clone(),
+            parent_commit_id: head_commit_id,
+            author_id: req.author_id.clone(),
+            author_email,
+            message: req.message.clone(),
+            content_hash,
+            changed_assets,
+            created_at: req.created_at.clone(),
+        })
+    }
+
+    async fn get_workspace_commit(
+        &self,
+        commit_id: &str,
+    ) -> Result<Option<WorkspaceCommitRecord>, ApiError> {
+        let row = sqlx::query(
+            "SELECT wc.id, wc.branch, wc.parent_commit_id, wc.author_id, u.email AS author_email,
+                    wc.message, wc.content_hash, wc.created_at
+             FROM workspace_commits wc
+             INNER JOIN users u ON u.id = wc.author_id
+             WHERE wc.id = ?",
+        )
+        .bind(commit_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_error)?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let id: String = row.try_get("id").map_err(db_error)?;
+        let mut summaries =
+            fetch_change_summaries_for_commits(&self.pool, std::slice::from_ref(&id)).await?;
+
+        Ok(Some(WorkspaceCommitRecord {
+            branch: row.try_get("branch").map_err(db_error)?,
+            parent_commit_id: row.try_get("parent_commit_id").map_err(db_error)?,
+            author_id: row.try_get("author_id").map_err(db_error)?,
+            author_email: row.try_get("author_email").map_err(db_error)?,
+            message: row.try_get("message").map_err(db_error)?,
+            content_hash: row.try_get("content_hash").map_err(db_error)?,
+            changed_assets: summaries.remove(&id).unwrap_or_default(),
+            created_at: row.try_get("created_at").map_err(db_error)?,
+            id,
+        }))
+    }
+
+    async fn list_workspace_commits(
+        &self,
+        branch: &str,
+        limit: i64,
+        cursor_commit_id: Option<&str>,
+    ) -> Result<Vec<WorkspaceCommitRecord>, ApiError> {
+        if limit <= 0 {
+            return Ok(Vec::new());
+        }
+
+        let cursor_seq: Option<i64> = match cursor_commit_id {
+            Some(cid) => {
+                let seq = sqlx::query_scalar::<_, i64>(
+                    "SELECT seq FROM workspace_commits WHERE id = ? AND branch = ?",
+                )
+                .bind(cid)
+                .bind(branch)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_error)?;
+                Some(seq.ok_or_else(|| {
+                    ApiError::new(
+                        400,
+                        ErrorCode::ValidationError,
+                        format!("unknown cursor commit '{cid}' on branch '{branch}'"),
+                    )
+                })?)
+            }
+            None => None,
+        };
+
+        let rows = match cursor_seq {
+            Some(seq) => sqlx::query(
+                "SELECT wc.id, wc.branch, wc.parent_commit_id, wc.author_id,
+                            u.email AS author_email, wc.message, wc.content_hash, wc.created_at
+                     FROM workspace_commits wc
+                     INNER JOIN users u ON u.id = wc.author_id
+                     WHERE wc.branch = ? AND wc.seq < ?
+                     ORDER BY wc.seq DESC
+                     LIMIT ?",
+            )
+            .bind(branch)
+            .bind(seq)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_error)?,
+            None => sqlx::query(
+                "SELECT wc.id, wc.branch, wc.parent_commit_id, wc.author_id,
+                            u.email AS author_email, wc.message, wc.content_hash, wc.created_at
+                     FROM workspace_commits wc
+                     INNER JOIN users u ON u.id = wc.author_id
+                     WHERE wc.branch = ?
+                     ORDER BY wc.seq DESC
+                     LIMIT ?",
+            )
+            .bind(branch)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_error)?,
+        };
+
+        let commit_ids: Vec<String> = rows
+            .iter()
+            .map(|r| r.try_get("id").map_err(db_error))
+            .collect::<Result<_, _>>()?;
+        let mut summaries = fetch_change_summaries_for_commits(&self.pool, &commit_ids).await?;
+
+        rows.iter()
+            .map(|row| {
+                let id: String = row.try_get("id").map_err(db_error)?;
+                Ok(WorkspaceCommitRecord {
+                    branch: row.try_get("branch").map_err(db_error)?,
+                    parent_commit_id: row.try_get("parent_commit_id").map_err(db_error)?,
+                    author_id: row.try_get("author_id").map_err(db_error)?,
+                    author_email: row.try_get("author_email").map_err(db_error)?,
+                    message: row.try_get("message").map_err(db_error)?,
+                    content_hash: row.try_get("content_hash").map_err(db_error)?,
+                    changed_assets: summaries.remove(&id).unwrap_or_default(),
+                    created_at: row.try_get("created_at").map_err(db_error)?,
+                    id,
+                })
+            })
+            .collect()
+    }
+
+    async fn list_commit_tree(&self, commit_id: &str) -> Result<Vec<TreeEntry>, ApiError> {
+        let rows = sqlx::query(
+            "SELECT asset_type, asset_id, blob_hash
+             FROM commit_tree_entries
+             WHERE commit_id = ?
+             ORDER BY asset_type ASC, asset_id ASC",
+        )
+        .bind(commit_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)?;
+
+        rows.iter()
+            .map(|row| tree_entry_from_row(row).map_err(db_error))
+            .collect()
+    }
+
+    async fn get_commit_blobs(
+        &self,
+        commit_id: &str,
+    ) -> Result<Vec<(TreeEntry, String)>, ApiError> {
+        let rows = sqlx::query(
+            "SELECT cte.asset_type, cte.asset_id, cte.blob_hash, b.canonical_json
+             FROM commit_tree_entries cte
+             INNER JOIN asset_blobs b ON b.hash = cte.blob_hash
+             WHERE cte.commit_id = ?
+             ORDER BY cte.asset_type ASC, cte.asset_id ASC",
+        )
+        .bind(commit_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)?;
+
+        rows.iter()
+            .map(|row| {
+                let entry = tree_entry_from_row(row).map_err(db_error)?;
+                let json: String = row.try_get("canonical_json").map_err(db_error)?;
+                Ok((entry, json))
+            })
+            .collect()
+    }
+
+    async fn get_blobs_by_hashes(
+        &self,
+        hashes: &[String],
+    ) -> Result<Vec<AssetBlobRecord>, ApiError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut builder = sqlx::query_builder::QueryBuilder::<Sqlite>::new(
+            "SELECT hash, asset_type, canonical_json FROM asset_blobs WHERE hash IN (",
+        );
+        let mut separated = builder.separated(", ");
+        for hash in hashes {
+            separated.push_bind(hash);
+        }
+        separated.push_unseparated(")");
+
+        let rows = builder
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_error)?;
+        rows.iter()
+            .map(|row| {
+                let asset_type_raw: String = row.try_get("asset_type").map_err(db_error)?;
+                Ok(AssetBlobRecord {
+                    hash: row.try_get("hash").map_err(db_error)?,
+                    asset_type: asset_type_raw
+                        .parse::<AssetKind>()
+                        .map_err(decode_api_err)
+                        .map_err(db_error)?,
+                    canonical_json: row.try_get("canonical_json").map_err(db_error)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn list_asset_change_history(
+        &self,
+        asset_type: AssetKind,
+        asset_id: &str,
+        up_to_commit_id: Option<&str>,
+    ) -> Result<Vec<AssetChangeHistoryRow>, ApiError> {
+        let rows = match up_to_commit_id {
+            Some(cid) => {
+                let anchor = sqlx::query("SELECT branch, seq FROM workspace_commits WHERE id = ?")
+                    .bind(cid)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(db_error)?;
+                let Some(anchor) = anchor else {
+                    return Err(ApiError::new(
+                        404,
+                        ErrorCode::NotFound,
+                        format!("commit not found: {cid}"),
+                    ));
+                };
+                let branch: String = anchor.try_get("branch").map_err(db_error)?;
+                let max_seq: i64 = anchor.try_get("seq").map_err(db_error)?;
+
+                sqlx::query(
+                    "SELECT wac.commit_id, u.email AS author_email, wc.message, wc.created_at,
+                            wac.action, before_b.canonical_json AS before_json,
+                            after_b.canonical_json AS after_json
+                     FROM workspace_asset_changes wac
+                     INNER JOIN workspace_commits wc ON wc.id = wac.commit_id
+                     INNER JOIN users u ON u.id = wc.author_id
+                     LEFT JOIN asset_blobs before_b ON before_b.hash = wac.before_blob_hash
+                     LEFT JOIN asset_blobs after_b ON after_b.hash = wac.after_blob_hash
+                     WHERE wac.asset_type = ? AND wac.asset_id = ?
+                       AND wc.branch = ? AND wc.seq <= ?
+                     ORDER BY wc.seq DESC",
+                )
+                .bind(asset_type.as_str())
+                .bind(asset_id)
+                .bind(branch)
+                .bind(max_seq)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(db_error)?
+            }
+            None => sqlx::query(
+                "SELECT wac.commit_id, u.email AS author_email, wc.message, wc.created_at,
+                            wac.action, before_b.canonical_json AS before_json,
+                            after_b.canonical_json AS after_json
+                     FROM workspace_asset_changes wac
+                     INNER JOIN workspace_commits wc ON wc.id = wac.commit_id
+                     INNER JOIN users u ON u.id = wc.author_id
+                     LEFT JOIN asset_blobs before_b ON before_b.hash = wac.before_blob_hash
+                     LEFT JOIN asset_blobs after_b ON after_b.hash = wac.after_blob_hash
+                     WHERE wac.asset_type = ? AND wac.asset_id = ?
+                     ORDER BY wc.seq DESC",
+            )
+            .bind(asset_type.as_str())
+            .bind(asset_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_error)?,
+        };
+
+        rows.iter()
+            .map(|row| {
+                let action_raw: String = row.try_get("action").map_err(db_error)?;
+                Ok(AssetChangeHistoryRow {
+                    commit_id: row.try_get("commit_id").map_err(db_error)?,
+                    author_email: row.try_get("author_email").map_err(db_error)?,
+                    message: row.try_get("message").map_err(db_error)?,
+                    created_at: row.try_get("created_at").map_err(db_error)?,
+                    action: action_raw
+                        .parse::<ChangeAction>()
+                        .map_err(decode_api_err)
+                        .map_err(db_error)?,
+                    before_canonical_json: row.try_get("before_json").map_err(db_error)?,
+                    after_canonical_json: row.try_get("after_json").map_err(db_error)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn list_head_assets(&self) -> Result<Vec<MaterializedAssetRow>, ApiError> {
+        let rows = sqlx::query(
+            "SELECT id, 'dataset' AS asset_type, name, definition_json, blob_hash,
+                    head_commit_id, NULL AS published_commit_id, updated_by, updated_at
+             FROM datasets
+             UNION ALL
+             SELECT id, 'metric' AS asset_type, name, definition_json, blob_hash,
+                    head_commit_id, NULL AS published_commit_id, updated_by, updated_at
+             FROM metrics
+             UNION ALL
+             SELECT id, 'chart' AS asset_type, name, definition_json, blob_hash,
+                    head_commit_id, NULL AS published_commit_id, updated_by, updated_at
+             FROM charts
+             UNION ALL
+             SELECT id, 'dashboard' AS asset_type, name, definition_json, blob_hash,
+                    head_commit_id, published_commit_id, updated_by, updated_at
+             FROM dashboards
+             ORDER BY asset_type ASC, name ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)?;
+
+        rows.iter()
+            .map(|row| materialized_asset_from_row(row).map_err(db_error))
+            .collect()
+    }
+
+    async fn get_head_asset(
+        &self,
+        asset_type: AssetKind,
+        id: &str,
+    ) -> Result<Option<MaterializedAssetRow>, ApiError> {
+        let query = match asset_type {
+            AssetKind::Dataset => {
+                "SELECT id, 'dataset' AS asset_type, name, definition_json, blob_hash,
+                        head_commit_id, NULL AS published_commit_id, updated_by, updated_at
+                 FROM datasets WHERE id = ?"
+            }
+            AssetKind::Metric => {
+                "SELECT id, 'metric' AS asset_type, name, definition_json, blob_hash,
+                        head_commit_id, NULL AS published_commit_id, updated_by, updated_at
+                 FROM metrics WHERE id = ?"
+            }
+            AssetKind::Chart => {
+                "SELECT id, 'chart' AS asset_type, name, definition_json, blob_hash,
+                        head_commit_id, NULL AS published_commit_id, updated_by, updated_at
+                 FROM charts WHERE id = ?"
+            }
+            AssetKind::Dashboard => {
+                "SELECT id, 'dashboard' AS asset_type, name, definition_json, blob_hash,
+                        head_commit_id, published_commit_id, updated_by, updated_at
+                 FROM dashboards WHERE id = ?"
+            }
+        };
+
+        let row = sqlx::query(query)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_error)?;
+
+        row.map(|r| materialized_asset_from_row(&r).map_err(db_error))
+            .transpose()
+    }
+
+    async fn set_dashboard_published_commit(
+        &self,
+        dashboard_id: &str,
+        commit_id: Option<&str>,
+        updated_at: &str,
+    ) -> Result<Option<MaterializedAssetRow>, ApiError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_error)?;
+
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM dashboards WHERE id = ?)")
+                .bind(dashboard_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_error)?;
+        if !exists {
+            return Ok(None);
+        }
+
+        if let Some(cid) = commit_id {
+            let commit_exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workspace_commits WHERE id = ?)")
+                    .bind(cid)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(db_error)?;
+            if !commit_exists {
+                return Err(ApiError::new(
+                    404,
+                    ErrorCode::NotFound,
+                    format!("commit not found: {cid}"),
+                ));
+            }
+            let in_tree: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                     SELECT 1 FROM commit_tree_entries
+                     WHERE commit_id = ? AND asset_type = 'dashboard' AND asset_id = ?
+                 )",
+            )
+            .bind(cid)
+            .bind(dashboard_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_error)?;
+            if !in_tree {
+                return Err(ApiError::new(
+                    400,
+                    ErrorCode::ValidationError,
+                    format!("dashboard '{dashboard_id}' does not exist in commit '{cid}'"),
+                ));
+            }
+        }
+
+        sqlx::query(
+            "UPDATE dashboards
+             SET published_commit_id = ?, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(commit_id)
+        .bind(updated_at)
+        .bind(dashboard_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+
+        let row = sqlx::query(
+            "SELECT id, 'dashboard' AS asset_type, name, definition_json, blob_hash,
+                    head_commit_id, published_commit_id, updated_by, updated_at
+             FROM dashboards WHERE id = ?",
+        )
+        .bind(dashboard_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_error)?;
+
+        tx.commit().await.map_err(db_error)?;
+        row.map(|r| materialized_asset_from_row(&r).map_err(db_error))
+            .transpose()
+    }
+
+    async fn list_published_dashboard_rows(&self) -> Result<Vec<MaterializedAssetRow>, ApiError> {
+        let rows = sqlx::query(
+            "SELECT d.id,
+                    'dashboard' AS asset_type,
+                    COALESCE(json_extract(b.canonical_json, '$.title'), d.name) AS name,
+                    COALESCE(b.canonical_json, d.definition_json) AS definition_json,
+                    COALESCE(b.hash, d.blob_hash) AS blob_hash,
+                    d.head_commit_id,
+                    d.published_commit_id,
+                    d.updated_by,
+                    d.updated_at
+             FROM dashboards d
+             LEFT JOIN commit_tree_entries cte
+               ON cte.commit_id = d.published_commit_id
+              AND cte.asset_type = 'dashboard'
+              AND cte.asset_id = d.id
+             LEFT JOIN asset_blobs b
+               ON b.hash = cte.blob_hash
+             WHERE d.published_commit_id IS NOT NULL
+             ORDER BY d.updated_at DESC, d.id DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)?;
+
+        rows.iter()
+            .map(|row| materialized_asset_from_row(row).map_err(db_error))
+            .collect()
+    }
+
+    async fn list_datasets_referencing_connector(
+        &self,
+        connector_id: &str,
+    ) -> Result<Vec<String>, ApiError> {
+        sqlx::query_scalar::<_, String>(
+            "SELECT id FROM (
+                 SELECT id FROM datasets WHERE connector_id = ?
+                 UNION
+                 SELECT cte.asset_id AS id
+                 FROM dashboards d
+                 INNER JOIN commit_tree_entries cte
+                   ON cte.commit_id = d.published_commit_id
+                  AND cte.asset_type = 'dataset'
+                 INNER JOIN asset_blobs b
+                   ON b.hash = cte.blob_hash
+                 WHERE d.published_commit_id IS NOT NULL
+                   AND json_extract(b.canonical_json, '$.connectorId') = ?
+             )
+             ORDER BY id ASC",
+        )
+        .bind(connector_id)
+        .bind(connector_id)
+        .fetch_all(&self.pool)
         .await
         .map_err(db_error)
     }

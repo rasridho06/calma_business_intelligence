@@ -22,7 +22,10 @@ use calma_api::routes::connectors::every_address_allowed;
 use calma_api::{build_api_router, hash_bootstrap_token, AppState};
 use calma_auth::{hash_session_token, LoginRateLimiter};
 use calma_core::{AppConfig, EncryptedSecret, ErrorCode, HostAllowlist, SecretCipher};
-use calma_store::{AuditRepo, SqliteStore, UserRepo};
+use calma_store::{
+    AssetBlobRecord, AssetKind, AuditRepo, ChangeAction, NewWorkspaceCommit, PreparedAssetChange,
+    SqliteStore, UserRepo, WorkspaceRepo,
+};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -625,14 +628,61 @@ async fn ac_04_viewer_rbac_enforcement() {
     let viewer_cookie = app.login("viewer@example.com", "ViewerPass!2026").await;
 
     // Only published dashboards are visible.
-    sqlx::query("INSERT INTO dashboards (id, name, published_commit_id, updated_at) VALUES ('d1', 'Published', 'c1', '2026-12-20T00:00:00Z')")
-        .execute(app.state.store().pool())
+    let admin = app
+        .state
+        .store()
+        .get_user_by_email("ops@example.com")
         .await
-        .expect("the dashboard must be inserted");
-    sqlx::query("INSERT INTO dashboards (id, name, published_commit_id, updated_at) VALUES ('d2', 'Draft', NULL, '2026-12-20T00:00:00Z')")
-        .execute(app.state.store().pool())
+        .unwrap()
+        .expect("admin user must exist");
+    let dash_blob = |title: &str| {
+        use sha2::{Digest, Sha256};
+        let canonical_json =
+            serde_json::json!({ "filters": [], "layout": [], "title": title }).to_string();
+        AssetBlobRecord {
+            hash: hex::encode(Sha256::digest(canonical_json.as_bytes())),
+            asset_type: AssetKind::Dashboard,
+            canonical_json,
+        }
+    };
+    app.state
+        .store()
+        .append_workspace_commit(&NewWorkspaceCommit {
+            id: "c1".to_string(),
+            branch: "main".to_string(),
+            expected_parent_commit_id: None,
+            author_id: admin.id,
+            message: "seed dashboards".to_string(),
+            created_at: "2026-12-20T00:00:00.000Z".to_string(),
+            changes: vec![
+                PreparedAssetChange {
+                    asset_type: AssetKind::Dashboard,
+                    asset_id: "d1".to_string(),
+                    action: ChangeAction::Create,
+                    base_blob_hash: None,
+                    after_blob: Some(dash_blob("Published")),
+                    head_name: Some("Published".to_string()),
+                    connector_id: None,
+                },
+                PreparedAssetChange {
+                    asset_type: AssetKind::Dashboard,
+                    asset_id: "d2".to_string(),
+                    action: ChangeAction::Create,
+                    base_blob_hash: None,
+                    after_blob: Some(dash_blob("Draft")),
+                    head_name: Some("Draft".to_string()),
+                    connector_id: None,
+                },
+            ],
+        })
         .await
-        .expect("the dashboard must be inserted");
+        .expect("seed commit must succeed");
+    app.state
+        .store()
+        .set_dashboard_published_commit("d1", Some("c1"), "2026-12-20T00:00:00.000Z")
+        .await
+        .expect("d1 must be published")
+        .expect("d1 must exist");
 
     let response = app
         .send(with_cookie(
