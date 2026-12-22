@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use calma_connector::{
     guard, guard_expression, DiscoveredTable, GuardError, QueryParam, SqlDialect,
 };
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlparser::ast::{
@@ -160,10 +160,13 @@ fn parse_single_select_expr(sql_expr: &str, dialect: SqlDialect) -> Result<Expr,
             "expected exactly one SQL expression".into(),
         ));
     }
-    match select.projection.into_iter().next().unwrap() {
-        SelectItem::UnnamedExpr(expr) => Ok(expr),
-        _ => Err(BiError::NotReadOnly(
+    match select.projection.into_iter().next() {
+        Some(SelectItem::UnnamedExpr(expr)) => Ok(expr),
+        Some(_) => Err(BiError::NotReadOnly(
             "metric expression must not contain an alias".into(),
+        )),
+        None => Err(BiError::NotReadOnly(
+            "expected exactly one SQL expression".into(),
         )),
     }
 }
@@ -467,7 +470,8 @@ fn classify_column_type(raw_type: &str) -> ColumnKind {
     }
     if lower == "timestamptz"
         || lower.starts_with("timestamp with time zone")
-        || (lower.starts_with("timestamp(") && lower.contains("some("))
+        || (lower.starts_with("timestamp(")
+            && (lower.contains("with time zone") || lower.contains("some(")))
     {
         return ColumnKind::Timestamptz;
     }
@@ -590,10 +594,9 @@ fn resolve_column_kind(
             .filter(|t| dataset_tables.contains(&t.name.to_ascii_lowercase()))
             .collect();
         if scoped.is_empty() {
-            known_tables.iter().collect()
-        } else {
-            scoped
+            return None;
         }
+        scoped
     };
 
     for table in search_scope {
@@ -654,7 +657,7 @@ fn coerce_filter_value(
             }
             if let Ok(d) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
                 return Ok(QueryParam::Timestamptz(
-                    d.and_hms_opt(0, 0, 0).expect("valid midnight").and_utc(),
+                    d.and_time(NaiveTime::MIN).and_utc(),
                 ));
             }
             Err(bad("RFC 3339 timestamp"))
@@ -669,9 +672,7 @@ fn coerce_filter_value(
                 return Ok(QueryParam::Timestamp(dt.naive_utc()));
             }
             if let Ok(d) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
-                return Ok(QueryParam::Timestamp(
-                    d.and_hms_opt(0, 0, 0).expect("valid midnight"),
-                ));
+                return Ok(QueryParam::Timestamp(d.and_time(NaiveTime::MIN)));
             }
             Err(bad("ISO timestamp"))
         }
@@ -1590,5 +1591,115 @@ mod tests {
         )
         .expect_err("compile must reject metric injection");
         assert_eq!(ApiError::from(err).code, ErrorCode::QueryNotReadOnly);
+    }
+
+    #[test]
+    fn classifies_and_coerces_parameterized_postgres_timestamps_with_and_without_tz() {
+        assert_eq!(
+            classify_column_type("timestamp(6) with time zone"),
+            ColumnKind::Timestamptz
+        );
+        assert_eq!(
+            classify_column_type("timestamp(3) with time zone"),
+            ColumnKind::Timestamptz
+        );
+        assert_eq!(
+            classify_column_type("timestamp(3) without time zone"),
+            ColumnKind::Timestamp
+        );
+
+        let ts_tz_6 = coerce_filter_value(
+            "ts6",
+            &json!("2026-12-01T12:34:56Z"),
+            Some(classify_column_type("timestamp(6) with time zone")),
+        )
+        .expect("timestamp(6) with time zone coerces to Timestamptz");
+        assert!(matches!(ts_tz_6, QueryParam::Timestamptz(_)));
+
+        let ts_tz_3_date = coerce_filter_value(
+            "ts3",
+            &json!("2026-12-01"),
+            Some(classify_column_type("timestamp(3) with time zone")),
+        )
+        .expect("date coerces to midnight UTC Timestamptz");
+        assert_eq!(
+            ts_tz_3_date,
+            QueryParam::Timestamptz(
+                NaiveDate::from_ymd_opt(2026, 12, 1)
+                    .unwrap()
+                    .and_time(NaiveTime::MIN)
+                    .and_utc()
+            )
+        );
+
+        let ts_naive_3 = coerce_filter_value(
+            "ts_naive",
+            &json!("2026-12-01"),
+            Some(classify_column_type("timestamp(3) without time zone")),
+        )
+        .expect("timestamp(3) without time zone coerces to Timestamp");
+        assert_eq!(
+            ts_naive_3,
+            QueryParam::Timestamp(
+                NaiveDate::from_ymd_opt(2026, 12, 1)
+                    .unwrap()
+                    .and_time(NaiveTime::MIN)
+            )
+        );
+    }
+
+    #[test]
+    fn resolve_column_kind_does_not_widen_to_unrelated_tables_when_dataset_misses() {
+        let unrelated_users = table("users", vec![col("tenant_id", "uuid")]);
+        let dataset_tables = HashSet::from(["orders".to_string()]);
+
+        assert_eq!(
+            resolve_column_kind(
+                "tenant_id",
+                &dataset_tables,
+                std::slice::from_ref(&unrelated_users)
+            ),
+            None
+        );
+
+        // End-to-end compile keeps tenant_id="acme" as QueryParam::Text instead of failing UUID coercion.
+        let ds = sample_dataset("SELECT tenant_id, amount FROM orders");
+        let metric = sample_metric("total", "SUM(amount)", None);
+        let chart = ChartDef {
+            name: "Total".into(),
+            description: None,
+            dataset_id: "ds-1".into(),
+            chart_type: ChartType::Kpi,
+            metric_ids: vec!["m-total".into()],
+            dimension_columns: vec![],
+            time_column: None,
+            time_grain: None,
+            limit: None,
+            sort: None,
+            echarts_options: None,
+        };
+        let filters = vec![DashboardFilterDef {
+            id: "tenant".into(),
+            column: "tenant_id".into(),
+            operator: FilterOperator::Eq,
+            default_value: None,
+        }];
+        let compiled = compile_chart_query(
+            SqlDialect::Postgres,
+            &ds,
+            &[("m-total", &metric)],
+            &chart,
+            &filters,
+            &[RuntimeFilterInput {
+                filter_id: "tenant".into(),
+                value: json!("acme"),
+            }],
+            &[unrelated_users],
+            100,
+            false,
+            true,
+        )
+        .expect("must not coerce tenant_id from unrelated users table");
+        assert_eq!(compiled.params, vec![QueryParam::Text("acme".into())]);
     }
 }
