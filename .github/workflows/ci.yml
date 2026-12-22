@@ -143,7 +143,28 @@ jobs:
       - name: Run real-container M4 AC-4/AC-10/AC-12/AC-13/AC-15 vertical-slice tests
         run: cargo test -p calma-api --test m4_container_tests -- --ignored --nocapture --test-threads=1
 
-      - name: Run real-container Spec 02 M1 AC-6/AC-11 tests
+      - name: Install uv and pinned dbt-core runtime (Spec 02 M2)
+        working-directory: .
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          export PATH="$HOME/.local/bin:$PATH"
+          python3 - <<'PY'
+          import os, pathlib, subprocess, tomllib
+          dbt = tomllib.loads(pathlib.Path("calma/ci/versions.toml").read_text(encoding="utf-8"))["dbt"]
+          venv = pathlib.Path(".dbt-ci-venv").resolve()
+          subprocess.run(["uv", "venv", "--python", dbt["python"], str(venv)], check=True)
+          py = venv / "bin" / "python"
+          subprocess.run([
+              "uv", "pip", "install", "--python", str(py),
+              f"dbt-core=={dbt['dbt_core']}",
+              f"dbt-postgres=={dbt['dbt_postgres']}",
+              f"dbt-clickhouse=={dbt['dbt_clickhouse']}",
+          ], check=True)
+          with open(pathlib.Path(os.environ["GITHUB_ENV"]), "a", encoding="utf-8") as f:
+              f.write(f"CALMA_PYTHON={py}\n")
+          PY
+
+      - name: Run real-container Spec 02 M1/M2 AC tests
         run: cargo test -p calma-api --test spec02_container_tests -- --ignored --nocapture --test-threads=1
 
   browser-e2e:
