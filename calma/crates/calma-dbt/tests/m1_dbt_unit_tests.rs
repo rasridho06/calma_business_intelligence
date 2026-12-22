@@ -1,0 +1,434 @@
+//! Calma Spec 02 — Milestone M1 unit tests for `calma-dbt` (`AC-2`, `AC-6`, `EC-3`).
+
+use std::io::{Cursor, Write};
+use std::path::Path;
+
+use calma_core::ErrorCode;
+use calma_dbt::{
+    extract_dbt_bundle, parse_manifest_json, parse_run_results_json, validate_local_project_dir,
+    DbtError,
+};
+use calma_store::DbtResourceType;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use tempfile::TempDir;
+
+fn build_tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let enc = GzEncoder::new(Vec::new(), Compression::default());
+    let mut builder = tar::Builder::new(enc);
+    for (path, data) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, *path, *data).unwrap();
+    }
+    builder.into_inner().unwrap().finish().unwrap()
+}
+
+fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut buf);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (path, data) in entries {
+            writer.start_file(*path, opts).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    buf.into_inner()
+}
+
+const DBT_PROJECT_YML: &[u8] = b"name: 'jaffle_shop'\nversion: '1.0.0'\nprofile: 'jaffle'\n";
+const MODEL_SQL: &[u8] = b"select 1 as id\n";
+const PROFILES_YML: &[u8] = b"jaffle:\n  outputs:\n    dev:\n      password: secret\n";
+
+#[test]
+fn valid_tar_gz_and_zip_extract_strip_profiles_and_match_bundle_hash() {
+    let dest_tar = TempDir::new().unwrap();
+    let dest_zip = TempDir::new().unwrap();
+
+    // Order A in .tar.gz (with top-level wrapper folder and embedded profiles.yml)
+    let tar_bytes = build_tar_gz(&[
+        ("shop-main/dbt_project.yml", DBT_PROJECT_YML),
+        ("shop-main/profiles.yml", PROFILES_YML),
+        ("shop-main/models/stg_orders.sql", MODEL_SQL),
+    ]);
+    let info_tar = extract_dbt_bundle(&tar_bytes, Some("shop.tar.gz"), dest_tar.path()).unwrap();
+
+    // Order B (reversed) in .zip (flat root, also with profiles.yml)
+    let zip_bytes = build_zip(&[
+        ("models/stg_orders.sql", MODEL_SQL),
+        ("profiles.yml", PROFILES_YML),
+        ("dbt_project.yml", DBT_PROJECT_YML),
+    ]);
+    let info_zip = extract_dbt_bundle(&zip_bytes, Some("shop.zip"), dest_zip.path()).unwrap();
+
+    assert_eq!(info_tar.dbt_project_name, "jaffle_shop");
+    assert_eq!(info_zip.dbt_project_name, "jaffle_shop");
+    assert!(info_tar.stripped_profiles_yml);
+    assert!(info_zip.stripped_profiles_yml);
+    assert_eq!(info_tar.bundle_hash, info_zip.bundle_hash);
+    assert!(!dest_tar.path().join("profiles.yml").exists());
+    assert!(!dest_zip.path().join("profiles.yml").exists());
+    assert!(dest_tar.path().join("models/stg_orders.sql").is_file());
+    assert!(dest_zip.path().join("models/stg_orders.sql").is_file());
+}
+
+#[test]
+fn malicious_archives_traversal_symlink_py_models_and_missing_yml_are_rejected() {
+    let dest = TempDir::new().unwrap();
+
+    // 1. Path traversal in zip
+    let traversal = build_zip(&[
+        ("dbt_project.yml", DBT_PROJECT_YML),
+        ("../escape.sql", b"select 1"),
+    ]);
+    let err = extract_dbt_bundle(&traversal, Some("bad.zip"), dest.path()).unwrap_err();
+    assert_eq!(err.into_api_error().code, ErrorCode::ValidationError);
+
+    // 2. Python model under models/
+    let py_model = build_zip(&[
+        ("dbt_project.yml", DBT_PROJECT_YML),
+        ("models/train.py", b"def model(dbt, session): pass\n"),
+    ]);
+    let err = extract_dbt_bundle(&py_model, Some("py.zip"), dest.path()).unwrap_err();
+    assert_eq!(err.into_api_error().code, ErrorCode::ValidationError);
+
+    // 3. Missing dbt_project.yml
+    let no_yml = build_zip(&[("models/stg_orders.sql", MODEL_SQL)]);
+    let err = extract_dbt_bundle(&no_yml, Some("empty.zip"), dest.path()).unwrap_err();
+    assert_eq!(err.into_api_error().code, ErrorCode::ValidationError);
+
+    // 4. Symlink entry in tar.gz
+    let enc = GzEncoder::new(Vec::new(), Compression::default());
+    let mut builder = tar::Builder::new(enc);
+    let mut h1 = tar::Header::new_gnu();
+    h1.set_size(DBT_PROJECT_YML.len() as u64);
+    h1.set_mode(0o644);
+    h1.set_cksum();
+    builder
+        .append_data(&mut h1, "dbt_project.yml", DBT_PROJECT_YML)
+        .unwrap();
+    let mut link_hdr = tar::Header::new_gnu();
+    link_hdr.set_entry_type(tar::EntryType::Symlink);
+    link_hdr.set_size(0);
+    link_hdr.set_mode(0o777);
+    link_hdr.set_cksum();
+    builder
+        .append_link(&mut link_hdr, "models/leak.sql", "/etc/hostname")
+        .unwrap();
+    let symlink_tar = builder.into_inner().unwrap().finish().unwrap();
+
+    let err = extract_dbt_bundle(&symlink_tar, Some("sym.tar.gz"), dest.path()).unwrap_err();
+    assert_eq!(err.into_api_error().code, ErrorCode::ValidationError);
+}
+
+#[test]
+fn zip_bomb_exceeding_uncompressed_limit_fails_413_and_cleans_staging() {
+    let parent = TempDir::new().unwrap();
+    let dest = parent.path().join("src");
+
+    // 255 MiB of zeros compresses to ~260 KiB in deflate, exceeding the 250 MiB uncompressed cap.
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut buf);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        writer.start_file("dbt_project.yml", opts).unwrap();
+        writer.write_all(DBT_PROJECT_YML).unwrap();
+        writer.start_file("models/huge.sql", opts).unwrap();
+        let chunk = vec![b'0'; 1024 * 1024];
+        for _ in 0..255 {
+            writer.write_all(&chunk).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let bomb_zip = buf.into_inner();
+    assert!(
+        bomb_zip.len() < 2 * 1024 * 1024,
+        "compressed bomb should be small"
+    );
+
+    let err = extract_dbt_bundle(&bomb_zip, Some("bomb.zip"), &dest).unwrap_err();
+    let api_err = err.into_api_error();
+    assert_eq!(api_err.status, 413);
+    assert_eq!(api_err.code, ErrorCode::ByteLimitExceeded);
+    assert!(!dest.exists(), "failed extraction must not create dest");
+    let leftovers: Vec<_> = std::fs::read_dir(parent.path()).unwrap().collect();
+    assert!(leftovers.is_empty(), "staging temp dir must be cleaned up");
+}
+
+#[test]
+fn local_path_guard_enforces_root_containment_and_blocks_inner_symlink_escape() {
+    let outer = TempDir::new().unwrap();
+    let root = outer.path().join("dbt_root");
+    let proj = root.join("shop");
+    std::fs::create_dir_all(proj.join("models")).unwrap();
+    std::fs::write(proj.join("dbt_project.yml"), DBT_PROJECT_YML).unwrap();
+    std::fs::write(proj.join("models/stg_orders.sql"), MODEL_SQL).unwrap();
+
+    // Unset root fails closed
+    let err = validate_local_project_dir(None, proj.to_str().unwrap()).unwrap_err();
+    assert_eq!(err.into_api_error().code, ErrorCode::ValidationError);
+
+    // Valid project inside root succeeds
+    let ok = validate_local_project_dir(Some(&root), proj.to_str().unwrap()).unwrap();
+    assert_eq!(ok.dbt_project_name, "jaffle_shop");
+
+    // Path outside root fails
+    let outside = outer.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("dbt_project.yml"), DBT_PROJECT_YML).unwrap();
+    let err = validate_local_project_dir(Some(&root), outside.to_str().unwrap()).unwrap_err();
+    assert_eq!(err.into_api_error().code, ErrorCode::ValidationError);
+
+    // Inner symlink pointing outside root fails (Review Focus #2)
+    #[cfg(unix)]
+    {
+        let secret = outer.path().join("host_secret.txt");
+        std::fs::write(&secret, b"top-secret").unwrap();
+        std::os::unix::fs::symlink(&secret, proj.join("models/leak.sql")).unwrap();
+        let err = validate_local_project_dir(Some(&root), proj.to_str().unwrap()).unwrap_err();
+        assert_eq!(err.into_api_error().code, ErrorCode::ValidationError);
+        std::fs::remove_file(proj.join("models/leak.sql")).unwrap();
+    }
+
+    // Python model inside local_path also fails
+    std::fs::write(proj.join("models/bad.py"), b"print(1)").unwrap();
+    let err = validate_local_project_dir(Some(&root), proj.to_str().unwrap()).unwrap_err();
+    assert_eq!(err.into_api_error().code, ErrorCode::ValidationError);
+    let _ = Path::new(&ok.canonical_dir);
+}
+
+#[test]
+fn manifest_v12_and_run_results_v6_parse_generic_tests_constraints_and_reject_v99() {
+    let manifest_v12 = serde_json::json!({
+        "metadata": {
+            "dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json",
+            "dbt_version": "1.11.6"
+        },
+        "sources": {
+            "source.shop.raw.orders": {
+                "unique_id": "source.shop.raw.orders",
+                "resource_type": "source",
+                "package_name": "shop",
+                "name": "orders",
+                "database": "analytics",
+                "schema": "raw",
+                "identifier": "raw_orders",
+                "description": "Synced orders",
+                "tags": ["raw"],
+                "columns": {
+                    "id": { "name": "id", "data_type": "bigint" }
+                }
+            },
+            "source.shop.raw.customers": {
+                "unique_id": "source.shop.raw.customers",
+                "resource_type": "source",
+                "package_name": "shop",
+                "name": "customers",
+                "database": "analytics",
+                "schema": "raw",
+                "identifier": "raw_customers",
+                "columns": {}
+            }
+        },
+        "nodes": {
+            "model.shop.stg_orders": {
+                "unique_id": "model.shop.stg_orders",
+                "resource_type": "model",
+                "package_name": "shop",
+                "name": "stg_orders",
+                "database": "analytics",
+                "schema": "staging",
+                "alias": "stg_orders",
+                "config": { "materialized": "view", "contract": { "enforced": false } },
+                "raw_code": "select id, status from {{ source('raw', 'orders') }}",
+                "compiled_code": "select id, status from raw.raw_orders",
+                "depends_on": { "nodes": ["source.shop.raw.orders"] },
+                "columns": {
+                    "id": { "name": "id", "data_type": "bigint", "description": "Order ID" },
+                    "status": { "name": "status", "data_type": "varchar" }
+                }
+            },
+            "model.shop.fct_orders": {
+                "unique_id": "model.shop.fct_orders",
+                "resource_type": "model",
+                "package_name": "shop",
+                "name": "fct_orders",
+                "database": "analytics",
+                "schema": "marts",
+                "alias": "fct_orders",
+                "config": { "materialized": "table", "contract": { "enforced": true } },
+                "raw_code": "select id, status, amount from {{ ref('stg_orders') }}",
+                "compiled_code": "select id, status, amount from staging.stg_orders",
+                "depends_on": { "nodes": ["model.shop.stg_orders"] },
+                "columns": {
+                    "id": {
+                        "name": "id",
+                        "data_type": "bigint",
+                        "constraints": [{ "type": "not_null" }, { "type": "primary_key" }]
+                    },
+                    "amount": { "name": "amount", "data_type": "decimal(12,2)" },
+                    "status": { "name": "status", "data_type": "string" }
+                }
+            },
+            "test.shop.not_null_stg_orders_id": {
+                "unique_id": "test.shop.not_null_stg_orders_id",
+                "resource_type": "test",
+                "package_name": "shop",
+                "name": "not_null_stg_orders_id",
+                "schema": "staging",
+                "alias": "not_null_stg_orders_id",
+                "attached_node": "model.shop.stg_orders",
+                "column_name": "id",
+                "test_metadata": { "name": "not_null", "kwargs": { "column_name": "id" } },
+                "depends_on": { "nodes": ["model.shop.stg_orders"] }
+            },
+            "test.shop.unique_stg_orders_id": {
+                "unique_id": "test.shop.unique_stg_orders_id",
+                "resource_type": "test",
+                "package_name": "shop",
+                "name": "unique_stg_orders_id",
+                "schema": "staging",
+                "alias": "unique_stg_orders_id",
+                "attached_node": "model.shop.stg_orders",
+                "column_name": "id",
+                "test_metadata": { "name": "unique", "kwargs": { "column_name": "id" } },
+                "depends_on": { "nodes": ["model.shop.stg_orders"] }
+            },
+            "test.shop.accepted_values_stg_orders_status": {
+                "unique_id": "test.shop.accepted_values_stg_orders_status",
+                "resource_type": "test",
+                "package_name": "shop",
+                "name": "accepted_values_stg_orders_status",
+                "schema": "staging",
+                "alias": "accepted_values_stg_orders_status",
+                "attached_node": "model.shop.stg_orders",
+                "column_name": "status",
+                "test_metadata": {
+                    "name": "accepted_values",
+                    "kwargs": { "column_name": "status", "values": ["paid", "refunded"] }
+                },
+                "depends_on": { "nodes": ["model.shop.stg_orders"] }
+            }
+        }
+    });
+
+    let parsed = parse_manifest_json(
+        "proj-1",
+        manifest_v12.to_string().as_bytes(),
+        "2026-12-22T00:00:00.000Z",
+    )
+    .unwrap();
+    assert_eq!(parsed.schema_version, "v12");
+    assert_eq!(
+        parsed
+            .nodes
+            .iter()
+            .filter(|n| n.resource_type == DbtResourceType::Source)
+            .count(),
+        2
+    );
+    assert_eq!(
+        parsed
+            .nodes
+            .iter()
+            .filter(|n| n.resource_type == DbtResourceType::Model)
+            .count(),
+        2
+    );
+
+    // Review Focus #3: generic tests synthesized onto stg_orders columns
+    let stg_id = parsed
+        .columns
+        .iter()
+        .find(|c| c.unique_id == "model.shop.stg_orders" && c.column_name == "id")
+        .unwrap();
+    assert!(stg_id.not_null);
+    assert!(stg_id.is_unique);
+
+    let stg_status = parsed
+        .columns
+        .iter()
+        .find(|c| c.unique_id == "model.shop.stg_orders" && c.column_name == "status")
+        .unwrap();
+    assert_eq!(
+        stg_status.accepted_values.as_deref(),
+        Some(&["paid".to_string(), "refunded".to_string()][..])
+    );
+
+    // Model contract constraints also synthesized onto fct_orders.id
+    let fct_id = parsed
+        .columns
+        .iter()
+        .find(|c| c.unique_id == "model.shop.fct_orders" && c.column_name == "id")
+        .unwrap();
+    assert!(fct_id.not_null);
+    assert!(fct_id.is_unique);
+
+    let run_results_v6 = serde_json::json!({
+        "metadata": {
+            "dbt_schema_version": "https://schemas.getdbt.com/dbt/run-results/v6.json"
+        },
+        "results": [
+            {
+                "unique_id": "model.shop.stg_orders",
+                "status": "success",
+                "execution_time": 0.425,
+                "adapter_response": { "rows_affected": 100 },
+                "failures": null,
+                "message": "OK"
+            },
+            {
+                "unique_id": "test.shop.not_null_stg_orders_id",
+                "status": "fail",
+                "execution_time": 0.12,
+                "adapter_response": {},
+                "failures": 3,
+                "message": "Got 3 results using SuperSecretPass99"
+            }
+        ]
+    });
+    let results = parse_run_results_json(
+        "run-1",
+        run_results_v6.to_string().as_bytes(),
+        &["SuperSecretPass99"],
+    )
+    .unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].execution_time_ms, 425);
+    assert_eq!(results[0].rows_affected, Some(100));
+    assert_eq!(results[1].failures, Some(3));
+    assert!(!results[1]
+        .message
+        .as_deref()
+        .unwrap()
+        .contains("SuperSecretPass99"));
+    assert!(results[1]
+        .message
+        .as_deref()
+        .unwrap()
+        .contains("[REDACTED]"));
+
+    // Unsupported schema version v99 rejected
+    let bad_manifest = serde_json::json!({
+        "metadata": { "dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v99.json" },
+        "nodes": {},
+        "sources": {}
+    });
+    let err = parse_manifest_json(
+        "proj-1",
+        bad_manifest.to_string().as_bytes(),
+        "2026-12-22T00:00:00.000Z",
+    )
+    .unwrap_err();
+    assert!(matches!(err, DbtError::UnsupportedArtifactVersion(_)));
+    assert_eq!(
+        err.into_api_error().code,
+        ErrorCode::UnsupportedDbtArtifactVersion
+    );
+}
