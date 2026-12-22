@@ -806,3 +806,142 @@ async fn review_fixes_is_queryable_acl_trailing_comment_and_dir_entry_bomb() {
     assert_eq!(api_err.status, 403);
     assert_eq!(api_err.code, ErrorCode::Forbidden);
 }
+
+#[tokio::test]
+async fn medium_review_fixes_local_path_strict_child_and_unrecognized_dbt_type() {
+    use calma_connector::{
+        materialize_uploaded_file, EngineContext, LocalFileEngine, SqlDialect, UploadFormat,
+    };
+    use calma_core::{QueryCaps, SecretString};
+    use calma_dbt::evaluate_dbt_model_contract;
+    use calma_store::{ConnectorRecord, DbtNodeColumnRecord, DbtNodeRecord};
+
+    // 1. Medium #2: localPath == CALMA_DBT_PROJECTS_ROOT must be rejected (must be strict child)
+    let root = TempDir::new().unwrap();
+    std::fs::write(root.path().join("dbt_project.yml"), DBT_PROJECT_YML).unwrap();
+    let err_self = validate_local_project_dir(Some(root.path()), ".").unwrap_err();
+    assert_eq!(err_self.into_api_error().code, ErrorCode::ValidationError);
+
+    // 2. Medium #2: Symlink inside project_a pointing to sibling project_b under same root must be rejected
+    let proj_a = root.path().join("proj_a");
+    let proj_b = root.path().join("proj_b");
+    std::fs::create_dir_all(proj_a.join("models")).unwrap();
+    std::fs::create_dir_all(&proj_b).unwrap();
+    std::fs::write(proj_a.join("dbt_project.yml"), DBT_PROJECT_YML).unwrap();
+    std::fs::write(proj_b.join("secret.sql"), b"select 1").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(proj_b.join("secret.sql"), proj_a.join("models/leak.sql")).unwrap();
+    #[cfg(unix)]
+    {
+        let err_cross = validate_local_project_dir(Some(root.path()), "proj_a").unwrap_err();
+        assert_eq!(err_cross.into_api_error().code, ErrorCode::ValidationError);
+    }
+
+    // 3. Medium #3: Unrecognized dbt data_type (e.g. Array(String), bytea) must not trigger
+    // false-positive incompatible_type, while still checking not_null.
+    let tmp = TempDir::new().unwrap();
+    let csv_path = tmp.path().join("complex.csv");
+    std::fs::write(&csv_path, "id,tags\n1,a\n2,b\n").unwrap();
+    let table = materialize_uploaded_file(
+        &csv_path,
+        UploadFormat::Csv,
+        &tmp.path().join("parquet"),
+        "c1",
+        "t1",
+        "complex_tbl",
+    )
+    .await
+    .unwrap();
+    let connector = ConnectorRecord {
+        id: "c1".into(),
+        name: "local".into(),
+        connector_type: "local_file".into(),
+        host: None,
+        port: None,
+        database_name: None,
+        schema_name: None,
+        username: None,
+        password_ciphertext: None,
+        password_nonce: None,
+        key_id: None,
+        tls: false,
+        status: "connected".into(),
+        last_error: None,
+        last_tested_at: None,
+        created_by: "u1".into(),
+        created_at: "2026-12-22T00:00:00.000Z".into(),
+        updated_at: "2026-12-22T00:00:00.000Z".into(),
+    };
+    let node = DbtNodeRecord {
+        project_id: "p1".into(),
+        unique_id: "model.shop.complex_tbl".into(),
+        resource_type: DbtResourceType::Model,
+        package_name: "shop".into(),
+        name: "complex_tbl".into(),
+        database_name: None,
+        schema_name: String::new(),
+        relation_name: "complex_tbl".into(),
+        materialization: Some("table".into()),
+        description: None,
+        tags: vec![],
+        contract_enforced: true,
+        raw_sql: None,
+        compiled_sql: None,
+        depends_on: vec![],
+        updated_at: "2026-12-22T00:00:00.000Z".into(),
+    };
+    let cols = vec![
+        DbtNodeColumnRecord {
+            project_id: "p1".into(),
+            unique_id: "model.shop.complex_tbl".into(),
+            column_name: "id".into(),
+            ordinal: 0,
+            data_type: Some("bigint".into()),
+            description: None,
+            not_null: true,
+            is_unique: true,
+            accepted_values: None,
+        },
+        DbtNodeColumnRecord {
+            project_id: "p1".into(),
+            unique_id: "model.shop.complex_tbl".into(),
+            column_name: "tags".into(),
+            ordinal: 1,
+            // Unrecognized complex type on an integer/string column shouldn't fail type check;
+            // here we use `id` with `bytea`? Let's put unrecognized `Array(Int64)` on `id`
+            // or `bytea` on `id` -> wait: `tags` is Utf8, so if fallback were String it would
+            // pass! Use `id` (Int64) with `data_type: Some("Map(String,Int64)")` so fallback to
+            // String WOULD fail with incompatible_type on old code!
+            data_type: Some("Array(String)".into()),
+            description: None,
+            not_null: true,
+            is_unique: false,
+            accepted_values: None,
+        },
+    ];
+    // Put unrecognized type on `id` (which is Int64 in Parquet) so old fallback-to-String FAILS!
+    let mut cols_with_unrecognized_on_int = cols;
+    cols_with_unrecognized_on_int[0].data_type = Some("Map(String, Int64)".into());
+
+    let tables = vec![table];
+    let ctx = EngineContext::new(&connector, SecretString::new(""), None).with_tables(&tables);
+    let engine = LocalFileEngine::new();
+    let caps = QueryCaps::new(30_000, 50_000, 20_971_520);
+
+    let (passed, rows, violations, _) = evaluate_dbt_model_contract(
+        &engine,
+        &ctx,
+        SqlDialect::LocalFile,
+        &node,
+        &cols_with_unrecognized_on_int,
+        &caps,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        passed,
+        "unrecognized dbt data_type should skip type check, got violations: {violations:?}"
+    );
+    assert_eq!(rows, 2);
+}

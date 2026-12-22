@@ -13,11 +13,7 @@ pub struct ValidatedLocalProject {
     pub dbt_project_name: String,
 }
 
-fn walk_and_validate_tree(
-    canonical_root: &Path,
-    project_root: &Path,
-    dir: &Path,
-) -> Result<(), DbtError> {
+fn walk_and_validate_tree(project_root: &Path, dir: &Path) -> Result<(), DbtError> {
     for entry in fs::read_dir(dir)
         .map_err(|e| DbtError::Validation(format!("failed to inspect local_path dir: {e}")))?
     {
@@ -34,9 +30,9 @@ fn walk_and_validate_tree(
                     path.display()
                 ))
             })?;
-            if !resolved.starts_with(canonical_root) {
+            if !resolved.starts_with(project_root) {
                 return Err(DbtError::Validation(format!(
-                    "symlink '{}' escapes CALMA_DBT_PROJECTS_ROOT",
+                    "symlink '{}' escapes local_path project directory",
                     path.display()
                 )));
             }
@@ -59,7 +55,7 @@ fn walk_and_validate_tree(
         }
 
         if meta.is_dir() {
-            walk_and_validate_tree(canonical_root, project_root, &path)?;
+            walk_and_validate_tree(project_root, &path)?;
         }
     }
     Ok(())
@@ -110,13 +106,14 @@ pub fn validate_local_project_dir(
             "localPath must point to an existing directory".to_string(),
         ));
     }
-    if !canonical_dir.starts_with(&canonical_root) {
+    if !canonical_dir.starts_with(&canonical_root) || canonical_dir == canonical_root {
         return Err(DbtError::Validation(
-            "localPath escapes CALMA_DBT_PROJECTS_ROOT".to_string(),
+            "localPath must resolve to a strict subdirectory inside CALMA_DBT_PROJECTS_ROOT"
+                .to_string(),
         ));
     }
 
-    walk_and_validate_tree(&canonical_root, &canonical_dir, &canonical_dir)?;
+    walk_and_validate_tree(&canonical_dir, &canonical_dir)?;
     let dbt_project_name = parse_dbt_project_name(&canonical_dir)?;
 
     Ok(ValidatedLocalProject {

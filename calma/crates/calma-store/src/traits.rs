@@ -10,9 +10,9 @@ use calma_core::ApiError;
 use crate::models::{
     AssetBlobRecord, AssetChangeHistoryRow, AssetKind, AuditEvent, ConnectorRecord,
     ContractCheckRunRecord, ContractTargetType, DbtNodeColumnRecord, DbtNodeRecord,
-    DbtProjectRecord, DbtRunNodeResultRecord, DbtRunRecord, DiscoveredTable, MaterializedAssetRow,
-    NewWorkspaceCommit, PublishedDashboardSummary, Session, SyncPipeline, SyncRun,
-    SyncRunCompletion, TreeEntry, User, WorkspaceCommitRecord,
+    DbtProjectRecord, DbtProjectSummary, DbtRunNodeResultRecord, DbtRunRecord, DiscoveredTable,
+    MaterializedAssetRow, NewWorkspaceCommit, PublishedDashboardSummary, Session, SyncPipeline,
+    SyncRun, SyncRunCompletion, TreeEntry, User, WorkspaceCommitRecord,
 };
 
 /// CRUD access to the `users` table.
@@ -314,6 +314,7 @@ pub trait DbtRepo {
     async fn create_dbt_project(&self, project: &DbtProjectRecord) -> Result<(), ApiError>;
     async fn get_dbt_project(&self, id: &str) -> Result<Option<DbtProjectRecord>, ApiError>;
     async fn list_dbt_projects(&self) -> Result<Vec<DbtProjectRecord>, ApiError>;
+    async fn list_dbt_project_summaries(&self) -> Result<Vec<DbtProjectSummary>, ApiError>;
     async fn update_dbt_project(&self, project: &DbtProjectRecord) -> Result<bool, ApiError>;
     async fn delete_dbt_project(&self, id: &str) -> Result<bool, ApiError>;
     async fn list_dbt_projects_for_connector(

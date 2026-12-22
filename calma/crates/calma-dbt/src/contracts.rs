@@ -88,7 +88,7 @@ pub fn normalize_arrow_type_family(
     if lc.starts_with("decimal") || lc.starts_with("numeric") {
         return Some(ContractColumnType::Decimal);
     }
-    if lc.starts_with("date32") || lc.starts_with("date64") || lc == "date" || lc == "date32" {
+    if lc.starts_with("date32") || lc.starts_with("date64") || lc == "date" {
         return Some(ContractColumnType::Date);
     }
     if lc.starts_with("timestamp") || lc.starts_with("datetime") {
@@ -214,18 +214,20 @@ pub fn synthesize_dbt_model_contract(
     }
     let mut out_cols = Vec::with_capacity(columns.len());
     for col in columns {
-        let expected_type = col
+        let recognized_type = col
             .data_type
             .as_deref()
-            .and_then(|dt| normalize_arrow_type_family(dt, Some(dt)))
-            .unwrap_or(ContractColumnType::String);
-        let has_type = col.data_type.is_some();
-        if !has_type && !col.not_null && !col.is_unique && col.accepted_values.is_none() {
+            .and_then(|dt| normalize_arrow_type_family(dt, Some(dt)));
+        if recognized_type.is_none()
+            && !col.not_null
+            && !col.is_unique
+            && col.accepted_values.is_none()
+        {
             continue;
         }
         out_cols.push(ColumnContractDef {
             name: col.column_name.clone(),
-            expected_type,
+            expected_type: recognized_type.unwrap_or(ContractColumnType::String),
             nullable: !col.not_null,
             unique: if col.is_unique { Some(true) } else { None },
             accepted_values: col.accepted_values.clone(),
@@ -342,7 +344,12 @@ pub async fn evaluate_dbt_model_contract(
     let relation_sql = build_dbt_model_relation_sql(dialect, node)?;
     let mut skip_type_check_for = HashMap::new();
     for col in columns {
-        if col.data_type.is_none() {
+        let has_recognized_type = col
+            .data_type
+            .as_deref()
+            .and_then(|dt| normalize_arrow_type_family(dt, Some(dt)))
+            .is_some();
+        if !has_recognized_type {
             skip_type_check_for.insert(col.column_name.to_ascii_lowercase(), true);
         }
     }

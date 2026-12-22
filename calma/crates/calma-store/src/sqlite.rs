@@ -13,10 +13,11 @@ use crate::models::{
     compute_tree_content_hash, AssetBlobRecord, AssetChangeHistoryRow, AssetChangeSummary,
     AssetKind, AuditEvent, ChangeAction, ConnectorRecord, ContractCheckRunRecord,
     ContractTargetType, ContractViolationRecord, CursorType, DbtCommand, DbtNodeColumnRecord,
-    DbtNodeRecord, DbtProjectRecord, DbtResourceType, DbtRunNodeResultRecord, DbtRunRecord,
-    DbtRunStatus, DbtSourceMode, DiscoveredColumn, DiscoveredTable, MaterializedAssetRow,
-    NewWorkspaceCommit, PublishedDashboardSummary, SchemaPolicy, Session, SyncMode, SyncPipeline,
-    SyncRun, SyncRunCompletion, SyncRunStatus, TreeEntry, User, UserRole, WorkspaceCommitRecord,
+    DbtNodeRecord, DbtProjectRecord, DbtProjectSummary, DbtResourceType, DbtRunNodeResultRecord,
+    DbtRunRecord, DbtRunStatus, DbtSourceMode, DiscoveredColumn, DiscoveredTable,
+    MaterializedAssetRow, NewWorkspaceCommit, PublishedDashboardSummary, SchemaPolicy, Session,
+    SyncMode, SyncPipeline, SyncRun, SyncRunCompletion, SyncRunStatus, TreeEntry, User, UserRole,
+    WorkspaceCommitRecord,
 };
 use crate::traits::{
     AuditRepo, ConnectorRepo, ContractRepo, DashboardReadRepo, DbtRepo, SessionRepo, SyncRepo,
@@ -2679,6 +2680,36 @@ impl DbtRepo for SqliteStore {
             .await
             .map_err(db_error)?;
         rows.iter().map(dbt_project_from_row).collect()
+    }
+
+    async fn list_dbt_project_summaries(&self) -> Result<Vec<DbtProjectSummary>, ApiError> {
+        let rows = sqlx::query(
+            "SELECT
+                p.*,
+                COALESCE(c.connector_type, 'unknown') AS target_connector_type,
+                (SELECT COUNT(*) FROM dbt_nodes n WHERE n.project_id = p.id) AS node_count,
+                (SELECT r.status FROM dbt_runs r
+                 WHERE r.project_id = p.id
+                 ORDER BY r.run_seq DESC
+                 LIMIT 1) AS last_run_status
+             FROM dbt_projects p
+             LEFT JOIN connectors c ON c.id = p.target_connector_id
+             ORDER BY p.created_at ASC, p.id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(DbtProjectSummary {
+                project: dbt_project_from_row(row)?,
+                target_connector_type: row.try_get("target_connector_type").map_err(db_error)?,
+                node_count: row.try_get("node_count").map_err(db_error)?,
+                last_run_status: row.try_get("last_run_status").map_err(db_error)?,
+            });
+        }
+        Ok(out)
     }
 
     async fn update_dbt_project(&self, project: &DbtProjectRecord) -> Result<bool, ApiError> {

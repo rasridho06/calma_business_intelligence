@@ -769,6 +769,15 @@ pub struct DbtProjectRecord {
     pub updated_at: String,
 }
 
+/// Summary row for `GET /api/v1/dbt-projects` fetched in a single query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbtProjectSummary {
+    pub project: DbtProjectRecord,
+    pub target_connector_type: String,
+    pub node_count: i64,
+    pub last_run_status: Option<String>,
+}
+
 /// A `dbt_runs` row (`Spec 02 FR-5`, `FR-8`, `FR-9`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DbtRunRecord {

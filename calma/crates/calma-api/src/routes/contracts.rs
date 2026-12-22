@@ -3,12 +3,12 @@
 use axum::extract::{Query, State};
 use axum::Json;
 use calma_bi::DatasetDef;
-use calma_connector::{decrypt_secret, EngineContext, EngineRegistry, SqlDialect};
-use calma_core::{ApiError, ErrorCode};
+use calma_connector::{decrypt_secret, ConnectorEngine, EngineContext, EngineRegistry, SqlDialect};
+use calma_core::{ApiError, ErrorCode, SecretString};
 use calma_dbt::{evaluate_dbt_model_contract, evaluate_sql_contract};
 use calma_store::{
-    AssetKind, ConnectorRepo, ContractCheckRunRecord, ContractRepo, ContractTargetType,
-    ContractViolationRecord, DbtRepo, UserRole, WorkspaceRepo,
+    AssetKind, ConnectorRecord, ConnectorRepo, ContractCheckRunRecord, ContractRepo,
+    ContractTargetType, ContractViolationRecord, DbtRepo, DiscoveredTable, UserRole, WorkspaceRepo,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -62,6 +62,47 @@ impl From<ContractCheckRunRecord> for ContractCheckRunDto {
     }
 }
 
+struct PreparedConnectorEngine {
+    connector: ConnectorRecord,
+    dialect: SqlDialect,
+    engine: Box<dyn ConnectorEngine>,
+    secret: SecretString,
+    tables: Vec<DiscoveredTable>,
+}
+
+async fn prepare_connector_engine(
+    state: &AppState,
+    registry: &EngineRegistry,
+    connector_id: &str,
+    not_found_msg: &str,
+) -> Result<PreparedConnectorEngine, ApiFailure> {
+    let connector = state
+        .store()
+        .get_connector(connector_id)
+        .await
+        .map_err(ApiFailure::from)?
+        .ok_or_else(|| ApiFailure::from(ApiError::new(404, ErrorCode::NotFound, not_found_msg)))?;
+    let dialect = SqlDialect::from_connector_type(&connector.connector_type)
+        .map_err(|e| ApiFailure::from(e.into_engine_error().into_api_error()))?;
+    let engine = registry
+        .engine_for(&connector.connector_type)
+        .map_err(|e| ApiFailure::from(e.into_api_error()))?;
+    let secret = decrypt_secret(state.cipher(), &connector)
+        .map_err(|e| ApiFailure::from(e.into_api_error()))?;
+    let tables = state
+        .store()
+        .list_discovered_tables(&connector.id)
+        .await
+        .map_err(ApiFailure::from)?;
+    Ok(PreparedConnectorEngine {
+        connector,
+        dialect,
+        engine,
+        secret,
+        tables,
+    })
+}
+
 /// `POST /api/v1/contracts/check`
 pub async fn run_contract_check(
     State(state): State<AppState>,
@@ -103,38 +144,24 @@ pub async fn run_contract_check(
                 .contract
                 .ok_or_else(|| validation("dataset does not define a contract to verify"))?;
 
-            let connector = state
-                .store()
-                .get_connector(&ds.connector_id)
-                .await
-                .map_err(ApiFailure::from)?
-                .ok_or_else(|| {
-                    ApiFailure::from(ApiError::new(
-                        404,
-                        ErrorCode::NotFound,
-                        "backing connector not found",
-                    ))
-                })?;
-            let dialect = SqlDialect::from_connector_type(&connector.connector_type)
-                .map_err(|e| ApiFailure::from(e.into_engine_error().into_api_error()))?;
-            let engine = registry
-                .engine_for(&connector.connector_type)
-                .map_err(|e| ApiFailure::from(e.into_api_error()))?;
-            let secret = decrypt_secret(state.cipher(), &connector)
-                .map_err(|e| ApiFailure::from(e.into_api_error()))?;
-            let tables = state
-                .store()
-                .list_discovered_tables(&connector.id)
-                .await
-                .map_err(ApiFailure::from)?;
-            let ctx =
-                EngineContext::new(&connector, secret, state.config().host_allowlist.as_ref())
-                    .with_tables(&tables);
+            let prep = prepare_connector_engine(
+                &state,
+                &registry,
+                &ds.connector_id,
+                "backing connector not found",
+            )
+            .await?;
+            let ctx = EngineContext::new(
+                &prep.connector,
+                prep.secret,
+                state.config().host_allowlist.as_ref(),
+            )
+            .with_tables(&prep.tables);
 
             let (passed, rows, violations, elapsed) = evaluate_sql_contract(
-                engine.as_ref(),
+                prep.engine.as_ref(),
                 &ctx,
-                dialect,
+                prep.dialect,
                 &ds.sql,
                 &contract,
                 &caps,
@@ -179,38 +206,24 @@ pub async fn run_contract_check(
                         "dbt model not found",
                     ))
                 })?;
-            let connector = state
-                .store()
-                .get_connector(&project.target_connector_id)
-                .await
-                .map_err(ApiFailure::from)?
-                .ok_or_else(|| {
-                    ApiFailure::from(ApiError::new(
-                        404,
-                        ErrorCode::NotFound,
-                        "target connector not found",
-                    ))
-                })?;
-            let dialect = SqlDialect::from_connector_type(&connector.connector_type)
-                .map_err(|e| ApiFailure::from(e.into_engine_error().into_api_error()))?;
-            let engine = registry
-                .engine_for(&connector.connector_type)
-                .map_err(|e| ApiFailure::from(e.into_api_error()))?;
-            let secret = decrypt_secret(state.cipher(), &connector)
-                .map_err(|e| ApiFailure::from(e.into_api_error()))?;
-            let tables = state
-                .store()
-                .list_discovered_tables(&connector.id)
-                .await
-                .map_err(ApiFailure::from)?;
-            let ctx =
-                EngineContext::new(&connector, secret, state.config().host_allowlist.as_ref())
-                    .with_tables(&tables);
+            let prep = prepare_connector_engine(
+                &state,
+                &registry,
+                &project.target_connector_id,
+                "target connector not found",
+            )
+            .await?;
+            let ctx = EngineContext::new(
+                &prep.connector,
+                prep.secret,
+                state.config().host_allowlist.as_ref(),
+            )
+            .with_tables(&prep.tables);
 
             let (passed, rows, violations, elapsed) = evaluate_dbt_model_contract(
-                engine.as_ref(),
+                prep.engine.as_ref(),
                 &ctx,
-                dialect,
+                prep.dialect,
                 &node,
                 &columns,
                 &caps,

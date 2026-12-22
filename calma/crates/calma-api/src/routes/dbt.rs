@@ -8,11 +8,11 @@ use calma_connector::decrypt_secret;
 use calma_core::{ApiError, ErrorCode};
 use calma_dbt::{
     extract_dbt_bundle, parse_manifest_json, parse_run_results_json, validate_local_project_dir,
-    MAX_ARTIFACT_BYTES,
+    ValidatedLocalProject, MAX_ARTIFACT_BYTES,
 };
 use calma_store::{
-    ConnectorRepo, DbtNodeColumnRecord, DbtNodeRecord, DbtProjectRecord, DbtRepo,
-    DbtRunNodeResultRecord, DbtRunRecord, DbtSourceMode, UserRole,
+    ConnectorRepo, DbtNodeColumnRecord, DbtNodeRecord, DbtProjectRecord, DbtProjectSummary,
+    DbtRepo, DbtRunNodeResultRecord, DbtRunRecord, DbtSourceMode, UserRole,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -256,21 +256,60 @@ async fn read_bounded_field(
     Ok(out)
 }
 
+async fn validate_local_project_dir_async(
+    projects_root: Option<std::path::PathBuf>,
+    raw_path: String,
+) -> Result<ValidatedLocalProject, ApiFailure> {
+    tokio::task::spawn_blocking(move || {
+        validate_local_project_dir(projects_root.as_deref(), &raw_path)
+    })
+    .await
+    .map_err(|e| {
+        ApiFailure::from(ApiError::new(
+            500,
+            ErrorCode::InternalError,
+            format!("local_path validation task failed: {e}"),
+        ))
+    })?
+    .map_err(|e| ApiFailure::from(e.into_api_error()))
+}
+
+impl From<DbtProjectSummary> for DbtProjectDto {
+    fn from(s: DbtProjectSummary) -> Self {
+        Self {
+            id: s.project.id,
+            name: s.project.name,
+            source_mode: s.project.source_mode.as_str().to_string(),
+            local_path: s.project.local_path,
+            bundle_hash: s.project.bundle_hash,
+            dbt_project_name: s.project.dbt_project_name,
+            target_connector_id: s.project.target_connector_id,
+            target_connector_type: s.target_connector_type,
+            target_schema: s.project.target_schema,
+            threads: s.project.threads,
+            timeout_secs: s.project.timeout_secs,
+            allow_network_packages: s.project.allow_network_packages,
+            node_count: s.node_count.max(0) as usize,
+            last_manifest_at: s.project.last_manifest_at,
+            last_run_status: s.last_run_status,
+            created_at: s.project.created_at,
+            updated_at: s.project.updated_at,
+        }
+    }
+}
+
 /// `GET /api/v1/dbt-projects`
 pub async fn list_dbt_projects(
     State(state): State<AppState>,
     auth: AuthUser,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_role(auth.user.role, &[UserRole::Admin, UserRole::Editor])?;
-    let projects = state
+    let summaries = state
         .store()
-        .list_dbt_projects()
+        .list_dbt_project_summaries()
         .await
         .map_err(ApiFailure::from)?;
-    let mut dtos = Vec::with_capacity(projects.len());
-    for p in &projects {
-        dtos.push(to_project_dto(&state, p).await?);
-    }
+    let dtos: Vec<DbtProjectDto> = summaries.into_iter().map(DbtProjectDto::from).collect();
     Ok(Json(serde_json::json!({ "projects": dtos })))
 }
 
@@ -304,9 +343,6 @@ pub async fn create_dbt_project(
         )));
     }
 
-    let _ws_guard = state.lock_workspace_write().await;
-    let _conn_ty = validate_target_connector(&state, &req.target_connector_id).await?;
-
     let (local_path, dbt_project_name) = match req.source_mode {
         DbtSourceMode::ManagedBundle => (None, None),
         DbtSourceMode::LocalPath => {
@@ -321,15 +357,20 @@ pub async fn create_dbt_project(
                 .local_path
                 .as_deref()
                 .ok_or_else(|| validation("localPath is required when sourceMode is local_path"))?;
-            let validated =
-                validate_local_project_dir(state.config().dbt_projects_root.as_deref(), raw_path)
-                    .map_err(|e| ApiFailure::from(e.into_api_error()))?;
+            let validated = validate_local_project_dir_async(
+                state.config().dbt_projects_root.clone(),
+                raw_path.to_string(),
+            )
+            .await?;
             (
                 Some(validated.canonical_dir.display().to_string()),
                 Some(validated.dbt_project_name),
             )
         }
     };
+
+    let _ws_guard = state.lock_workspace_write().await;
+    let _conn_ty = validate_target_connector(&state, &req.target_connector_id).await?;
 
     let now = now_rfc3339();
     let record = DbtProjectRecord {
@@ -407,6 +448,39 @@ pub async fn update_dbt_project(
     require_role(auth.user.role, &[UserRole::Admin, UserRole::Editor])?;
     let req = body.0;
 
+    let validated_local_update = if let Some(raw_path) = req.local_path {
+        let existing = state
+            .store()
+            .get_dbt_project(&id)
+            .await
+            .map_err(ApiFailure::from)?
+            .ok_or_else(|| {
+                ApiFailure::from(ApiError::new(
+                    404,
+                    ErrorCode::NotFound,
+                    "dbt project not found",
+                ))
+            })?;
+        if existing.source_mode != DbtSourceMode::LocalPath {
+            return Err(validation(
+                "localPath may only be updated on local_path dbt projects",
+            ));
+        }
+        if auth.user.role != UserRole::Admin {
+            return Err(ApiFailure::from(ApiError::new(
+                403,
+                ErrorCode::Forbidden,
+                "only admins may modify local_path dbt projects",
+            )));
+        }
+        Some(
+            validate_local_project_dir_async(state.config().dbt_projects_root.clone(), raw_path)
+                .await?,
+        )
+    } else {
+        None
+    };
+
     let _ws_guard = state.lock_workspace_write().await;
     let mut record = state
         .store()
@@ -458,22 +532,7 @@ pub async fn update_dbt_project(
         record.allow_network_packages = allow_net;
     }
 
-    if let Some(raw_path) = req.local_path {
-        if record.source_mode != DbtSourceMode::LocalPath {
-            return Err(validation(
-                "localPath may only be updated on local_path dbt projects",
-            ));
-        }
-        if auth.user.role != UserRole::Admin {
-            return Err(ApiFailure::from(ApiError::new(
-                403,
-                ErrorCode::Forbidden,
-                "only admins may modify local_path dbt projects",
-            )));
-        }
-        let validated =
-            validate_local_project_dir(state.config().dbt_projects_root.as_deref(), &raw_path)
-                .map_err(|e| ApiFailure::from(e.into_api_error()))?;
+    if let Some(validated) = validated_local_update {
         record.local_path = Some(validated.canonical_dir.display().to_string());
         record.dbt_project_name = Some(validated.dbt_project_name);
     }
