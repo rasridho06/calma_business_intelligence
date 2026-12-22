@@ -10,9 +10,10 @@ use calma_core::ApiError;
 use crate::models::{
     AssetBlobRecord, AssetChangeHistoryRow, AssetKind, AuditEvent, ConnectorRecord,
     ContractCheckRunRecord, ContractTargetType, DbtNodeColumnRecord, DbtNodeRecord,
-    DbtProjectRecord, DbtProjectSummary, DbtRunNodeResultRecord, DbtRunRecord, DiscoveredTable,
-    MaterializedAssetRow, NewWorkspaceCommit, PublishedDashboardSummary, Session, SyncPipeline,
-    SyncRun, SyncRunCompletion, TreeEntry, User, WorkspaceCommitRecord,
+    DbtProjectRecord, DbtProjectSummary, DbtRunCompletion, DbtRunNodeResultRecord, DbtRunRecord,
+    DiscoveredTable, MaterializedAssetRow, NewDbtRun, NewWorkspaceCommit,
+    PublishedDashboardSummary, Session, SyncPipeline, SyncRun, SyncRunCompletion, TreeEntry, User,
+    WorkspaceCommitRecord,
 };
 
 /// CRUD access to the `users` table.
@@ -366,6 +367,37 @@ pub trait DbtRepo {
         &self,
         run_id: &str,
     ) -> Result<Option<(DbtRunRecord, Vec<DbtRunNodeResultRecord>)>, ApiError>;
+
+    async fn enqueue_dbt_run(&self, req: &NewDbtRun) -> Result<DbtRunRecord, ApiError>;
+
+    async fn claim_next_dbt_run(
+        &self,
+        worker_id: &str,
+        now: &str,
+    ) -> Result<Option<DbtRunRecord>, ApiError>;
+
+    async fn heartbeat_dbt_run(
+        &self,
+        run_id: &str,
+        worker_id: &str,
+        now: &str,
+    ) -> Result<bool, ApiError>;
+
+    async fn is_dbt_run_cancel_requested(&self, run_id: &str) -> Result<bool, ApiError>;
+
+    async fn request_cancel_dbt_run(
+        &self,
+        run_id: &str,
+        now: &str,
+    ) -> Result<DbtRunRecord, ApiError>;
+
+    async fn complete_dbt_run(&self, completion: &DbtRunCompletion) -> Result<(), ApiError>;
+
+    async fn reap_stale_dbt_runs(
+        &self,
+        stale_before: &str,
+        now: &str,
+    ) -> Result<Vec<String>, ApiError>;
 }
 
 /// Access to `contract_check_runs` (`Spec 02 FR-13`).

@@ -295,3 +295,193 @@ async fn contract_check_runs_persist_and_survive_online_backup() {
         2
     );
 }
+
+#[tokio::test]
+async fn dbt_run_queue_claim_heartbeat_cancel_reap_and_completion_lifecycle() {
+    use calma_store::{DbtCommand, DbtManifestSnapshot, DbtRunCompletion, DbtRunStatus, NewDbtRun};
+
+    let (_dir, store, user_id, conn_id) = setup_store().await;
+    store
+        .create_dbt_project(&sample_project("proj-q", "Queue Shop", &conn_id, &user_id))
+        .await
+        .unwrap();
+
+    // 1. Enqueue run 1 -> run_seq = 1, Queued; duplicate active enqueue -> 409 DBT_ALREADY_RUNNING
+    let r1 = store
+        .enqueue_dbt_run(&NewDbtRun {
+            id: "run-1".into(),
+            project_id: "proj-q".into(),
+            command: DbtCommand::Build,
+            select_expr: Some("stg_orders".into()),
+            exclude_expr: None,
+            full_refresh: true,
+            timeout_secs: 300,
+            triggered_by: user_id.clone(),
+            created_at: T1.into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(r1.run_seq, 1);
+    assert_eq!(r1.status, DbtRunStatus::Queued);
+
+    let dup_err = store
+        .enqueue_dbt_run(&NewDbtRun {
+            id: "run-dup".into(),
+            project_id: "proj-q".into(),
+            command: DbtCommand::Test,
+            select_expr: None,
+            exclude_expr: None,
+            full_refresh: false,
+            timeout_secs: 60,
+            triggered_by: user_id.clone(),
+            created_at: T1.into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(dup_err.status, 409);
+    assert_eq!(dup_err.code, ErrorCode::DbtAlreadyRunning);
+
+    // 2. Cancel queued run immediately -> Cancelled; claim returns None; second cancel -> 409
+    let cancelled = store.request_cancel_dbt_run("run-1", T2).await.unwrap();
+    assert_eq!(cancelled.status, DbtRunStatus::Cancelled);
+    assert!(cancelled.finished_at.is_some());
+    assert!(store.claim_next_dbt_run("w1", T2).await.unwrap().is_none());
+
+    let cancel_again = store.request_cancel_dbt_run("run-1", T2).await.unwrap_err();
+    assert_eq!(cancel_again.status, 409);
+    assert_eq!(cancel_again.code, ErrorCode::Conflict);
+
+    // 3. Enqueue run 2 -> claim -> heartbeat -> cancel_requested -> reap WORKER_LOST
+    let r2 = store
+        .enqueue_dbt_run(&NewDbtRun {
+            id: "run-2".into(),
+            project_id: "proj-q".into(),
+            command: DbtCommand::Run,
+            select_expr: None,
+            exclude_expr: None,
+            full_refresh: false,
+            timeout_secs: 120,
+            triggered_by: user_id.clone(),
+            created_at: T1.into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(r2.run_seq, 2);
+
+    let claimed = store.claim_next_dbt_run("w1", T1).await.unwrap().unwrap();
+    assert_eq!(claimed.id, "run-2");
+    assert_eq!(claimed.status, DbtRunStatus::Running);
+    assert_eq!(claimed.worker_id.as_deref(), Some("w1"));
+    assert_eq!(claimed.heartbeat_at.as_deref(), Some(T1));
+
+    assert!(store.heartbeat_dbt_run("run-2", "w1", T1).await.unwrap());
+    assert!(!store.heartbeat_dbt_run("run-2", "w2", T1).await.unwrap());
+
+    let cancel_running = store.request_cancel_dbt_run("run-2", T2).await.unwrap();
+    assert_eq!(cancel_running.status, DbtRunStatus::Running);
+    assert!(cancel_running.cancel_requested);
+    assert!(store.is_dbt_run_cancel_requested("run-2").await.unwrap());
+
+    let reaped = store.reap_stale_dbt_runs(T2, T2).await.unwrap();
+    assert_eq!(reaped, vec!["run-2".to_string()]);
+    let (reaped_row, _) = store.get_dbt_run("run-2").await.unwrap().unwrap();
+    assert_eq!(reaped_row.status, DbtRunStatus::Failed);
+    assert_eq!(reaped_row.error_summary.as_deref(), Some("WORKER_LOST"));
+
+    // 4. Enqueue run 3 -> claim -> complete_dbt_run with manifest snapshot & node results
+    let r3 = store
+        .enqueue_dbt_run(&NewDbtRun {
+            id: "run-3".into(),
+            project_id: "proj-q".into(),
+            command: DbtCommand::Build,
+            select_expr: None,
+            exclude_expr: None,
+            full_refresh: false,
+            timeout_secs: 120,
+            triggered_by: user_id,
+            created_at: T2.into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(r3.run_seq, 3);
+    store.claim_next_dbt_run("w1", T2).await.unwrap().unwrap();
+
+    let node = DbtNodeRecord {
+        project_id: "proj-q".into(),
+        unique_id: "model.shop.fct_orders".into(),
+        resource_type: DbtResourceType::Model,
+        package_name: "shop".into(),
+        name: "fct_orders".into(),
+        database_name: Some("analytics".into()),
+        schema_name: "marts".into(),
+        relation_name: "fct_orders".into(),
+        materialization: Some("table".into()),
+        description: None,
+        tags: vec!["core".into()],
+        contract_enforced: false,
+        raw_sql: Some("select 1 as id".into()),
+        compiled_sql: Some("select 1 as id".into()),
+        depends_on: vec![],
+        updated_at: T2.into(),
+    };
+    let col = DbtNodeColumnRecord {
+        project_id: "proj-q".into(),
+        unique_id: "model.shop.fct_orders".into(),
+        column_name: "id".into(),
+        ordinal: 0,
+        data_type: Some("bigint".into()),
+        description: None,
+        not_null: true,
+        is_unique: true,
+        accepted_values: None,
+    };
+    store
+        .complete_dbt_run(&DbtRunCompletion {
+            run_id: "run-3".into(),
+            project_id: "proj-q".into(),
+            status: DbtRunStatus::Failed,
+            log_tail: "dbt build tail".into(),
+            error_summary: Some("1 test failed".into()),
+            finished_at: T2.into(),
+            manifest_snapshot: Some(DbtManifestSnapshot {
+                manifest_hash: "sha-m2".into(),
+                updated_at: T2.into(),
+                nodes: vec![node],
+                columns: vec![col],
+            }),
+            node_results: vec![
+                DbtRunNodeResultRecord {
+                    run_id: "run-3".into(),
+                    unique_id: "model.shop.fct_orders".into(),
+                    resource_type: "model".into(),
+                    status: "success".into(),
+                    execution_time_ms: 42,
+                    rows_affected: Some(10),
+                    failures: None,
+                    message: Some("OK".into()),
+                },
+                DbtRunNodeResultRecord {
+                    run_id: "run-3".into(),
+                    unique_id: "test.shop.not_null_fct_orders_id".into(),
+                    resource_type: "test".into(),
+                    status: "fail".into(),
+                    execution_time_ms: 9,
+                    rows_affected: None,
+                    failures: Some(2),
+                    message: Some("Got 2 results".into()),
+                },
+            ],
+        })
+        .await
+        .unwrap();
+
+    let (done_run, done_results) = store.get_dbt_run("run-3").await.unwrap().unwrap();
+    assert_eq!(done_run.status, DbtRunStatus::Failed);
+    assert_eq!(done_run.models_succeeded, 1);
+    assert_eq!(done_run.tests_failed, 1);
+    assert_eq!(done_run.log_tail, "dbt build tail");
+    assert_eq!(done_results.len(), 2);
+    let proj_after = store.get_dbt_project("proj-q").await.unwrap().unwrap();
+    assert_eq!(proj_after.last_manifest_hash.as_deref(), Some("sha-m2"));
+    assert_eq!(store.count_dbt_nodes("proj-q").await.unwrap(), 1);
+}

@@ -13,11 +13,11 @@ use crate::models::{
     compute_tree_content_hash, AssetBlobRecord, AssetChangeHistoryRow, AssetChangeSummary,
     AssetKind, AuditEvent, ChangeAction, ConnectorRecord, ContractCheckRunRecord,
     ContractTargetType, ContractViolationRecord, CursorType, DbtCommand, DbtNodeColumnRecord,
-    DbtNodeRecord, DbtProjectRecord, DbtProjectSummary, DbtResourceType, DbtRunNodeResultRecord,
-    DbtRunRecord, DbtRunStatus, DbtSourceMode, DiscoveredColumn, DiscoveredTable,
-    MaterializedAssetRow, NewWorkspaceCommit, PublishedDashboardSummary, SchemaPolicy, Session,
-    SyncMode, SyncPipeline, SyncRun, SyncRunCompletion, SyncRunStatus, TreeEntry, User, UserRole,
-    WorkspaceCommitRecord,
+    DbtNodeRecord, DbtProjectRecord, DbtProjectSummary, DbtResourceType, DbtRunCompletion,
+    DbtRunNodeResultRecord, DbtRunRecord, DbtRunStatus, DbtSourceMode, DiscoveredColumn,
+    DiscoveredTable, MaterializedAssetRow, NewDbtRun, NewWorkspaceCommit,
+    PublishedDashboardSummary, SchemaPolicy, Session, SyncMode, SyncPipeline, SyncRun,
+    SyncRunCompletion, SyncRunStatus, TreeEntry, User, UserRole, WorkspaceCommitRecord,
 };
 use crate::traits::{
     AuditRepo, ConnectorRepo, ContractRepo, DashboardReadRepo, DbtRepo, SessionRepo, SyncRepo,
@@ -3184,6 +3184,492 @@ impl DbtRepo for SqliteStore {
             .map(dbt_run_node_result_from_row)
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Some((run, results)))
+    }
+
+    async fn enqueue_dbt_run(&self, req: &NewDbtRun) -> Result<DbtRunRecord, ApiError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_error)?;
+
+        let exists: Option<String> = sqlx::query_scalar("SELECT id FROM dbt_projects WHERE id = ?")
+            .bind(&req.project_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        if exists.is_none() {
+            return Err(ApiError::new(
+                404,
+                ErrorCode::NotFound,
+                "dbt project not found",
+            ));
+        }
+
+        ensure_no_active_dbt_run(&mut tx, &req.project_id).await?;
+
+        let next_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(run_seq), 0) + 1 FROM dbt_runs WHERE project_id = ?",
+        )
+        .bind(&req.project_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_error)?;
+
+        let run = DbtRunRecord {
+            id: req.id.clone(),
+            project_id: req.project_id.clone(),
+            run_seq: next_seq,
+            command: req.command,
+            select_expr: req.select_expr.clone(),
+            exclude_expr: req.exclude_expr.clone(),
+            full_refresh: req.full_refresh,
+            timeout_secs: req.timeout_secs,
+            status: DbtRunStatus::Queued,
+            cancel_requested: false,
+            worker_id: None,
+            heartbeat_at: None,
+            models_succeeded: 0,
+            models_failed: 0,
+            tests_passed: 0,
+            tests_failed: 0,
+            log_tail: String::new(),
+            error_summary: None,
+            triggered_by: req.triggered_by.clone(),
+            started_at: None,
+            finished_at: None,
+            created_at: req.created_at.clone(),
+        };
+
+        let insert_res = sqlx::query(
+            "INSERT INTO dbt_runs (
+                id, project_id, run_seq, command, select_expr, exclude_expr,
+                full_refresh, timeout_secs, status, cancel_requested,
+                worker_id, heartbeat_at, models_succeeded, models_failed,
+                tests_passed, tests_failed, log_tail, error_summary,
+                triggered_by, started_at, finished_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&run.id)
+        .bind(&run.project_id)
+        .bind(run.run_seq)
+        .bind(run.command.as_str())
+        .bind(&run.select_expr)
+        .bind(&run.exclude_expr)
+        .bind(i64::from(run.full_refresh))
+        .bind(run.timeout_secs)
+        .bind(run.status.as_str())
+        .bind(0i64)
+        .bind(&run.worker_id)
+        .bind(&run.heartbeat_at)
+        .bind(0i64)
+        .bind(0i64)
+        .bind(0i64)
+        .bind(0i64)
+        .bind(&run.log_tail)
+        .bind(&run.error_summary)
+        .bind(&run.triggered_by)
+        .bind(&run.started_at)
+        .bind(&run.finished_at)
+        .bind(&run.created_at)
+        .execute(&mut *tx)
+        .await;
+
+        if let Err(err) = insert_res {
+            let msg = err.to_string();
+            if msg.contains("idx_dbt_runs_one_active") || msg.contains("UNIQUE constraint") {
+                return Err(ApiError::new(
+                    409,
+                    ErrorCode::DbtAlreadyRunning,
+                    "a dbt run is already queued or running for this project",
+                ));
+            }
+            return Err(db_error(err));
+        }
+
+        tx.commit().await.map_err(db_error)?;
+        Ok(run)
+    }
+
+    async fn claim_next_dbt_run(
+        &self,
+        worker_id: &str,
+        now: &str,
+    ) -> Result<Option<DbtRunRecord>, ApiError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_error)?;
+
+        let next_id: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM dbt_runs
+             WHERE status = 'queued' AND cancel_requested = 0
+             ORDER BY created_at ASC, run_seq ASC
+             LIMIT 1",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_error)?;
+
+        let Some(run_id) = next_id else {
+            tx.commit().await.map_err(db_error)?;
+            return Ok(None);
+        };
+
+        let updated = sqlx::query(
+            "UPDATE dbt_runs
+             SET status = 'running', worker_id = ?, heartbeat_at = ?, started_at = ?
+             WHERE id = ? AND status = 'queued'",
+        )
+        .bind(worker_id)
+        .bind(now)
+        .bind(now)
+        .bind(&run_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+
+        if updated.rows_affected() == 0 {
+            tx.commit().await.map_err(db_error)?;
+            return Ok(None);
+        }
+
+        let row = sqlx::query("SELECT * FROM dbt_runs WHERE id = ?")
+            .bind(&run_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let run = dbt_run_from_row(&row)?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(Some(run))
+    }
+
+    async fn heartbeat_dbt_run(
+        &self,
+        run_id: &str,
+        worker_id: &str,
+        now: &str,
+    ) -> Result<bool, ApiError> {
+        let res = sqlx::query(
+            "UPDATE dbt_runs
+             SET heartbeat_at = ?
+             WHERE id = ? AND status = 'running' AND worker_id = ?",
+        )
+        .bind(now)
+        .bind(run_id)
+        .bind(worker_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_error)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn is_dbt_run_cancel_requested(&self, run_id: &str) -> Result<bool, ApiError> {
+        let flag: Option<i64> =
+            sqlx::query_scalar("SELECT cancel_requested FROM dbt_runs WHERE id = ?")
+                .bind(run_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_error)?;
+        Ok(flag.unwrap_or(0) != 0)
+    }
+
+    async fn request_cancel_dbt_run(
+        &self,
+        run_id: &str,
+        now: &str,
+    ) -> Result<DbtRunRecord, ApiError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_error)?;
+
+        let row = sqlx::query("SELECT * FROM dbt_runs WHERE id = ?")
+            .bind(run_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let Some(row) = row else {
+            return Err(ApiError::new(404, ErrorCode::NotFound, "dbt run not found"));
+        };
+        let existing = dbt_run_from_row(&row)?;
+
+        match existing.status {
+            DbtRunStatus::Queued => {
+                sqlx::query(
+                    "UPDATE dbt_runs
+                     SET status = 'cancelled', cancel_requested = 1, finished_at = ?
+                     WHERE id = ? AND status = 'queued'",
+                )
+                .bind(now)
+                .bind(run_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
+            }
+            DbtRunStatus::Running => {
+                sqlx::query(
+                    "UPDATE dbt_runs
+                     SET cancel_requested = 1
+                     WHERE id = ? AND status = 'running'",
+                )
+                .bind(run_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
+            }
+            DbtRunStatus::Success | DbtRunStatus::Failed | DbtRunStatus::Cancelled => {
+                return Err(ApiError::new(
+                    409,
+                    ErrorCode::Conflict,
+                    format!(
+                        "dbt run '{}' is already in terminal status '{}'",
+                        run_id,
+                        existing.status.as_str()
+                    ),
+                ));
+            }
+        }
+
+        let updated_row = sqlx::query("SELECT * FROM dbt_runs WHERE id = ?")
+            .bind(run_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let updated = dbt_run_from_row(&updated_row)?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(updated)
+    }
+
+    async fn complete_dbt_run(&self, completion: &DbtRunCompletion) -> Result<(), ApiError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_error)?;
+
+        let mut models_succeeded = 0i64;
+        let mut models_failed = 0i64;
+        let mut tests_passed = 0i64;
+        let mut tests_failed = 0i64;
+        for res in &completion.node_results {
+            let status_lc = res.status.to_ascii_lowercase();
+            if res.resource_type == "test" {
+                if matches!(status_lc.as_str(), "pass" | "success" | "warn") {
+                    tests_passed += 1;
+                } else if matches!(status_lc.as_str(), "fail" | "error") {
+                    tests_failed += 1;
+                }
+            } else if matches!(status_lc.as_str(), "success" | "pass") {
+                models_succeeded += 1;
+            } else if matches!(status_lc.as_str(), "error" | "fail") {
+                models_failed += 1;
+            }
+        }
+
+        // Review Focus #5: never overwrite a cancelled run with 'success'.
+        let existing_status: Option<(String, i64)> =
+            sqlx::query_as("SELECT status, cancel_requested FROM dbt_runs WHERE id = ?")
+                .bind(&completion.run_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_error)?;
+        let final_status = match existing_status {
+            Some((ref st, cancel_req))
+                if st == "cancelled"
+                    || (cancel_req != 0 && completion.status == DbtRunStatus::Success) =>
+            {
+                DbtRunStatus::Cancelled
+            }
+            _ => completion.status,
+        };
+
+        sqlx::query(
+            "UPDATE dbt_runs
+             SET status = ?, models_succeeded = ?, models_failed = ?,
+                 tests_passed = ?, tests_failed = ?, log_tail = ?,
+                 error_summary = ?, finished_at = ?
+             WHERE id = ?",
+        )
+        .bind(final_status.as_str())
+        .bind(models_succeeded)
+        .bind(models_failed)
+        .bind(tests_passed)
+        .bind(tests_failed)
+        .bind(&completion.log_tail)
+        .bind(&completion.error_summary)
+        .bind(&completion.finished_at)
+        .bind(&completion.run_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+
+        sqlx::query("DELETE FROM dbt_run_node_results WHERE run_id = ?")
+            .bind(&completion.run_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+
+        for res in &completion.node_results {
+            sqlx::query(
+                "INSERT INTO dbt_run_node_results (
+                    run_id, unique_id, resource_type, status,
+                    execution_time_ms, rows_affected, failures, message
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&completion.run_id)
+            .bind(&res.unique_id)
+            .bind(&res.resource_type)
+            .bind(&res.status)
+            .bind(res.execution_time_ms)
+            .bind(res.rows_affected)
+            .bind(res.failures)
+            .bind(&res.message)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        }
+
+        if let Some(snapshot) = &completion.manifest_snapshot {
+            sqlx::query("DELETE FROM dbt_nodes WHERE project_id = ?")
+                .bind(&completion.project_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
+
+            for node in &snapshot.nodes {
+                let tags_json = serde_json::to_string(&node.tags).map_err(|e| {
+                    ApiError::new(
+                        500,
+                        ErrorCode::InternalError,
+                        format!("failed to serialize dbt node tags: {e}"),
+                    )
+                })?;
+                let depends_json = serde_json::to_string(&node.depends_on).map_err(|e| {
+                    ApiError::new(
+                        500,
+                        ErrorCode::InternalError,
+                        format!("failed to serialize dbt node depends_on: {e}"),
+                    )
+                })?;
+                sqlx::query(
+                    "INSERT INTO dbt_nodes (
+                        project_id, unique_id, resource_type, package_name, name,
+                        database_name, schema_name, relation_name, materialization,
+                        description, tags_json, contract_enforced, raw_sql, compiled_sql,
+                        depends_on_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&completion.project_id)
+                .bind(&node.unique_id)
+                .bind(node.resource_type.as_str())
+                .bind(&node.package_name)
+                .bind(&node.name)
+                .bind(&node.database_name)
+                .bind(&node.schema_name)
+                .bind(&node.relation_name)
+                .bind(&node.materialization)
+                .bind(&node.description)
+                .bind(&tags_json)
+                .bind(i64::from(node.contract_enforced))
+                .bind(&node.raw_sql)
+                .bind(&node.compiled_sql)
+                .bind(&depends_json)
+                .bind(&node.updated_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
+            }
+
+            for col in &snapshot.columns {
+                let accepted_json = col
+                    .accepted_values
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|e| {
+                        ApiError::new(
+                            500,
+                            ErrorCode::InternalError,
+                            format!("failed to serialize accepted_values: {e}"),
+                        )
+                    })?;
+                sqlx::query(
+                    "INSERT INTO dbt_node_columns (
+                        project_id, unique_id, column_name, ordinal, data_type,
+                        description, not_null, is_unique, accepted_values_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&completion.project_id)
+                .bind(&col.unique_id)
+                .bind(&col.column_name)
+                .bind(col.ordinal)
+                .bind(&col.data_type)
+                .bind(&col.description)
+                .bind(i64::from(col.not_null))
+                .bind(i64::from(col.is_unique))
+                .bind(&accepted_json)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
+            }
+
+            sqlx::query(
+                "UPDATE dbt_projects
+                 SET last_manifest_hash = ?, last_manifest_at = ?, updated_at = ?
+                 WHERE id = ?",
+            )
+            .bind(&snapshot.manifest_hash)
+            .bind(&snapshot.updated_at)
+            .bind(&snapshot.updated_at)
+            .bind(&completion.project_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        }
+
+        tx.commit().await.map_err(db_error)?;
+        Ok(())
+    }
+
+    async fn reap_stale_dbt_runs(
+        &self,
+        stale_before: &str,
+        now: &str,
+    ) -> Result<Vec<String>, ApiError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_error)?;
+
+        let stale_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM dbt_runs
+             WHERE status = 'running'
+               AND (heartbeat_at IS NULL OR heartbeat_at < ?)",
+        )
+        .bind(stale_before)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_error)?;
+
+        for id in &stale_ids {
+            sqlx::query(
+                "UPDATE dbt_runs
+                 SET status = 'failed', error_summary = 'WORKER_LOST', finished_at = ?
+                 WHERE id = ? AND status = 'running'",
+            )
+            .bind(now)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        }
+
+        tx.commit().await.map_err(db_error)?;
+        Ok(stale_ids)
     }
 }
 

@@ -778,6 +778,42 @@ pub struct DbtProjectSummary {
     pub last_run_status: Option<String>,
 }
 
+/// Request payload for `DbtRepo::enqueue_dbt_run` (`Spec 02 FR-5`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewDbtRun {
+    pub id: String,
+    pub project_id: String,
+    pub command: DbtCommand,
+    pub select_expr: Option<String>,
+    pub exclude_expr: Option<String>,
+    pub full_refresh: bool,
+    pub timeout_secs: i64,
+    pub triggered_by: String,
+    pub created_at: String,
+}
+
+/// Parsed `manifest.json` catalog snapshot persisted atomically on run completion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbtManifestSnapshot {
+    pub manifest_hash: String,
+    pub updated_at: String,
+    pub nodes: Vec<DbtNodeRecord>,
+    pub columns: Vec<DbtNodeColumnRecord>,
+}
+
+/// Terminal completion payload for `DbtRepo::complete_dbt_run` (`Spec 02 FR-9`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbtRunCompletion {
+    pub run_id: String,
+    pub project_id: String,
+    pub status: DbtRunStatus,
+    pub log_tail: String,
+    pub error_summary: Option<String>,
+    pub finished_at: String,
+    pub manifest_snapshot: Option<DbtManifestSnapshot>,
+    pub node_results: Vec<DbtRunNodeResultRecord>,
+}
+
 /// A `dbt_runs` row (`Spec 02 FR-5`, `FR-8`, `FR-9`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DbtRunRecord {
