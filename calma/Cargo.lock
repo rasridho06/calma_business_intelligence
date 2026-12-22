@@ -855,13 +855,18 @@ dependencies = [
 name = "calma-bi"
 version = "0.1.0"
 dependencies = [
+ "calma-connector",
  "calma-core",
  "calma-store",
+ "chrono",
  "hex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "sqlparser",
+ "tempfile",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

@@ -18,7 +18,7 @@ use arrow::ipc::reader::StreamReader;
 use async_trait::async_trait;
 use calma_core::QueryCaps;
 use calma_store::ConnectorRecord;
-use chrono::Utc;
+use chrono::{Timelike, Utc};
 use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::redirect::Policy;
 use serde::Deserialize;
@@ -27,7 +27,7 @@ use uuid::Uuid;
 use crate::allowlist::ensure_host_allowed;
 use crate::arrow_util::{append_batch_rows, schema_to_columns};
 use crate::engine::{
-    ConnectorEngine, DiscoveredColumn, DiscoveredTable, EngineContext, QueryOutcome,
+    ConnectorEngine, DiscoveredColumn, DiscoveredTable, EngineContext, QueryOutcome, QueryParam,
 };
 use crate::error::{EngineError, EngineResult};
 use crate::postgres::validate_host;
@@ -104,10 +104,43 @@ pub fn build_base_url(connector: &ConnectorRecord) -> EngineResult<(String, u16,
     Ok((host, port, url))
 }
 
-/// Build the guarded execution request specification for ClickHouse.
-pub fn build_execute_request_spec(
+/// Format a [`QueryParam`] for ClickHouse HTTP `param_calma_pN` query parameters.
+pub fn format_clickhouse_param(param: &QueryParam) -> String {
+    match param {
+        QueryParam::Text(v) => v.clone(),
+        QueryParam::Int64(v) => v.to_string(),
+        QueryParam::Float64(v) => v.to_string(),
+        QueryParam::Bool(v) => {
+            if *v {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
+        QueryParam::Date(v) => v.format("%Y-%m-%d").to_string(),
+        QueryParam::Timestamp(v) => {
+            if v.nanosecond() == 0 {
+                v.format("%Y-%m-%d %H:%M:%S").to_string()
+            } else {
+                v.format("%Y-%m-%d %H:%M:%S%.6f").to_string()
+            }
+        }
+        QueryParam::Timestamptz(v) => {
+            if v.timestamp_subsec_nanos() == 0 {
+                v.format("%Y-%m-%d %H:%M:%S").to_string()
+            } else {
+                v.format("%Y-%m-%d %H:%M:%S%.6f").to_string()
+            }
+        }
+        QueryParam::Uuid(v) => v.to_string(),
+    }
+}
+
+/// Build the guarded parameterized execution request specification for ClickHouse.
+pub fn build_execute_parameterized_request_spec(
     connector: &ConnectorRecord,
     sql: &str,
+    params: &[QueryParam],
     caps: &QueryCaps,
 ) -> EngineResult<ClickHouseRequestSpec> {
     let (host, port, url) = build_base_url(connector)?;
@@ -122,7 +155,7 @@ pub fn build_execute_request_spec(
     let max_execution_time = caps.timeout_ms.div_ceil(1000).max(1);
     let max_result_rows = caps.max_rows.saturating_add(1);
 
-    let query_params = vec![
+    let mut query_params = vec![
         ("database".to_string(), database),
         ("readonly".to_string(), "2".to_string()),
         (
@@ -133,6 +166,12 @@ pub fn build_execute_request_spec(
         ("result_overflow_mode".to_string(), "break".to_string()),
         ("max_result_bytes".to_string(), caps.max_bytes.to_string()),
     ];
+    for (idx, param) in params.iter().enumerate() {
+        query_params.push((
+            format!("param_calma_p{idx}"),
+            format_clickhouse_param(param),
+        ));
+    }
 
     let trimmed = sql.trim().trim_end_matches(';').trim();
     let body = format!("{trimmed}\nFORMAT ArrowStream");
@@ -152,6 +191,15 @@ pub fn build_execute_request_spec(
         host,
         port,
     })
+}
+
+/// Build the guarded execution request specification for ClickHouse.
+pub fn build_execute_request_spec(
+    connector: &ConnectorRecord,
+    sql: &str,
+    caps: &QueryCaps,
+) -> EngineResult<ClickHouseRequestSpec> {
+    build_execute_parameterized_request_spec(connector, sql, &[], caps)
 }
 
 /// Build HTTP headers carrying credentials — never placed in the URL (`NFR-1`).
@@ -499,15 +547,16 @@ impl ConnectorEngine for ClickHouseEngine {
         }
     }
 
-    async fn execute(
+    async fn execute_parameterized(
         &self,
         ctx: &EngineContext<'_>,
         sql: &str,
+        params: &[QueryParam],
         caps: &QueryCaps,
     ) -> EngineResult<QueryOutcome> {
         let secret = ctx.secret.expose();
         let started = Instant::now();
-        let spec = build_execute_request_spec(ctx.connector, sql, caps)?;
+        let spec = build_execute_parameterized_request_spec(ctx.connector, sql, params, caps)?;
 
         // Enforce allowlist immediately before opening the socket (`FR-6`, `EC-13`).
         ensure_host_allowed(ctx.allowlist, &spec.host, Some(spec.port)).await?;
@@ -684,5 +733,45 @@ mod tests {
             "hunter2",
         );
         assert!(matches!(ro_err, EngineError::Upstream(_)));
+    }
+
+    #[test]
+    fn parameterized_request_spec_emits_param_calma_p_without_url_secrets() {
+        use chrono::NaiveDate;
+
+        use crate::engine::QueryParam;
+
+        let connector = sample_connector(false);
+        let caps = QueryCaps::new(15_000, 100, 1_048_576);
+        let params = vec![
+            QueryParam::Text("APAC' OR 1=1 --".to_string()),
+            QueryParam::Int64(42),
+            QueryParam::Bool(true),
+            QueryParam::Date(NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()),
+        ];
+
+        let spec = build_execute_parameterized_request_spec(
+            &connector,
+            "SELECT count() FROM events WHERE region = {calma_p0:String} AND qty >= {calma_p1:Int64}",
+            &params,
+            &caps,
+        )
+        .expect("parameterized spec");
+
+        assert!(!spec.url.contains("calma_ro"));
+        assert!(!spec.url.contains("APAC"));
+        assert!(spec.query_params.contains(&("readonly".into(), "2".into())));
+        assert!(spec
+            .query_params
+            .contains(&("param_calma_p0".into(), "APAC' OR 1=1 --".into())));
+        assert!(spec
+            .query_params
+            .contains(&("param_calma_p1".into(), "42".into())));
+        assert!(spec
+            .query_params
+            .contains(&("param_calma_p2".into(), "true".into())));
+        assert!(spec
+            .query_params
+            .contains(&("param_calma_p3".into(), "2026-12-01".into())));
     }
 }

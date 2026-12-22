@@ -27,7 +27,9 @@ pub mod sqlguard;
 
 pub use allowlist::{ensure_host_allowed, every_address_allowed};
 pub use clickhouse::ClickHouseEngine;
-pub use engine::{ConnectorEngine, DiscoveredColumn, DiscoveredTable, EngineContext, QueryOutcome};
+pub use engine::{
+    ConnectorEngine, DiscoveredColumn, DiscoveredTable, EngineContext, QueryOutcome, QueryParam,
+};
 pub use error::{EngineError, EngineResult};
 pub use local_file::{
     detect_upload_format, materialize_uploaded_file, validate_table_name, IngestError,

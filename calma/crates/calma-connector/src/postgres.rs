@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use crate::allowlist::ensure_host_allowed;
 use crate::engine::{
-    ConnectorEngine, DiscoveredColumn, DiscoveredTable, EngineContext, QueryOutcome,
+    ConnectorEngine, DiscoveredColumn, DiscoveredTable, EngineContext, QueryOutcome, QueryParam,
 };
 use crate::error::{EngineError, EngineResult};
 use crate::redact::sanitize_error_with_secret;
@@ -438,6 +438,23 @@ pub fn serialized_row_bytes(row: &[Value]) -> u64 {
         .unwrap_or(0)
 }
 
+/// Bind one typed [`QueryParam`] onto a PostgreSQL `sqlx` query (`$1..$N`).
+fn bind_pg_param<'q>(
+    query: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
+    param: &'q QueryParam,
+) -> sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments> {
+    match param {
+        QueryParam::Text(v) => query.bind(v.as_str()),
+        QueryParam::Int64(v) => query.bind(*v),
+        QueryParam::Float64(v) => query.bind(*v),
+        QueryParam::Bool(v) => query.bind(*v),
+        QueryParam::Date(v) => query.bind(*v),
+        QueryParam::Timestamp(v) => query.bind(*v),
+        QueryParam::Timestamptz(v) => query.bind(*v),
+        QueryParam::Uuid(v) => query.bind(*v),
+    }
+}
+
 #[async_trait]
 impl ConnectorEngine for PostgresEngine {
     fn connector_type(&self) -> &'static str {
@@ -580,10 +597,11 @@ impl ConnectorEngine for PostgresEngine {
         }
     }
 
-    async fn execute(
+    async fn execute_parameterized(
         &self,
         ctx: &EngineContext<'_>,
         sql: &str,
+        params: &[QueryParam],
         caps: &QueryCaps,
     ) -> EngineResult<QueryOutcome> {
         let secret = ctx.secret.expose();
@@ -628,9 +646,11 @@ impl ConnectorEngine for PostgresEngine {
             let mut total_bytes: u64 = 0;
 
             {
-                let mut stream = sqlx::query(AssertSqlSafe(sql.to_string()))
-                    .persistent(false)
-                    .fetch(&mut conn);
+                let mut query = sqlx::query(AssertSqlSafe(sql)).persistent(false);
+                for param in params {
+                    query = bind_pg_param(query, param);
+                }
+                let mut stream = query.fetch(&mut conn);
 
                 while let Some(row) = stream
                     .try_next()

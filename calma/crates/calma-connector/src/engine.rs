@@ -7,8 +7,24 @@
 use async_trait::async_trait;
 use calma_core::{HostAllowlist, QueryCaps, SecretString};
 use calma_store::ConnectorRecord;
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use uuid::Uuid;
 
 use crate::error::EngineResult;
+
+/// A typed runtime query parameter bound safely at the engine wire/execution
+/// layer (`FR-14`, `AC-10`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum QueryParam {
+    Text(String),
+    Int64(i64),
+    Float64(f64),
+    Bool(bool),
+    Date(NaiveDate),
+    Timestamp(NaiveDateTime),
+    Timestamptz(DateTime<Utc>),
+    Uuid(Uuid),
+}
 
 /// The context of one engine call.
 ///
@@ -77,17 +93,32 @@ pub trait ConnectorEngine: Send + Sync {
     /// schemas, tables and columns of the source system (`FR-7`).
     async fn discover(&self, ctx: &EngineContext<'_>) -> EngineResult<Vec<DiscoveredTable>>;
 
-    /// Execute a read-only statement and return its rows.
+    /// Execute a read-only statement with typed bound parameters and return
+    /// its rows (`FR-10a.3`, `FR-14`, `AC-10`).
     ///
     /// The statement was already checked by the SQL guard; the engine still
-    /// enforces the read-only mode of the source system itself
-    /// (`FR-10a.3`).
+    /// enforces the read-only mode of the source system itself.
+    async fn execute_parameterized(
+        &self,
+        ctx: &EngineContext<'_>,
+        sql: &str,
+        params: &[QueryParam],
+        caps: &QueryCaps,
+    ) -> EngineResult<QueryOutcome>;
+
+    /// Execute a read-only statement without bound parameters and return its
+    /// rows.
+    ///
+    /// Delegates to [`Self::execute_parameterized`] with an empty parameter
+    /// slice so drivers never duplicate execution logic.
     async fn execute(
         &self,
         ctx: &EngineContext<'_>,
         sql: &str,
         caps: &QueryCaps,
-    ) -> EngineResult<QueryOutcome>;
+    ) -> EngineResult<QueryOutcome> {
+        self.execute_parameterized(ctx, sql, &[], caps).await
+    }
 }
 
 /// The table of a source system, as the engine discovered it.

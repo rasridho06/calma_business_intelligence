@@ -7,12 +7,16 @@
 //! - Candidate-tree reference integrity (`EC-7`) and `ReplacingMergeTree` warnings (`FR-11`) (`integrity`)
 
 pub mod canonical;
+pub mod compiler;
 pub mod diff_blame;
 pub mod error;
 pub mod integrity;
 pub mod models;
 
 pub use canonical::{canonicalize_asset, sha256_hex, to_jcs_string};
+pub use compiler::{
+    compile_chart_query, validate_asset_sql_at_commit, CompiledChartQuery, RuntimeFilterInput,
+};
 pub use diff_blame::{
     compute_field_blame, compute_structural_diff, plan_rollback_mutations, AssetDiffEntry,
     AssetTarget, BlameField, DiffChangeKind, FieldDiff, PlannedRollbackChange,

@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use calma_core::QueryCaps;
-use chrono::Utc;
+use chrono::{Datelike, Utc};
+use datafusion::common::ScalarValue;
 use datafusion::prelude::{
     CsvReadOptions, ParquetReadOptions, SQLOptions, SessionConfig, SessionContext,
 };
@@ -23,7 +24,7 @@ use parquet::arrow::ArrowWriter;
 
 use crate::arrow_util::{append_batch_rows, schema_to_columns};
 use crate::engine::{
-    ConnectorEngine, DiscoveredColumn, DiscoveredTable, EngineContext, QueryOutcome,
+    ConnectorEngine, DiscoveredColumn, DiscoveredTable, EngineContext, QueryOutcome, QueryParam,
 };
 use crate::error::{EngineError, EngineResult};
 
@@ -277,6 +278,27 @@ fn inspect_parquet_file(path: &Path) -> EngineResult<(Vec<DiscoveredColumn>, i64
     Ok((columns, row_count))
 }
 
+/// Days from CE year 1 to the Unix epoch (1970-01-01).
+const UNIX_EPOCH_CE_DAYS: i32 = 719_163;
+
+/// Convert a [`QueryParam`] to a DataFusion [`ScalarValue`] for `$1..$N` binding.
+fn param_to_scalar(param: &QueryParam) -> ScalarValue {
+    match param {
+        QueryParam::Text(v) => ScalarValue::Utf8(Some(v.clone())),
+        QueryParam::Int64(v) => ScalarValue::Int64(Some(*v)),
+        QueryParam::Float64(v) => ScalarValue::Float64(Some(*v)),
+        QueryParam::Bool(v) => ScalarValue::Boolean(Some(*v)),
+        QueryParam::Date(v) => ScalarValue::Date32(Some(v.num_days_from_ce() - UNIX_EPOCH_CE_DAYS)),
+        QueryParam::Timestamp(v) => {
+            ScalarValue::TimestampMicrosecond(Some(v.and_utc().timestamp_micros()), None)
+        }
+        QueryParam::Timestamptz(v) => {
+            ScalarValue::TimestampMicrosecond(Some(v.timestamp_micros()), Some("UTC".into()))
+        }
+        QueryParam::Uuid(v) => ScalarValue::Utf8(Some(v.to_string())),
+    }
+}
+
 #[async_trait]
 impl ConnectorEngine for LocalFileEngine {
     fn connector_type(&self) -> &'static str {
@@ -318,10 +340,11 @@ impl ConnectorEngine for LocalFileEngine {
         Ok(discovered)
     }
 
-    async fn execute(
+    async fn execute_parameterized(
         &self,
         ctx: &EngineContext<'_>,
         sql: &str,
+        params: &[QueryParam],
         caps: &QueryCaps,
     ) -> EngineResult<QueryOutcome> {
         let started = Instant::now();
@@ -358,10 +381,17 @@ impl ConnectorEngine for LocalFileEngine {
 
         let timeout = Duration::from_millis(caps.timeout_ms.max(1));
         let exec_future = async {
-            let df = session
+            let mut df = session
                 .sql_with_options(sql, sql_options)
                 .await
                 .map_err(|e| EngineError::Upstream(format!("DataFusion query error: {e}")))?;
+
+            if !params.is_empty() {
+                let scalars: Vec<ScalarValue> = params.iter().map(param_to_scalar).collect();
+                df = df.with_param_values(scalars).map_err(|e| {
+                    EngineError::Upstream(format!("DataFusion parameter binding error: {e}"))
+                })?;
+            }
 
             let mut stream = df
                 .execute_stream()
@@ -533,5 +563,77 @@ mod tests {
             matches!(err, IngestError::InvalidFile(ref msg) if msg.contains("line 3")),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn execute_parameterized_binds_text_int64_and_date_against_parquet() {
+        use chrono::NaiveDate;
+
+        use crate::engine::QueryParam;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let csv_path = dir.path().join("orders.csv");
+        {
+            let mut f = File::create(&csv_path).expect("create csv");
+            writeln!(f, "id,region,amount,order_date").unwrap();
+            writeln!(f, "1,APAC,100,2026-11-15").unwrap();
+            writeln!(f, "2,APAC,250,2026-12-01").unwrap();
+            writeln!(f, "3,EMEA,400,2026-12-10").unwrap();
+            writeln!(f, "4,APAC,50,2026-12-20").unwrap();
+        }
+
+        let table = materialize_uploaded_file(
+            &csv_path,
+            UploadFormat::Csv,
+            &dir.path().join("parquet"),
+            "conn-local-1",
+            "tbl-param",
+            "orders",
+        )
+        .await
+        .expect("materialize");
+
+        let connector = local_connector();
+        let tables = vec![table];
+        let ctx = EngineContext::new(&connector, SecretString::new(String::new()), None)
+            .with_tables(&tables);
+        let engine = LocalFileEngine::new();
+        let caps = QueryCaps::new(10_000, 100, 1_048_576);
+
+        let params = vec![
+            QueryParam::Text("APAC".to_string()),
+            QueryParam::Int64(100),
+            QueryParam::Date(NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()),
+        ];
+        let outcome = engine
+            .execute_parameterized(
+                &ctx,
+                "SELECT id, region, amount FROM orders \
+                 WHERE region = $1 AND amount >= $2 AND order_date >= $3 \
+                 ORDER BY id",
+                &params,
+                &caps,
+            )
+            .await
+            .expect("parameterized query");
+
+        assert_eq!(outcome.row_count, 1);
+        assert_eq!(
+            outcome.rows[0],
+            vec![Value::from(2), Value::from("APAC"), Value::from(250)]
+        );
+
+        // Injection literal stays a bound text value and matches 0 rows.
+        let injection = vec![QueryParam::Text("APAC' OR 1=1 --".to_string())];
+        let forged = engine
+            .execute_parameterized(
+                &ctx,
+                "SELECT id FROM orders WHERE region = $1",
+                &injection,
+                &caps,
+            )
+            .await
+            .expect("injection literal stays bound");
+        assert_eq!(forged.row_count, 0);
     }
 }

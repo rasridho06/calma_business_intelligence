@@ -92,10 +92,11 @@ mod tests {
             Ok(Vec::new())
         }
 
-        async fn execute(
+        async fn execute_parameterized(
             &self,
             _ctx: &crate::engine::EngineContext<'_>,
             _sql: &str,
+            _params: &[crate::engine::QueryParam],
             _caps: &calma_core::QueryCaps,
         ) -> crate::error::EngineResult<crate::engine::QueryOutcome> {
             Ok(crate::engine::QueryOutcome::default())
