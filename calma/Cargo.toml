@@ -8,6 +8,7 @@ members = [
   "crates/calma-cli",
   "crates/calma-connector",
   "crates/calma-sync",
+  "crates/calma-bi",
 ]
 
 [workspace.package]

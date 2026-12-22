@@ -1,0 +1,16 @@
+[package]
+name = "calma-bi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Calma BI & VCS domain crate: asset models, RFC 8785 canonical JSON, structural diff, field blame, and reference integrity (Calma Spec 01, Milestone M4)."
+
+[dependencies]
+calma-core = { workspace = true }
+calma-store = { workspace = true }
+
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+sqlparser = { workspace = true }
