@@ -1145,3 +1145,320 @@ async fn review_fixes_acl_csrf_active_bundle_lock_and_ec09_ec11_api_coverage() {
         .await;
     assert_eq!(del.status, StatusCode::NO_CONTENT);
 }
+
+#[tokio::test]
+async fn ac_01_ac_05_and_ec_07_runtime_probe_run_queue_selector_and_cancel_api() {
+    // Part A — AC-1: Core platform operates without Python; runtime probe reports unavailable;
+    // artifact import succeeds; POST /runs returns 503 DBT_RUNTIME_UNAVAILABLE.
+    let app_offline = TestApp::with_env(&[
+        ("CALMA_DBT_OFFLINE", "true".to_string()),
+        ("CALMA_PYTHON", "/nonexistent/calma-no-python".to_string()),
+    ])
+    .await;
+    let (admin, editor, _bob, viewer) = app_offline.bootstrap_and_users().await;
+
+    assert_eq!(
+        app_offline
+            .json_req("GET", "/api/v1/health", None, None)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        app_offline
+            .json_req("GET", "/api/v1/workspace", Some(&editor), None)
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    // Viewer forbidden on GET /api/v1/dbt/runtime (FR-16)
+    assert_eq!(
+        app_offline
+            .json_req("GET", "/api/v1/dbt/runtime", Some(&viewer), None)
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+
+    let rt = app_offline
+        .json_req("GET", "/api/v1/dbt/runtime", Some(&editor), None)
+        .await;
+    assert_eq!(rt.status, StatusCode::OK);
+    let rt_json = rt.json();
+    assert_eq!(rt_json["available"], false);
+    assert_eq!(rt_json["mode"], "unavailable");
+    assert_eq!(rt_json["offlineMode"], true);
+
+    let pg = app_offline
+        .json_req(
+            "POST",
+            "/api/v1/connectors",
+            Some(&admin),
+            Some(json!({
+                "name": "pg-offline",
+                "type": "postgres",
+                "host": "127.0.0.1",
+                "port": 5432,
+                "database": "analytics",
+                "username": "postgres",
+                "password": "pw"
+            })),
+        )
+        .await;
+    let pg_id = pg.json()["id"].as_str().unwrap().to_string();
+
+    let proj = app_offline
+        .json_req(
+            "POST",
+            "/api/v1/dbt-projects",
+            Some(&editor),
+            Some(json!({
+                "name": "OfflineProj",
+                "sourceMode": "managed_bundle",
+                "targetConnectorId": pg_id,
+                "targetSchema": "analytics"
+            })),
+        )
+        .await;
+    assert_eq!(proj.status, StatusCode::CREATED);
+    let proj_id = proj.json()["id"].as_str().unwrap().to_string();
+
+    // Upload minimal bundle
+    let bundle = build_zip(&[
+        (
+            "dbt_project.yml",
+            b"name: 'offline_shop'\nprofile: 'offline_shop'\n",
+        ),
+        ("models/m1.sql", b"select 1 as id\n"),
+    ]);
+    let up = app_offline
+        .multipart_req(
+            &format!("/api/v1/dbt-projects/{proj_id}/bundle"),
+            &editor,
+            &[("file", Some("shop.zip"), &bundle)],
+        )
+        .await;
+    assert_eq!(up.status, StatusCode::OK);
+
+    // POST /runs fails with 503 DBT_RUNTIME_UNAVAILABLE when Python absent
+    let run_503 = app_offline
+        .json_req(
+            "POST",
+            &format!("/api/v1/dbt-projects/{proj_id}/runs"),
+            Some(&editor),
+            Some(json!({ "command": "build" })),
+        )
+        .await;
+    assert_eq!(run_503.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(run_503.json()["error"]["code"], "DBT_RUNTIME_UNAVAILABLE");
+
+    // Part B — AC-5 & EC-7: Use a tiny fixture python probe script reporting available runtime
+    // (no subprocess execution happens here — we test HTTP queue, selector validation, 409 lock,
+    // cancel, list, detail, viewer 403, and CSRF).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fake_py_dir = TempDir::new().unwrap();
+        let fake_py = fake_py_dir.path().join("fake_python");
+        std::fs::write(
+            &fake_py,
+            "#!/bin/sh\necho '{\"python_version\":\"3.12.0\",\"dbt_core_version\":\"1.11.6\",\"adapters\":[\"postgres\",\"clickhouse\"]}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let app = TestApp::with_env(&[("CALMA_PYTHON", fake_py.display().to_string())]).await;
+        let (admin2, ed2, _bob2, vw2) = app.bootstrap_and_users().await;
+
+        let rt2 = app
+            .json_req("GET", "/api/v1/dbt/runtime", Some(&ed2), None)
+            .await;
+        assert_eq!(rt2.status, StatusCode::OK);
+        assert_eq!(rt2.json()["available"], true);
+        assert_eq!(rt2.json()["mode"], "preprovisioned_python");
+
+        let pg2 = app
+            .json_req(
+                "POST",
+                "/api/v1/connectors",
+                Some(&admin2),
+                Some(json!({
+                    "name": "pg-queue",
+                    "type": "postgres",
+                    "host": "127.0.0.1",
+                    "port": 5432,
+                    "database": "analytics",
+                    "username": "postgres",
+                    "password": "pw"
+                })),
+            )
+            .await;
+        let pg2_id = pg2.json()["id"].as_str().unwrap().to_string();
+        let p2 = app
+            .json_req(
+                "POST",
+                "/api/v1/dbt-projects",
+                Some(&ed2),
+                Some(json!({
+                    "name": "QueueProj",
+                    "sourceMode": "managed_bundle",
+                    "targetConnectorId": pg2_id,
+                    "targetSchema": "analytics"
+                })),
+            )
+            .await;
+        let p2_id = p2.json()["id"].as_str().unwrap().to_string();
+        let up2 = app
+            .multipart_req(
+                &format!("/api/v1/dbt-projects/{p2_id}/bundle"),
+                &ed2,
+                &[("file", Some("shop.zip"), &bundle)],
+            )
+            .await;
+        assert_eq!(up2.status, StatusCode::OK);
+
+        // AC-5: CLI flag & shell injection selectors rejected with 400 VALIDATION_ERROR
+        for bad_sel in ["--profiles-dir=/etc", "stg_orders; rm -rf /"] {
+            let bad = app
+                .json_req(
+                    "POST",
+                    &format!("/api/v1/dbt-projects/{p2_id}/runs"),
+                    Some(&ed2),
+                    Some(json!({ "command": "run", "select": bad_sel })),
+                )
+                .await;
+            assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+            assert_eq!(bad.json()["error"]["code"], "VALIDATION_ERROR");
+        }
+
+        // artifact_import is not a valid trigger command
+        let bad_cmd = app
+            .json_req(
+                "POST",
+                &format!("/api/v1/dbt-projects/{p2_id}/runs"),
+                Some(&ed2),
+                Some(json!({ "command": "artifact_import" })),
+            )
+            .await;
+        assert_eq!(bad_cmd.status, StatusCode::BAD_REQUEST);
+
+        // Enqueue R1 -> 202 Accepted
+        let r1 = app
+            .json_req(
+                "POST",
+                &format!("/api/v1/dbt-projects/{p2_id}/runs"),
+                Some(&ed2),
+                Some(json!({ "command": "build", "select": "stg_orders", "fullRefresh": true })),
+            )
+            .await;
+        assert_eq!(r1.status, StatusCode::ACCEPTED);
+        let r1_id = r1.json()["id"].as_str().unwrap().to_string();
+        assert_eq!(r1.json()["status"], "queued");
+
+        // Second concurrent run -> 409 DBT_ALREADY_RUNNING (AC-5)
+        let r2 = app
+            .json_req(
+                "POST",
+                &format!("/api/v1/dbt-projects/{p2_id}/runs"),
+                Some(&ed2),
+                Some(json!({ "command": "test" })),
+            )
+            .await;
+        assert_eq!(r2.status, StatusCode::CONFLICT);
+        assert_eq!(r2.json()["error"]["code"], "DBT_ALREADY_RUNNING");
+
+        // List & detail endpoints
+        let list = app
+            .json_req(
+                "GET",
+                &format!("/api/v1/dbt-projects/{p2_id}/runs"),
+                Some(&ed2),
+                None,
+            )
+            .await;
+        assert_eq!(list.status, StatusCode::OK);
+        assert_eq!(list.json()["runs"].as_array().unwrap().len(), 1);
+
+        let detail = app
+            .json_req(
+                "GET",
+                &format!("/api/v1/dbt-runs/{r1_id}"),
+                Some(&ed2),
+                None,
+            )
+            .await;
+        assert_eq!(detail.status, StatusCode::OK);
+        assert_eq!(detail.json()["id"], r1_id);
+        assert!(detail.json()["nodeResults"].is_array());
+
+        // Viewer 403 on all run routes (FR-16)
+        assert_eq!(
+            app.json_req(
+                "GET",
+                &format!("/api/v1/dbt-projects/{p2_id}/runs"),
+                Some(&vw2),
+                None,
+            )
+            .await
+            .status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            app.json_req(
+                "GET",
+                &format!("/api/v1/dbt-runs/{r1_id}"),
+                Some(&vw2),
+                None
+            )
+            .await
+            .status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            app.json_req(
+                "POST",
+                &format!("/api/v1/dbt-runs/{r1_id}/cancel"),
+                Some(&vw2),
+                None,
+            )
+            .await
+            .status,
+            StatusCode::FORBIDDEN
+        );
+
+        // EC-7: Cancel queued run -> 200 status=cancelled; cancel again -> 409 CONFLICT
+        let cancel1 = app
+            .json_req(
+                "POST",
+                &format!("/api/v1/dbt-runs/{r1_id}/cancel"),
+                Some(&ed2),
+                None,
+            )
+            .await;
+        assert_eq!(cancel1.status, StatusCode::OK);
+        assert_eq!(cancel1.json()["status"], "cancelled");
+
+        let cancel2 = app
+            .json_req(
+                "POST",
+                &format!("/api/v1/dbt-runs/{r1_id}/cancel"),
+                Some(&ed2),
+                None,
+            )
+            .await;
+        assert_eq!(cancel2.status, StatusCode::CONFLICT);
+
+        // CSRF: missing Origin header on POST /runs rejected with 403
+        let req_no_origin = Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/dbt-projects/{p2_id}/runs"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::COOKIE, &ed2)
+            .body(Body::from(r#"{"command":"parse"}"#))
+            .unwrap();
+        let resp_no_origin = app.router.clone().oneshot(req_no_origin).await.unwrap();
+        assert_eq!(resp_no_origin.status(), StatusCode::FORBIDDEN);
+    }
+}

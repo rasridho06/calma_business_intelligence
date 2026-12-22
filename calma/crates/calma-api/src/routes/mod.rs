@@ -131,6 +131,7 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/v1/commits/diff", get(vcs::diff_commits))
         .route("/v1/blame", get(vcs::blame_asset))
         .route("/v1/commits/{id}/rollback", post(vcs::rollback_commit))
+        .route("/v1/dbt/runtime", get(dbt::get_dbt_runtime))
         .route(
             "/v1/dbt-projects",
             get(dbt::list_dbt_projects).post(dbt::create_dbt_project),
@@ -150,6 +151,12 @@ pub fn build_api_router(state: AppState) -> Router {
             post(dbt::import_dbt_artifacts).layer(DefaultBodyLimit::disable()),
         )
         .route("/v1/dbt-projects/{id}/nodes", get(dbt::list_dbt_nodes))
+        .route(
+            "/v1/dbt-projects/{id}/runs",
+            get(dbt::list_dbt_runs).post(dbt::trigger_dbt_run),
+        )
+        .route("/v1/dbt-runs/{run_id}", get(dbt::get_dbt_run))
+        .route("/v1/dbt-runs/{run_id}/cancel", post(dbt::cancel_dbt_run))
         .route("/v1/contracts/check", post(contracts::run_contract_check))
         .route("/v1/contracts/checks", get(contracts::list_contract_checks))
         .route_layer(axum::middleware::from_fn_with_state(

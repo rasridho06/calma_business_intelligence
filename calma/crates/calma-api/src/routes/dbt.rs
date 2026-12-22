@@ -1,18 +1,20 @@
 //! `dbt` project registry, safe bundle upload, artifact import & node catalog
 //! routes (`Spec 02 M1`: `FR-1`, `FR-2`, `FR-7`, `FR-8`, `EC-3`, `AC-2`, `AC-6`).
 
-use axum::extract::{Multipart, Path, State};
+use axum::extract::{Multipart, Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use calma_connector::decrypt_secret;
 use calma_core::{ApiError, ErrorCode};
 use calma_dbt::{
-    extract_dbt_bundle, parse_manifest_json, parse_run_results_json, validate_local_project_dir,
-    ValidatedLocalProject, MAX_ARTIFACT_BYTES,
+    extract_dbt_bundle, parse_manifest_json, parse_run_results_json, probe_dbt_runtime,
+    runtime_cannot_be_provisioned, validate_dbt_selector, validate_local_project_dir,
+    DbtRuntimeStatus, ValidatedLocalProject, MAX_ARTIFACT_BYTES,
 };
 use calma_store::{
-    ConnectorRepo, DbtNodeColumnRecord, DbtNodeRecord, DbtProjectRecord, DbtProjectSummary,
-    DbtRepo, DbtRunNodeResultRecord, DbtRunRecord, DbtSourceMode, UserRole,
+    ConnectorRepo, DbtCommand, DbtNodeColumnRecord, DbtNodeRecord, DbtProjectRecord,
+    DbtProjectSummary, DbtRepo, DbtRunNodeResultRecord, DbtRunRecord, DbtRunStatus, DbtSourceMode,
+    NewDbtRun, UserRole,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -898,4 +900,311 @@ pub async fn list_dbt_nodes(
         .map(|(n, c, r)| build_node_dto(n, c, r))
         .collect();
     Ok(Json(serde_json::json!({ "nodes": nodes })))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriggerDbtRunRequest {
+    pub command: DbtCommand,
+    pub select: Option<String>,
+    pub exclude: Option<String>,
+    pub full_refresh: Option<bool>,
+    pub timeout_secs: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriggerDbtRunQuery {
+    pub wait: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListDbtRunsQuery {
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbtRunNodeResultDto {
+    pub unique_id: String,
+    pub resource_type: String,
+    pub status: String,
+    pub execution_time_ms: i64,
+    pub rows_affected: Option<i64>,
+    pub failures: Option<i64>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbtRunDetailDto {
+    pub id: String,
+    pub project_id: String,
+    pub run_seq: i64,
+    pub command: String,
+    pub select_expr: Option<String>,
+    pub exclude_expr: Option<String>,
+    pub full_refresh: bool,
+    pub status: String,
+    pub models_succeeded: i64,
+    pub models_failed: i64,
+    pub tests_passed: i64,
+    pub tests_failed: i64,
+    pub log_tail: String,
+    pub error_summary: Option<String>,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub created_at: String,
+    pub node_results: Vec<DbtRunNodeResultDto>,
+}
+
+/// `GET /api/v1/dbt/runtime` (`Spec 02 FR-3`, `AC-1`, `FR-16`)
+pub async fn get_dbt_runtime(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> ApiResult<Json<DbtRuntimeStatus>> {
+    require_role(auth.user.role, &[UserRole::Admin, UserRole::Editor])?;
+    let cfg = state.config().clone();
+    let status = tokio::task::spawn_blocking(move || probe_dbt_runtime(&cfg))
+        .await
+        .map_err(|e| {
+            ApiFailure::from(ApiError::new(
+                500,
+                ErrorCode::InternalError,
+                format!("dbt runtime probe task failed: {e}"),
+            ))
+        })?;
+    Ok(Json(status))
+}
+
+/// `POST /api/v1/dbt-projects/{id}/runs` (`Spec 02 FR-5`, `AC-1`, `AC-5`)
+pub async fn trigger_dbt_run(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Query(query): Query<TriggerDbtRunQuery>,
+    body: ValidJson<TriggerDbtRunRequest>,
+) -> ApiResult<(StatusCode, Json<DbtRunSummaryDto>)> {
+    require_role(auth.user.role, &[UserRole::Admin, UserRole::Editor])?;
+    let req = body.0;
+
+    if req.command == DbtCommand::ArtifactImport {
+        return Err(validation(
+            "command 'artifact_import' is not valid for /runs; use POST /artifacts instead",
+        ));
+    }
+    let select_expr = validate_dbt_selector(req.select.as_deref(), "select")
+        .map_err(|e| ApiFailure::from(e.into_api_error()))?;
+    let exclude_expr = validate_dbt_selector(req.exclude.as_deref(), "exclude")
+        .map_err(|e| ApiFailure::from(e.into_api_error()))?;
+
+    let project = state
+        .store()
+        .get_dbt_project(&id)
+        .await
+        .map_err(ApiFailure::from)?
+        .ok_or_else(|| {
+            ApiFailure::from(ApiError::new(
+                404,
+                ErrorCode::NotFound,
+                "dbt project not found",
+            ))
+        })?;
+
+    if project.source_mode == DbtSourceMode::ManagedBundle && project.bundle_hash.is_none() {
+        return Err(validation(
+            "upload a dbt project bundle before triggering a run",
+        ));
+    }
+
+    let timeout_secs = req.timeout_secs.unwrap_or(project.timeout_secs);
+    if !(1..=3600).contains(&timeout_secs) {
+        return Err(validation("timeoutSecs must be between 1 and 3600"));
+    }
+
+    let cfg = state.config().clone();
+    let cfg_check = cfg.clone();
+    let probe = tokio::task::spawn_blocking(move || probe_dbt_runtime(&cfg))
+        .await
+        .map_err(|e| {
+            ApiFailure::from(ApiError::new(
+                500,
+                ErrorCode::InternalError,
+                format!("dbt runtime probe task failed: {e}"),
+            ))
+        })?;
+    if runtime_cannot_be_provisioned(&cfg_check, &probe) {
+        let msg = probe
+            .last_error
+            .unwrap_or_else(|| "dbt Python runtime is unavailable".to_string());
+        return Err(ApiFailure::from(ApiError::new(
+            503,
+            ErrorCode::DbtRuntimeUnavailable,
+            msg,
+        )));
+    }
+
+    let full_refresh = req.full_refresh.unwrap_or(false)
+        && matches!(req.command, DbtCommand::Run | DbtCommand::Build);
+
+    let run = state
+        .store()
+        .enqueue_dbt_run(&NewDbtRun {
+            id: Uuid::new_v4().to_string(),
+            project_id: id.clone(),
+            command: req.command,
+            select_expr,
+            exclude_expr,
+            full_refresh,
+            timeout_secs,
+            triggered_by: auth.user.id.clone(),
+            created_at: now_rfc3339(),
+        })
+        .await
+        .map_err(ApiFailure::from)?;
+
+    crate::routes::auth::insert_audit(
+        &state,
+        Some(&auth.user.id),
+        "dbt_run.enqueue",
+        "dbt_run",
+        Some(&run.id),
+        Some(serde_json::json!({
+            "projectId": id,
+            "command": run.command.as_str(),
+            "runSeq": run.run_seq,
+        })),
+    )
+    .await?;
+
+    if query.wait == Some(true) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        while tokio::time::Instant::now() < deadline {
+            if let Some((latest, _)) = state
+                .store()
+                .get_dbt_run(&run.id)
+                .await
+                .map_err(ApiFailure::from)?
+            {
+                if matches!(
+                    latest.status,
+                    DbtRunStatus::Success | DbtRunStatus::Failed | DbtRunStatus::Cancelled
+                ) {
+                    return Ok((StatusCode::OK, Json(DbtRunSummaryDto::from(&latest))));
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    Ok((StatusCode::ACCEPTED, Json(DbtRunSummaryDto::from(&run))))
+}
+
+/// `GET /api/v1/dbt-projects/{id}/runs`
+pub async fn list_dbt_runs(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Query(query): Query<ListDbtRunsQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_role(auth.user.role, &[UserRole::Admin, UserRole::Editor])?;
+    if state
+        .store()
+        .get_dbt_project(&id)
+        .await
+        .map_err(ApiFailure::from)?
+        .is_none()
+    {
+        return Err(ApiFailure::from(ApiError::new(
+            404,
+            ErrorCode::NotFound,
+            "dbt project not found",
+        )));
+    }
+    let limit = query.limit.unwrap_or(20).clamp(1, 200);
+    let runs = state
+        .store()
+        .list_dbt_runs(&id, limit)
+        .await
+        .map_err(ApiFailure::from)?;
+    let dtos: Vec<DbtRunSummaryDto> = runs.iter().map(DbtRunSummaryDto::from).collect();
+    Ok(Json(serde_json::json!({ "runs": dtos })))
+}
+
+/// `GET /api/v1/dbt-runs/{run_id}`
+pub async fn get_dbt_run(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(run_id): Path<String>,
+) -> ApiResult<Json<DbtRunDetailDto>> {
+    require_role(auth.user.role, &[UserRole::Admin, UserRole::Editor])?;
+    let (run, node_results) = state
+        .store()
+        .get_dbt_run(&run_id)
+        .await
+        .map_err(ApiFailure::from)?
+        .ok_or_else(|| {
+            ApiFailure::from(ApiError::new(404, ErrorCode::NotFound, "dbt run not found"))
+        })?;
+    Ok(Json(DbtRunDetailDto {
+        id: run.id,
+        project_id: run.project_id,
+        run_seq: run.run_seq,
+        command: run.command.as_str().to_string(),
+        select_expr: run.select_expr,
+        exclude_expr: run.exclude_expr,
+        full_refresh: run.full_refresh,
+        status: run.status.as_str().to_string(),
+        models_succeeded: run.models_succeeded,
+        models_failed: run.models_failed,
+        tests_passed: run.tests_passed,
+        tests_failed: run.tests_failed,
+        log_tail: run.log_tail,
+        error_summary: run.error_summary,
+        started_at: run.started_at,
+        finished_at: run.finished_at,
+        created_at: run.created_at,
+        node_results: node_results
+            .into_iter()
+            .map(|r| DbtRunNodeResultDto {
+                unique_id: r.unique_id,
+                resource_type: r.resource_type,
+                status: r.status,
+                execution_time_ms: r.execution_time_ms,
+                rows_affected: r.rows_affected,
+                failures: r.failures,
+                message: r.message,
+            })
+            .collect(),
+    }))
+}
+
+/// `POST /api/v1/dbt-runs/{run_id}/cancel` (`Spec 02 FR-9`, `EC-7`)
+pub async fn cancel_dbt_run(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(run_id): Path<String>,
+) -> ApiResult<Json<DbtRunSummaryDto>> {
+    require_role(auth.user.role, &[UserRole::Admin, UserRole::Editor])?;
+    let updated = state
+        .store()
+        .request_cancel_dbt_run(&run_id, &now_rfc3339())
+        .await
+        .map_err(ApiFailure::from)?;
+
+    crate::routes::auth::insert_audit(
+        &state,
+        Some(&auth.user.id),
+        "dbt_run.cancel",
+        "dbt_run",
+        Some(&updated.id),
+        Some(serde_json::json!({
+            "projectId": updated.project_id,
+            "status": updated.status.as_str(),
+        })),
+    )
+    .await?;
+
+    Ok(Json(DbtRunSummaryDto::from(&updated)))
 }
