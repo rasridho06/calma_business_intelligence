@@ -163,7 +163,10 @@ async fn ensure_bench_admin(store: &SqliteStore, now: &str) -> Result<User, Stri
     {
         return Ok(existing);
     }
-    let password_hash = hash_password("bench-password-123")
+    // Generate a throwaway CSPRNG password (`FR-5`): `bench run` authenticates
+    // via a temporary session row and never needs a known credential.
+    let ephemeral_password = generate_session_token();
+    let password_hash = hash_password(&ephemeral_password.raw_cookie_value)
         .map_err(|err| format!("failed to hash benchmark password: {err}"))?;
     let user = User {
         id: Uuid::new_v4().to_string(),
