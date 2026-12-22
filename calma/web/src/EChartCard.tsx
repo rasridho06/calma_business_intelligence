@@ -11,6 +11,7 @@ import type { EChartsCoreOption } from "echarts/core";
 import { CanvasRenderer } from "echarts/renderers";
 
 import type { ChartType, QueryExecuteResponse } from "./api";
+import { withSafeTooltip } from "./echartsSafety";
 
 echarts.use([
   BarChart,
@@ -199,9 +200,9 @@ function buildOption(
   }
 
   if (extraOptions && Object.keys(extraOptions).length > 0) {
-    return { ...baseOption, ...extraOptions };
+    return withSafeTooltip({ ...baseOption, ...extraOptions });
   }
-  return baseOption;
+  return withSafeTooltip(baseOption);
 }
 
 export interface EChartCardProps {

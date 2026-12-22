@@ -15,7 +15,8 @@ pub mod models;
 
 pub use canonical::{canonicalize_asset, sha256_hex, to_jcs_string};
 pub use compiler::{
-    compile_chart_query, validate_asset_sql_at_commit, CompiledChartQuery, RuntimeFilterInput,
+    compile_chart_query, validate_asset_sql_at_commit, validate_chart_echarts_options,
+    CompiledChartQuery, RuntimeFilterInput,
 };
 pub use diff_blame::{
     compute_field_blame, compute_structural_diff, plan_rollback_mutations, AssetDiffEntry,

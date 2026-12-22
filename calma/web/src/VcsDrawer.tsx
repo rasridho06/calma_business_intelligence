@@ -377,14 +377,21 @@ export function VcsDrawer({
           </h3>
           <button
             type="button"
+            disabled={hasDrafts}
             onClick={() => {
               void onRefreshAll();
             }}
-            className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
           >
             Refresh
           </button>
         </div>
+        {hasDrafts && (
+          <p className="mb-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+            Commit or discard your uncommitted drafts before refreshing: a refresh
+            reloads the workspace from HEAD.
+          </p>
+        )}
 
         {commits.length === 0 ? (
           <p className="text-xs text-slate-500">

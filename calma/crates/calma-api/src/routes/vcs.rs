@@ -10,8 +10,8 @@ use axum::http::StatusCode;
 use axum::Json;
 use calma_bi::{
     canonicalize_asset, compile_chart_query, compute_field_blame, compute_structural_diff,
-    plan_rollback_mutations, validate_asset_sql_at_commit, validate_workspace_integrity,
-    AssetDiffEntry, AssetPayload, AssetTarget, BlameField,
+    plan_rollback_mutations, validate_asset_sql_at_commit, validate_chart_echarts_options,
+    validate_workspace_integrity, AssetDiffEntry, AssetPayload, AssetTarget, BlameField,
 };
 use calma_connector::{DiscoveredTable, SqlDialect};
 use calma_core::{ApiError, ErrorCode};
@@ -329,6 +329,7 @@ async fn validate_mutated_assets_sql(
         else {
             continue;
         };
+        validate_chart_echarts_options(chart).map_err(|e| ApiFailure::from(ApiError::from(e)))?;
         let Some(AssetPayload::Dataset(ds)) =
             candidate.get(&(AssetKind::Dataset, chart.dataset_id.clone()))
         else {

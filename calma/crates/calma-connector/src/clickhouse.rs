@@ -104,10 +104,29 @@ pub fn build_base_url(connector: &ConnectorRecord) -> EngineResult<(String, u16,
     Ok((host, port, url))
 }
 
+/// Encode a text value in ClickHouse's "escaped" format, which the HTTP
+/// interface uses to parse `param_*` values. Mirrors clickhouse-go's
+/// `namedStringEscaper`: backslash first, then TAB/LF/CR/NUL. `'` is left
+/// untouched because it is not special in the escaped format.
+fn escape_clickhouse_param_text(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for ch in v.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\0' => out.push_str("\\0"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Format a [`QueryParam`] for ClickHouse HTTP `param_calma_pN` query parameters.
 pub fn format_clickhouse_param(param: &QueryParam) -> String {
     match param {
-        QueryParam::Text(v) => v.clone(),
+        QueryParam::Text(v) => escape_clickhouse_param_text(v),
         QueryParam::Int64(v) => v.to_string(),
         QueryParam::Float64(v) => v.to_string(),
         QueryParam::Bool(v) => {
@@ -773,5 +792,51 @@ mod tests {
         assert!(spec
             .query_params
             .contains(&("param_calma_p3".into(), "2026-12-01".into())));
+    }
+    /// Decode ClickHouse's escaped format (test-only inverse of the encoder).
+    fn unescape_clickhouse_text(v: &str) -> String {
+        let mut out = String::new();
+        let mut chars = v.chars();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('0') => out.push('\0'),
+                Some(other) => out.push(other),
+                None => panic!("dangling backslash in escaped value"),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn text_params_use_clickhouse_escaped_format() {
+        let original = "O'Brien\\path\nline2";
+        let encoded = format_clickhouse_param(&QueryParam::Text(original.into()));
+        assert_eq!(encoded, "O'Brien\\\\path\\nline2");
+        assert_eq!(unescape_clickhouse_text(&encoded), original);
+
+        // `'` is not special in the escaped format and must stay as-is.
+        assert_eq!(
+            format_clickhouse_param(&QueryParam::Text("it's".into())),
+            "it's"
+        );
+
+        // A literal `\N` must not reach ClickHouse as the NULL marker.
+        assert_eq!(
+            format_clickhouse_param(&QueryParam::Text("\\N".into())),
+            "\\\\N"
+        );
+
+        let controls = "a\tb\rc\0d\\";
+        let encoded = format_clickhouse_param(&QueryParam::Text(controls.into()));
+        assert_eq!(encoded, "a\\tb\\rc\\0d\\\\");
+        assert!(!encoded.contains(['\t', '\r', '\0', '\n']));
+        assert_eq!(unescape_clickhouse_text(&encoded), controls);
     }
 }

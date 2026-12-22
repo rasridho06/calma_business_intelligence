@@ -135,6 +135,12 @@ fn looks_like_a_file(path: &str) -> bool {
     }
 }
 
+/// Content-Security-Policy for every embedded SPA response: defence in depth
+/// against stored XSS (no inline/remote script, no plugins, no `<base>`).
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; \
+     style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; \
+     object-src 'none'; base-uri 'none'";
+
 /// Render an embedded file with its media type.
 fn asset_response(path: &str, file: &EmbeddedFile) -> Response {
     let mime = mime_guess::from_path(path).first_or_octet_stream();
@@ -143,6 +149,10 @@ fn asset_response(path: &str, file: &EmbeddedFile) -> Response {
     if let Ok(value) = HeaderValue::from_str(mime.as_ref()) {
         response.headers_mut().insert(header::CONTENT_TYPE, value);
     }
+    response.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+    );
 
     // The build artifacts carry a content hash in their name, so they can be
     // cached forever.

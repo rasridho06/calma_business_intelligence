@@ -68,6 +68,16 @@ async fn ac_01_single_binary_startup_spa_backup_and_graceful_sigterm() {
         .expect("GET /");
     assert_eq!(root.status(), 200);
     let root_type = content_type(&root);
+    let csp = root
+        .headers()
+        .get(reqwest::header::CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        csp.contains("script-src 'self'") && csp.contains("object-src 'none'"),
+        "GET / must carry the SPA Content-Security-Policy, got '{csp}'"
+    );
     assert!(
         root_type.contains("text/html"),
         "GET / must serve HTML, got '{root_type}'"

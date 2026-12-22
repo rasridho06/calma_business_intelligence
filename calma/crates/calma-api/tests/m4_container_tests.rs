@@ -1497,6 +1497,90 @@ async fn m4_real_pg16_and_ch24_8_vertical_slice_ac4_ac10_ac12_ac13_ac15() {
         bad_pg_dataset.text()
     );
 
+    // 8. Final fix wave C1: ClickHouse treats `\` as an escape inside quoted
+    //    identifiers while sqlparser does not. A backslash in a quoted
+    //    identifier must fail closed at commit time against real CH 24.8.
+    let bs_dataset = env
+        .commit(
+            &editor_cookie,
+            json!({
+                "parentCommitId": c3_id,
+                "message": "backslash identifier CH dataset",
+                "mutations": [{
+                    "assetType": "dataset",
+                    "assetId": "ds-evil-ch-bs",
+                    "action": "create",
+                    "baseBlobHash": null,
+                    "payload": {
+                        "name": "Evil CH backslash",
+                        "connectorId": ch_conn_id,
+                        "sql": "SELECT id AS `x\\`, '` FROM system.one --' AS y FROM analytics.raw_orders",
+                    }
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(
+        bs_dataset.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        bs_dataset.text()
+    );
+    assert_eq!(
+        bs_dataset.json()["error"]["code"],
+        "QUERY_NOT_READ_ONLY",
+        "{}",
+        bs_dataset.text()
+    );
+
+    let bs_metric_chart = env
+        .commit(
+            &editor_cookie,
+            json!({
+                "parentCommitId": c3_id,
+                "message": "backslash metric alias CH chart",
+                "mutations": [
+                    {
+                        "assetType": "metric",
+                        "assetId": "m-evil-bs",
+                        "action": "create",
+                        "baseBlobHash": null,
+                        "payload": {
+                            "name": "m\\",
+                            "datasetId": "ds-ch-orders",
+                            "expression": "SUM(amount)",
+                        }
+                    },
+                    {
+                        "assetType": "chart",
+                        "assetId": "c-evil-bs",
+                        "action": "create",
+                        "baseBlobHash": null,
+                        "payload": {
+                            "name": "Evil backslash chart",
+                            "datasetId": "ds-ch-orders",
+                            "chartType": "bar",
+                            "metricIds": ["m-evil-bs"],
+                            "dimensionColumns": ["region"],
+                        }
+                    }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(
+        bs_metric_chart.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        bs_metric_chart.text()
+    );
+    assert_eq!(
+        bs_metric_chart.json()["error"]["code"],
+        "VALIDATION_ERROR",
+        "{}",
+        bs_metric_chart.text()
+    );
+
     let _ = pg.close().await;
     env.state.store().close().await;
 }

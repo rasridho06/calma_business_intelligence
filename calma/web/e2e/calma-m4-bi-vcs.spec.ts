@@ -322,8 +322,15 @@ test.describe.serial("Calma Spec 01 M4 BI Studio & VCS E2E", () => {
     await expect(page.getByRole("button", { name: "Publish" })).toBeDisabled();
     await page.getByRole("button", { name: "History & VCS" }).click();
     await expect(page.getByLabel("Rollback target commit")).not.toHaveValue("");
-    await expect(page.getByText("Commit or discard your uncommitted drafts")).toBeVisible();
+    await expect(
+      page.getByText("Commit or discard your uncommitted drafts before rolling back"),
+    ).toBeVisible();
     await expect(page.getByRole("button", { name: "Full workspace rollback" })).toBeDisabled();
+    // Refresh also reloads HEAD (wiping drafts + undo stack), so it is blocked too.
+    await expect(
+      page.getByText("Commit or discard your uncommitted drafts before refreshing"),
+    ).toBeVisible();
+    await expect(page.getByRole("button", { name: "Refresh", exact: true })).toBeDisabled();
     await page.getByRole("button", { name: /^Dashboards \(/ }).click();
 
     // Undo stack survived the tab switch: Ctrl+Z returns to width 6.
@@ -334,6 +341,12 @@ test.describe.serial("Calma Spec 01 M4 BI Studio & VCS E2E", () => {
     await page.getByRole("button", { name: "Discard drafts" }).click();
     await expect(page.getByTestId("dirty-badge")).toHaveCount(0);
     await expect(page.getByLabel("Chart B width")).toHaveValue("6");
+    await page.getByRole("button", { name: "History & VCS" }).click();
+    await expect(page.getByRole("button", { name: "Refresh", exact: true })).toBeEnabled();
+    await expect(
+      page.getByText("Commit or discard your uncommitted drafts before refreshing"),
+    ).toHaveCount(0);
+    await page.getByRole("button", { name: /^Dashboards \(/ }).click();
 
     // FR-16 coalescing: typing "10" keystroke-by-keystroke is ONE undo step.
     const widthInput = page.getByLabel("Chart B width");
@@ -486,5 +499,54 @@ test.describe.serial("Calma Spec 01 M4 BI Studio & VCS E2E", () => {
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
+  });
+
+  test("C2: commit of a chart whose echartsOptions carries HTML is rejected", async ({
+    page,
+  }) => {
+    await signIn(page, server.baseUrl, editorEmail, editorPassword);
+    await expect(page.getByRole("heading", { name: "Welcome, M4 Editor" })).toBeVisible();
+
+    const wsRes = await page.request.get(`${server.baseUrl}/api/v1/workspace?mode=head`);
+    expect(wsRes.status()).toBe(200);
+    const ws = (await wsRes.json()) as {
+      headCommitId: string;
+      charts: { id: string; blobHash: string; definition: Record<string, unknown> }[];
+    };
+    const chartA = ws.charts.find((c) => c.id === "chart-a");
+    expect(chartA).toBeDefined();
+
+    const commitRes = await page.request.post(`${server.baseUrl}/api/v1/commits`, {
+      headers: { Origin: server.baseUrl },
+      data: {
+        parentCommitId: ws.headCommitId,
+        message: "XSS attempt via echartsOptions",
+        mutations: [
+          {
+            assetType: "chart",
+            assetId: "chart-a",
+            action: "update",
+            baseBlobHash: chartA!.blobHash,
+            payload: {
+              ...chartA!.definition,
+              echartsOptions: {
+                tooltip: { formatter: '<img src=x onerror="window.__calmaXss=1">' },
+              },
+            },
+          },
+        ],
+      },
+    });
+    expect(commitRes.status(), await commitRes.text()).toBe(400);
+    const body = (await commitRes.json()) as { error: { code: string; message: string } };
+    expect(body.error.code).toBe("VALIDATION_ERROR");
+    expect(body.error.message).toContain("echartsOptions");
+
+    // HEAD is unchanged: the stored chart has no HTML payload.
+    const after = (await (
+      await page.request.get(`${server.baseUrl}/api/v1/workspace?mode=head`)
+    ).json()) as typeof ws;
+    expect(after.headCommitId).toBe(ws.headCommitId);
+    expect(JSON.stringify(after.charts)).not.toContain("onerror");
   });
 });

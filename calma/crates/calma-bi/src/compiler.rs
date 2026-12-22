@@ -18,7 +18,7 @@ use calma_connector::{
 };
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sqlparser::ast::{
     BinaryOperator, DuplicateTreatment, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
     Ident, ObjectName, ObjectNamePart, Query, SelectItem, SetExpr, Statement, TableFactor,
@@ -75,6 +75,14 @@ fn quote_ident(dialect: SqlDialect, ident: &str) -> Result<String, BiError> {
             "SQL identifier must not contain NUL bytes".into(),
         ));
     }
+    // ClickHouse's lexer treats `\` as an escape inside quoted identifiers while
+    // sqlparser does not, so a trailing `\` would let ClickHouse read past the
+    // closing backtick. Fail closed instead of trying to escape it.
+    if dialect == SqlDialect::ClickHouse && trimmed.contains('\\') {
+        return Err(BiError::Validation(
+            "ClickHouse SQL identifier must not contain a backslash".into(),
+        ));
+    }
     Ok(match dialect {
         SqlDialect::Postgres | SqlDialect::LocalFile => {
             format!("\"{}\"", trimmed.replace('"', "\"\""))
@@ -104,9 +112,43 @@ pub fn validate_asset_sql_at_commit(
                 guard_expression(filter_sql, dialect).map_err(map_guard_error)?;
             }
         }
-        AssetPayload::Chart(_) | AssetPayload::Dashboard(_) => {}
+        AssetPayload::Chart(chart) => validate_chart_echarts_options(chart)?,
+        AssetPayload::Dashboard(_) => {}
     }
     Ok(())
+}
+
+/// Reject `echartsOptions` that could carry HTML into the browser (stored XSS
+/// via ECharts' HTML tooltip renderer). Fail closed: any key or string value
+/// anywhere in the tree containing `<` or `>` is a validation error.
+pub fn validate_chart_echarts_options(chart: &ChartDef) -> Result<(), BiError> {
+    fn walk(value: &Value, path: &str) -> Result<(), BiError> {
+        match value {
+            Value::String(s) if s.contains(['<', '>']) => Err(BiError::Validation(format!(
+                "echartsOptions{path} must not contain '<' or '>'"
+            ))),
+            Value::Array(items) => items
+                .iter()
+                .enumerate()
+                .try_for_each(|(i, v)| walk(v, &format!("{path}[{i}]"))),
+            Value::Object(map) => walk_map(map, path),
+            _ => Ok(()),
+        }
+    }
+    fn walk_map(map: &Map<String, Value>, path: &str) -> Result<(), BiError> {
+        map.iter().try_for_each(|(k, v)| {
+            if k.contains(['<', '>']) {
+                return Err(BiError::Validation(
+                    "echartsOptions keys must not contain '<' or '>'".into(),
+                ));
+            }
+            walk(v, &format!("{path}.{k}"))
+        })
+    }
+    match &chart.echarts_options {
+        Some(map) => walk_map(map, ""),
+        None => Ok(()),
+    }
 }
 
 fn compile_time_grain(dialect: SqlDialect, col_sql: &str, grain: TimeGrain) -> String {
@@ -1701,5 +1743,45 @@ mod tests {
         )
         .expect("must not coerce tenant_id from unrelated users table");
         assert_eq!(compiled.params, vec![QueryParam::Text("acme".into())]);
+    }
+    #[test]
+    fn clickhouse_quote_ident_rejects_backslash() {
+        let err = quote_ident(SqlDialect::ClickHouse, "a\\").expect_err("backslash rejected");
+        assert!(matches!(err, BiError::Validation(_)));
+        assert_eq!(
+            quote_ident(SqlDialect::ClickHouse, "a`b").unwrap(),
+            "`a``b`"
+        );
+        assert_eq!(quote_ident(SqlDialect::Postgres, "a\\").unwrap(), "\"a\\\"");
+    }
+
+    #[test]
+    fn chart_echarts_options_reject_html() {
+        let mut chart = sample_chart();
+        chart.echarts_options = Some(
+            json!({"color": ["#5470c6"], "legend": {"top": 0}, "tooltip": {"formatter": "{b}: {c}"}})
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+        validate_chart_echarts_options(&chart).expect("plain options allowed");
+
+        for bad in [
+            json!({"tooltip": {"formatter": "<img src=x onerror=alert(1)>"}}),
+            json!({"series": [{"label": {"formatter": "a>b"}}]}),
+            json!({"<k>": 1}),
+        ] {
+            chart.echarts_options = Some(bad.as_object().cloned().unwrap());
+            let err = validate_chart_echarts_options(&chart).expect_err("html rejected");
+            assert!(matches!(err, BiError::Validation(_)));
+            let err = validate_asset_sql_at_commit(
+                &AssetPayload::Chart(chart.clone()),
+                SqlDialect::Postgres,
+                &[],
+                true,
+            )
+            .expect_err("commit-time validation rejects html");
+            assert!(matches!(err, BiError::Validation(_)));
+        }
     }
 }

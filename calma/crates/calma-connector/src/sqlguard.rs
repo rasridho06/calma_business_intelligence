@@ -25,6 +25,7 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::{ClickHouseDialect, Dialect, GenericDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::engine::DiscoveredTable;
 use crate::error::EngineError;
@@ -170,6 +171,9 @@ pub fn guard(
     }
 
     let parser_dialect = dialect.parser_dialect();
+    if dialect == SqlDialect::ClickHouse {
+        reject_clickhouse_backslash_identifiers(parser_dialect.as_ref(), trimmed)?;
+    }
     let statements = Parser::parse_sql(parser_dialect.as_ref(), trimmed).map_err(|err| {
         GuardError::NotReadOnly(format!(
             "SQL could not be parsed in {} dialect: {err}",
@@ -217,6 +221,35 @@ pub fn guard(
     Ok(GuardPlan {
         referenced_table_ids: state.referenced_table_ids,
     })
+}
+
+/// ClickHouse's lexer treats `\` as an escape inside backtick- and
+/// double-quoted identifiers, but sqlparser treats it as a plain character, so
+/// the two can disagree on where an identifier ends. Every identifier token
+/// (quoted or not, in any position) containing `\` is rejected fail-closed.
+fn reject_clickhouse_backslash_identifiers(
+    parser_dialect: &dyn Dialect,
+    sql: &str,
+) -> Result<(), GuardError> {
+    let tokens = Tokenizer::new(parser_dialect, sql)
+        .tokenize()
+        .map_err(|err| {
+            GuardError::NotReadOnly(format!(
+                "SQL could not be tokenized in ClickHouse dialect: {err}"
+            ))
+        })?;
+    for token in tokens {
+        if let Token::Word(word) = token {
+            if word.value.contains('\\') {
+                return Err(GuardError::NotReadOnly(
+                    "ClickHouse identifiers must not contain a backslash: ClickHouse treats it \
+                     as an escape inside quoted identifiers, so the query cannot be proven safe"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Guard a composed SQL expression such as a Metric `expression` or `filterSql`
@@ -686,5 +719,28 @@ mod tests {
             true,
         )
         .expect("admin allowed on unknown table");
+    }
+    /// Lexer-parity cases where sqlparser and ClickHouse disagree (or agree)
+    /// on how a quoted identifier ends.
+    #[test]
+    fn clickhouse_backslash_in_quoted_identifier_fails_closed() {
+        let ch = SqlDialect::ClickHouse;
+        // Backslash inside backticks: ClickHouse would read past the closing quote.
+        assert!(guard("SELECT 1 AS `a\\`", ch, &[], true).is_err());
+        assert!(guard("SELECT 1 AS `a\\`b`", ch, &[], true).is_err());
+        // Backslash inside double quotes, in the SELECT list and table position.
+        assert!(guard("SELECT 1 AS \"a\\\"", ch, &[], true).is_err());
+        assert!(guard("SELECT * FROM `t\\`", ch, &[], true).is_err());
+        assert!(guard("SELECT `c\\` FROM t", ch, &[], true).is_err());
+        // Composed expressions go through the same guard.
+        assert!(guard_expression("sum(`x\\`)", ch).is_err());
+        // Doubled quotes are an escape in both lexers and stay allowed.
+        guard("SELECT 1 AS `a``b`", ch, &[], true).expect("doubled backtick");
+        guard("SELECT 1 AS \"a\"\"b\"", ch, &[], true).expect("doubled double quote");
+        // Backslash in a string literal is consistently an escape in both lexers.
+        guard("SELECT 'a\\'b' AS x", ch, &[], true).expect("escaped string literal");
+        // Postgres does not treat `\` as an escape inside `"`.
+        guard("SELECT 1 AS \"a\\\"", SqlDialect::Postgres, &[], true)
+            .expect("postgres keeps backslash literal");
     }
 }
