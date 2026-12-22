@@ -864,8 +864,12 @@ pub fn compile_chart_query(
 
     if let Some(time_col) = chart.time_column.as_deref() {
         let quoted_col = quote_ident(dialect, time_col)?;
+        // Qualify the source column: an unqualified `t` inside `f(t) AS t` is
+        // rewritten by ClickHouse's alias substitution (self-reference), so the
+        // GROUP BY key no longer matches the SELECT expression (code 215).
+        let qualified_col = format!("_calma_ds.{quoted_col}");
         let expr_sql = match chart.time_grain {
-            Some(grain) => compile_time_grain(dialect, &quoted_col, grain),
+            Some(grain) => compile_time_grain(dialect, &qualified_col, grain),
             None => quoted_col.clone(),
         };
         select_items.push(format!("{expr_sql} AS {quoted_col}"));
@@ -1219,7 +1223,7 @@ mod tests {
 
         assert!(compiled
             .sql
-            .contains("DATE_TRUNC('month', \"created_at\") AS \"created_at\""));
+            .contains("DATE_TRUNC('month', _calma_ds.\"created_at\") AS \"created_at\""));
         assert!(compiled
             .sql
             .contains("SUM(amount) FILTER (WHERE status = 'paid')"));
@@ -1380,7 +1384,7 @@ mod tests {
 
         assert!(compiled
             .sql
-            .contains("toStartOfMonth(`created_at`) AS `created_at`"));
+            .contains("toStartOfMonth(_calma_ds.`created_at`) AS `created_at`"));
         assert!(compiled.sql.contains("sumIf(amount, active = true)"));
         assert!(compiled.sql.contains("`region` = {calma_p0:String}"));
         assert!(compiled.sql.contains("`event_date` <= {calma_p1:Date}"));
@@ -1481,13 +1485,13 @@ mod tests {
 
         assert!(clickhouse
             .sql
-            .contains("toStartOfDay(`order_date`) AS `order_date`"));
+            .contains("toStartOfDay(_calma_ds.`order_date`) AS `order_date`"));
         assert!(clickhouse
             .sql
-            .contains("GROUP BY toStartOfDay(`order_date`), `region`"));
+            .contains("GROUP BY toStartOfDay(_calma_ds.`order_date`), `region`"));
         assert!(clickhouse
             .sql
-            .contains("ORDER BY toStartOfDay(`order_date`) ASC, `region` ASC"));
+            .contains("ORDER BY toStartOfDay(_calma_ds.`order_date`) ASC, `region` ASC"));
         assert!(
             !clickhouse.sql.contains("ORDER BY `order_date`"),
             "ORDER BY must not reference the raw time column: {}",
@@ -1512,10 +1516,10 @@ mod tests {
 
         assert!(postgres
             .sql
-            .contains("DATE_TRUNC('day', \"order_date\") AS \"order_date\""));
+            .contains("DATE_TRUNC('day', _calma_ds.\"order_date\") AS \"order_date\""));
         assert!(postgres
             .sql
-            .contains("ORDER BY DATE_TRUNC('day', \"order_date\") ASC, \"region\" ASC"));
+            .contains("ORDER BY DATE_TRUNC('day', _calma_ds.\"order_date\") ASC, \"region\" ASC"));
     }
 
     #[test]
