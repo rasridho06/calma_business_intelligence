@@ -4,6 +4,7 @@
 //! Every failure ends in a clear message on stderr and a non-zero exit
 //! code; the process never panics and never prints a secret.
 
+mod bench;
 mod cli;
 mod embed;
 mod server;
@@ -51,6 +52,7 @@ async fn dispatch(command: Command) -> Result<(), String> {
         }
         Command::BootstrapAdmin(args) => server::bootstrap_admin(&args).await,
         Command::Backup(args) => server::backup(&args.output).await,
+        Command::Bench(args) => bench::dispatch(args.command).await,
     }
 }
 

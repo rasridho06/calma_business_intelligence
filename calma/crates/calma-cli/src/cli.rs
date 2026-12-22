@@ -39,6 +39,8 @@ pub enum Command {
     BootstrapAdmin(BootstrapAdminArgs),
     /// Write a consistent online backup of the metadata store.
     Backup(BackupArgs),
+    /// Seed and benchmark control-plane BI/VCS endpoints (`NFR-2`, `NFR-10`).
+    Bench(BenchArgs),
 }
 
 /// The arguments of `calma serve`.
@@ -75,6 +77,47 @@ pub struct BackupArgs {
     /// The path of the backup file. It must not exist yet.
     #[arg(long)]
     pub output: PathBuf,
+}
+
+/// The arguments of `calma bench`.
+#[derive(Debug, Args)]
+pub struct BenchArgs {
+    /// The benchmark subcommand to run.
+    #[command(subcommand)]
+    pub command: BenchCommand,
+}
+
+/// The available `calma bench` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum BenchCommand {
+    /// Seed interconnected BI assets and incremental VCS commits into SQLite WAL.
+    Seed(BenchSeedArgs),
+    /// Measure control-plane API latencies in-process against the seeded store.
+    Run(BenchRunArgs),
+}
+
+/// The arguments of `calma bench seed`.
+#[derive(Debug, Args)]
+pub struct BenchSeedArgs {
+    /// Total number of BI assets to seed (scaled as 20% dataset, 30% metric, 30% chart, 20% dashboard).
+    #[arg(long, default_value_t = 500)]
+    pub assets: usize,
+
+    /// Total number of workspace commits to create (including initial commit 1).
+    #[arg(long, default_value_t = 2000)]
+    pub commits: usize,
+}
+
+/// The arguments of `calma bench run`.
+#[derive(Debug, Args)]
+pub struct BenchRunArgs {
+    /// Number of timed iterations per endpoint.
+    #[arg(long, default_value_t = 40)]
+    pub iterations: usize,
+
+    /// Maximum allowed p95 latency in milliseconds before returning non-zero exit status.
+    #[arg(long, default_value_t = 200.0)]
+    pub max_p95_ms: f64,
 }
 
 /// The role of a `calma serve` process (`FR-1`).
