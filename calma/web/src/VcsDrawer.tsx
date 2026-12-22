@@ -195,6 +195,8 @@ export interface VcsDrawerProps {
   availableAssets: AssetTarget[];
   onRefreshAll: () => Promise<void>;
   onNotify: (message: string) => void;
+  /** Rollback reloads the workspace from HEAD, which would drop uncommitted drafts. */
+  hasDrafts?: boolean;
 }
 
 export function VcsDrawer({
@@ -202,6 +204,7 @@ export function VcsDrawer({
   availableAssets,
   onRefreshAll,
   onNotify,
+  hasDrafts = false,
 }: VcsDrawerProps): React.JSX.Element {
   const [fromCommitId, setFromCommitId] = useState<string>("");
   const [toCommitId, setToCommitId] = useState<string>("");
@@ -702,10 +705,21 @@ export function VcsDrawer({
             </div>
           )}
 
+          {hasDrafts && (
+            <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+              Commit or discard your uncommitted drafts before rolling back: a rollback
+              reloads the workspace from HEAD.
+            </p>
+          )}
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={rollbackBusy || !rollbackCommitId || selectedRollbackTargets.size === 0}
+              disabled={
+                hasDrafts ||
+                rollbackBusy ||
+                !rollbackCommitId ||
+                selectedRollbackTargets.size === 0
+              }
               onClick={() => {
                 void runRollback(true);
               }}
@@ -715,7 +729,7 @@ export function VcsDrawer({
             </button>
             <button
               type="button"
-              disabled={rollbackBusy || !rollbackCommitId}
+              disabled={hasDrafts || rollbackBusy || !rollbackCommitId}
               onClick={() => {
                 void runRollback(false);
               }}

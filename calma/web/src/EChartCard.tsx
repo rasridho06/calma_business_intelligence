@@ -240,6 +240,12 @@ export function EChartCard({
     }
 
     const el = containerRef.current;
+    // The container unmounts while loading/error/empty states render, so an existing
+    // instance may be bound to a detached node; re-create it on the live container.
+    if (instanceRef.current && instanceRef.current.getDom() !== el) {
+      instanceRef.current.dispose();
+      instanceRef.current = null;
+    }
     const chart = instanceRef.current ?? echarts.init(el, undefined, { renderer: "canvas" });
     instanceRef.current = chart;
     chart.setOption(buildOption(chartType, data, echartsOptions), true);
@@ -252,7 +258,7 @@ export function EChartCard({
     return () => {
       observer.disconnect();
     };
-  }, [usesCanvas, chartType, data, echartsOptions]);
+  }, [usesCanvas, chartType, data, echartsOptions, loading, error]);
 
   useEffect(() => {
     return () => {

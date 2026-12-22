@@ -239,8 +239,11 @@ function formatCell(value: unknown): string {
 
 export function BiStudioPanel({
   connectors,
+  active = true,
 }: {
   connectors: ConnectorDto[];
+  /** False while the panel is kept mounted but hidden behind another App tab. */
+  active?: boolean;
 }): React.JSX.Element {
   const [subTab, setSubTab] = useState<StudioTab>("dashboards");
   const [history, setHistory] = useState<UndoRedoState<WorkspaceDraft>>(() =>
@@ -415,6 +418,9 @@ export function BiStudioPanel({
 
   // Keyboard shortcuts: Ctrl/Cmd+Z (undo), Ctrl/Cmd+Y or Ctrl/Cmd+Shift+Z (redo), Ctrl/Cmd+S (commit).
   useEffect(() => {
+    if (!active) {
+      return;
+    }
     const onKeyDown = (event: KeyboardEvent): void => {
       if (!(event.ctrlKey || event.metaKey)) {
         return;
@@ -439,7 +445,7 @@ export function BiStudioPanel({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onUndo, onRedo]);
+  }, [active, onUndo, onRedo]);
 
   // Auto-select valid chartToAddId when chartList or active dashboard changes.
   const activeDataset = selectedDatasetId ? (draft.datasets[selectedDatasetId] ?? null) : null;
@@ -791,6 +797,8 @@ export function BiStudioPanel({
     chartId: string,
     patch: { x?: number; y?: number; w?: number; h?: number },
   ): void {
+    // Coalesce rapid typing/stepper bursts on the same field into one undo step (`FR-16`).
+    const field = Object.keys(patch).sort().join(",");
     pushDraft((cur) => {
       const entry = cur.dashboards[dashboardId];
       if (!entry) {
@@ -818,7 +826,7 @@ export function BiStudioPanel({
           },
         },
       };
-    });
+    }, `layout:${dashboardId}:${chartId}:${field}`);
   }
 
   function removeChartFromDashboard(dashboardId: string, chartId: string): void {
@@ -1778,7 +1786,12 @@ export function BiStudioPanel({
                         <button
                           type="button"
                           disabled={
-                            publishBusy || !committed.dashboards[activeDashboard.id]
+                            publishBusy || isDirty || !committed.dashboards[activeDashboard.id]
+                          }
+                          title={
+                            isDirty
+                              ? "Commit or discard drafts first: publishing pins HEAD and reloads the workspace."
+                              : undefined
                           }
                           onClick={() => {
                             void onTogglePublish(activeDashboard.id, false);
@@ -1790,7 +1803,12 @@ export function BiStudioPanel({
                         {activeDashboard.publishedCommitId && (
                           <button
                             type="button"
-                            disabled={publishBusy}
+                            disabled={publishBusy || isDirty}
+                            title={
+                              isDirty
+                                ? "Commit or discard drafts first: unpublishing reloads the workspace."
+                                : undefined
+                            }
                             onClick={() => {
                               void onTogglePublish(activeDashboard.id, true);
                             }}
@@ -2087,6 +2105,7 @@ export function BiStudioPanel({
               commits={commits}
               availableAssets={availableTargets}
               onRefreshAll={refreshWorkspace}
+              hasDrafts={isDirty}
               onNotify={(msg) => setNotice(msg)}
             />
           )}

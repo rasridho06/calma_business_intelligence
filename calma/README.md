@@ -436,11 +436,16 @@ and the embedded SPA (**BI Studio** + **Dashboards** viewer).
 ### Client-side Undo/Redo & keyboard shortcuts (`FR-16`, `AC-11`, `OS-13`)
 
 * **BI Studio** keeps a `100`-step immutable Undo/Redo stack (`>= 50`-step
-  spec requirement) with `400 ms` coalescing for text edits.
+  spec requirement) with `400 ms` coalescing of rapid edits to the same field
+  (text fields and dashboard widget `X`/`Y`/`Width`/`Height`).
 * Shortcuts: `Ctrl/Cmd+Z` (Undo), `Ctrl/Cmd+Y` or `Ctrl/Cmd+Shift+Z` (Redo),
   and `Ctrl/Cmd+S` (open Commit modal).
-* Navigating away or closing the tab with uncommitted drafts triggers the
-  browser `beforeunload` warning.
+* Switching to another app tab keeps BI Studio mounted, so drafts and the
+  Undo/Redo stack survive in-app navigation. Closing or reloading the browser
+  tab with uncommitted drafts triggers the browser `beforeunload` warning.
+  Signing out discards drafts.
+* **Publish**, **Unpublish** and **Rollback** reload the workspace from `HEAD`,
+  so they are disabled while uncommitted drafts exist. Commit or discard first.
 
 ### Control-plane benchmark (`NFR-2`, `NFR-10`)
 

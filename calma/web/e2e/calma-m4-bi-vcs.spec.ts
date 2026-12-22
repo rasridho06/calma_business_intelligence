@@ -311,10 +311,38 @@ test.describe.serial("Calma Spec 01 M4 BI Studio & VCS E2E", () => {
     await expect(page.getByLabel("Chart B width")).toHaveValue("12");
     await expect(page.getByTestId("commit-count-badge")).toHaveText("1 commit");
 
+    // Switching App tabs keeps drafts + Undo stack (OS-13); the hidden panel ignores Ctrl+Z.
+    await page.getByRole("button", { name: "Connectors" }).click();
+    await page.keyboard.press("Control+z");
+    await page.getByRole("button", { name: "BI Studio" }).click();
+    await expect(page.getByTestId("dirty-badge")).toBeVisible();
+    await expect(page.getByLabel("Chart B width")).toHaveValue("12");
+
+    // Publish / Unpublish / Rollback reload HEAD, so they are blocked while drafts exist.
+    await expect(page.getByRole("button", { name: "Publish" })).toBeDisabled();
+    await page.getByRole("button", { name: "History & VCS" }).click();
+    await expect(page.getByLabel("Rollback target commit")).not.toHaveValue("");
+    await expect(page.getByText("Commit or discard your uncommitted drafts")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Full workspace rollback" })).toBeDisabled();
+    await page.getByRole("button", { name: /^Dashboards \(/ }).click();
+
+    // Undo stack survived the tab switch: Ctrl+Z returns to width 6.
+    await page.keyboard.press("Control+z");
+    await expect(page.getByLabel("Chart B width")).toHaveValue("6");
+
     // Discard draft edits and publish Sales pinned at C1.
     await page.getByRole("button", { name: "Discard drafts" }).click();
     await expect(page.getByTestId("dirty-badge")).toHaveCount(0);
     await expect(page.getByLabel("Chart B width")).toHaveValue("6");
+
+    // FR-16 coalescing: typing "10" keystroke-by-keystroke is ONE undo step.
+    const widthInput = page.getByLabel("Chart B width");
+    await widthInput.selectText();
+    await widthInput.pressSequentially("10");
+    await expect(widthInput).toHaveValue("10");
+    await page.keyboard.press("Control+z");
+    await expect(widthInput).toHaveValue("6");
+    await expect(page.getByTestId("dirty-badge")).toHaveCount(0);
 
     await page.getByRole("button", { name: "Publish" }).click();
     await expect(page.getByRole("status")).toContainText('Published dashboard "Sales"');
@@ -355,6 +383,17 @@ test.describe.serial("Calma Spec 01 M4 BI Studio & VCS E2E", () => {
     const chartBWidget = page.getByTestId("published-widget-chart-b");
     await expect(chartBWidget.getByTestId("kpi-value")).toHaveText("1,000");
     await assertNoHorizontalOverflow(page);
+
+    // Reloading chart data must re-render the canvas into the live container
+    // (regression: the ECharts instance stayed bound to the unmounted div).
+    const chartAReloaded = page.waitForResponse(
+      (res) => res.url().includes("/charts/chart-a/data") && res.ok(),
+    );
+    await page.getByRole("button", { name: "Refresh" }).click();
+    await chartAReloaded;
+    await expect(chartAWidget.getByText("Loading chart data…")).toHaveCount(0);
+    await expect(chartAWidget.locator("canvas")).toHaveCount(1);
+    await expect(chartAWidget.locator("canvas")).toBeVisible();
 
     await page.getByRole("button", { name: "Sign out" }).click();
     await expect(page.getByRole("heading", { name: "Sign in to Calma" })).toBeVisible();

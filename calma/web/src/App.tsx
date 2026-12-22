@@ -427,6 +427,15 @@ export function App(): React.JSX.Element {
   const [connectorsError, setConnectorsError] = useState<string | null>(null);
 
   const canWrite = user !== null && (user.role === "admin" || user.role === "editor");
+  // BI Studio stays mounted (hidden) after its first visit so switching App tabs
+  // keeps uncommitted drafts and the Undo/Redo stack (`OS-13`, `AC-11`).
+  const [biOpened, setBiOpened] = useState(false);
+
+  useEffect(() => {
+    if (user === null) {
+      setBiOpened(false);
+    }
+  }, [user]);
 
   useEffect(() => {
     if (user === null) {
@@ -654,7 +663,10 @@ export function App(): React.JSX.Element {
                 <>
                   <button
                     type="button"
-                    onClick={() => setActiveTab("bi")}
+                    onClick={() => {
+                      setBiOpened(true);
+                      setActiveTab("bi");
+                    }}
                     className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
                       activeTab === "bi"
                         ? "bg-indigo-600 text-white"
@@ -716,7 +728,11 @@ export function App(): React.JSX.Element {
         </section>
 
         {(activeTab === "dashboards" || !canWrite) && <PublishedDashboardsView />}
-        {canWrite && activeTab === "bi" && <BiStudioPanel connectors={connectors} />}
+        {canWrite && biOpened && (
+          <div hidden={activeTab !== "bi"}>
+            <BiStudioPanel connectors={connectors} active={activeTab === "bi"} />
+          </div>
+        )}
         {canWrite && activeTab === "connectors" && (
           <ConnectorsPanel
             user={user}
