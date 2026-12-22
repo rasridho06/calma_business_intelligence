@@ -28,3 +28,6 @@ tower = { workspace = true }
 tempfile = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true }
+reqwest = { workspace = true }
+testcontainers = { workspace = true }
+testcontainers-modules = { workspace = true }

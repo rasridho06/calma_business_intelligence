@@ -134,6 +134,9 @@ jobs:
       - name: Run real-container M3 AC-8/AC-9/AC-14/EC-6/EC-14/NFR-3 tests
         run: cargo test -p calma-sync --test m3_sync_tests -- --ignored --nocapture --test-threads=1
 
+      - name: Run real-container M4 AC-4/AC-10/AC-12/AC-13/AC-15 vertical-slice tests
+        run: cargo test -p calma-api --test m4_container_tests -- --ignored --nocapture --test-threads=1
+
   browser-e2e:
     name: Browser E2E QA (Playwright 1280x720)
     needs: [spec-validate, web-build]
