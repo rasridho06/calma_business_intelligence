@@ -170,6 +170,9 @@ export function SyncPipelinesPanel({
   const [runsErrorByPipeline, setRunsErrorByPipeline] = useState<
     Record<string, StructuredError | null>
   >({});
+  const [detailErrorByPipeline, setDetailErrorByPipeline] = useState<
+    Record<string, StructuredError | null>
+  >({});
 
   const effectiveSourceConnectorId =
     pgConnectors.length > 0
@@ -204,17 +207,28 @@ export function SyncPipelinesPanel({
   const loadPipelineHistory = useCallback(async (pipelineId: string) => {
     setRunsBusyId(pipelineId);
     setRunsErrorByPipeline((prev) => ({ ...prev, [pipelineId]: null }));
+    setDetailErrorByPipeline((prev) => ({ ...prev, [pipelineId]: null }));
     try {
-      const [runs, detail] = await Promise.all([
+      const [runsResult, detailResult] = await Promise.allSettled([
         listSyncRuns(pipelineId),
-        getSyncPipeline(pipelineId).catch(() => null),
+        getSyncPipeline(pipelineId),
       ]);
-      setRunsByPipeline((prev) => ({ ...prev, [pipelineId]: runs }));
-      if (detail !== null) {
-        setDetailsByPipeline((prev) => ({ ...prev, [pipelineId]: detail }));
+      if (runsResult.status === "fulfilled") {
+        setRunsByPipeline((prev) => ({ ...prev, [pipelineId]: runsResult.value }));
+      } else {
+        setRunsErrorByPipeline((prev) => ({
+          ...prev,
+          [pipelineId]: toStructuredError(runsResult.reason),
+        }));
       }
-    } catch (cause) {
-      setRunsErrorByPipeline((prev) => ({ ...prev, [pipelineId]: toStructuredError(cause) }));
+      if (detailResult.status === "fulfilled") {
+        setDetailsByPipeline((prev) => ({ ...prev, [pipelineId]: detailResult.value }));
+      } else {
+        setDetailErrorByPipeline((prev) => ({
+          ...prev,
+          [pipelineId]: toStructuredError(detailResult.reason),
+        }));
+      }
     } finally {
       setRunsBusyId(null);
     }
@@ -714,6 +728,7 @@ export function SyncPipelinesPanel({
               const runs = runsByPipeline[p.id];
               const detail = detailsByPipeline[p.id];
               const runsError = runsErrorByPipeline[p.id];
+              const detailError = detailErrorByPipeline[p.id];
               const busy = actionBusyId === p.id;
               return (
                 <div key={p.id} className="rounded-md border border-slate-200 p-4">
@@ -839,6 +854,12 @@ export function SyncPipelinesPanel({
                           {runsBusyId === p.id ? "Refreshing…" : "Refresh runs"}
                         </button>
                       </div>
+
+                      {detailError && (
+                        <div className="mb-3">
+                          <ErrorAlert error={detailError} />
+                        </div>
+                      )}
 
                       {detail && detail.warnings.length > 0 && (
                         <div className="mb-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">

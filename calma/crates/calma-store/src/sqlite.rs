@@ -874,6 +874,30 @@ impl SyncRepo for SqliteStore {
         let exclude_columns_json =
             encode_string_list(&pipeline.exclude_columns, "exclude_columns")?;
 
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_error)?;
+
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM sync_runs
+                 WHERE pipeline_id = ? AND status IN ('queued', 'running')
+             )",
+        )
+        .bind(&pipeline.id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        if active {
+            return Err(ApiError::new(
+                409,
+                ErrorCode::SyncAlreadyRunning,
+                format!("sync pipeline already has an active run: {}", pipeline.id),
+            ));
+        }
+
         let result = sqlx::query(
             "UPDATE sync_pipelines
              SET name = ?, source_connector_id = ?, source_schema = ?, source_table = ?,
@@ -904,20 +928,46 @@ impl SyncRepo for SqliteStore {
         .bind(exclude_columns_json)
         .bind(&pipeline.updated_at)
         .bind(&pipeline.id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_error)?;
 
+        tx.commit().await.map_err(db_error)?;
         Ok(result.rows_affected() > 0)
     }
 
     async fn delete_sync_pipeline(&self, id: &str) -> Result<bool, ApiError> {
-        let result = sqlx::query("DELETE FROM sync_pipelines WHERE id = ?")
-            .bind(id)
-            .execute(&self.pool)
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(db_error)?;
 
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM sync_runs
+                 WHERE pipeline_id = ? AND status IN ('queued', 'running')
+             )",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        if active {
+            return Err(ApiError::new(
+                409,
+                ErrorCode::SyncAlreadyRunning,
+                format!("sync pipeline already has an active run: {id}"),
+            ));
+        }
+
+        let result = sqlx::query("DELETE FROM sync_pipelines WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+
+        tx.commit().await.map_err(db_error)?;
         Ok(result.rows_affected() > 0)
     }
 

@@ -16,7 +16,9 @@ use axum::Router;
 use calma_api::{build_api_router, hash_bootstrap_token, AppState};
 use calma_auth::LoginRateLimiter;
 use calma_core::{AppConfig, SecretCipher};
-use calma_store::{AuditRepo, ConnectorRepo, DiscoveredColumn, DiscoveredTable, SqliteStore};
+use calma_store::{
+    AuditRepo, ConnectorRepo, DiscoveredColumn, DiscoveredTable, SqliteStore, SyncRepo,
+};
 use serde_json::json;
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -946,4 +948,162 @@ async fn run_with_wait_true_returns_200_once_run_reaches_terminal_status() {
     let body = resp.json();
     assert_eq!(body["status"], json!("success"));
     assert_eq!(body["rowsWritten"], json!(42));
+}
+
+#[tokio::test]
+async fn patch_preserves_state_on_non_structural_edits_and_resets_on_structural_edits() {
+    let app = TestApp::new().await;
+    let admin_cookie = app.bootstrap_admin().await;
+    let pg_id = app
+        .create_connector(&admin_cookie, "pg-src", "postgres", Some(5432))
+        .await;
+    let ch_id = app
+        .create_connector(&admin_cookie, "ch-dst", "clickhouse", Some(8123))
+        .await;
+
+    let created = app
+        .create_pipeline(
+            &admin_cookie,
+            incremental_payload("patch-state-orders", &pg_id, &ch_id),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let pipeline_id = created.json()["id"].as_str().unwrap().to_string();
+
+    let cursor = "2026-12-21T01:02:03.000Z";
+    let snapshot = r#"[{"name":"id","pgType":"bigint","clickhouseType":"Int64","nullable":false,"hasDefault":false,"isUnconstrainedNumeric":false}]"#;
+    let pool = app.state.store().pool().clone();
+    sqlx::query(
+        "UPDATE sync_pipelines SET last_cursor_value = ?, target_schema_snapshot_json = ? WHERE id = ?",
+    )
+    .bind(cursor)
+    .bind(snapshot)
+    .bind(&pipeline_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Non-structural PATCH keeps both cursor watermark and schema snapshot.
+    let non_struct = app
+        .send(authed_json(
+            "PATCH",
+            &format!("/api/v1/sync-pipelines/{pipeline_id}"),
+            &admin_cookie,
+            json!({
+                "name": "patch-state-renamed",
+                "batchSize": 5000,
+                "schemaPolicy": "pause_and_warn",
+                "cursorLookbackSeconds": 60,
+                "cursorSafetyLagSeconds": 10
+            }),
+        ))
+        .await;
+    assert_eq!(non_struct.status, StatusCode::OK, "{}", non_struct.text());
+    assert_eq!(non_struct.json()["lastCursorValue"], json!(cursor));
+    let row = app
+        .state
+        .store()
+        .get_sync_pipeline(&pipeline_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.target_schema_snapshot_json.as_deref(), Some(snapshot));
+
+    // Cursor-only PATCH resets last_cursor_value but preserves target_schema_snapshot_json.
+    let cursor_edit = app
+        .send(authed_json(
+            "PATCH",
+            &format!("/api/v1/sync-pipelines/{pipeline_id}"),
+            &admin_cookie,
+            json!({ "cursorColumn": "created_at", "cursorType": "int64" }),
+        ))
+        .await;
+    assert_eq!(cursor_edit.status, StatusCode::OK, "{}", cursor_edit.text());
+    assert!(cursor_edit.json()["lastCursorValue"].is_null());
+    let row = app
+        .state
+        .store()
+        .get_sync_pipeline(&pipeline_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.last_cursor_value.is_none());
+    assert_eq!(row.target_schema_snapshot_json.as_deref(), Some(snapshot));
+
+    // Re-seed cursor and snapshot, then change sourceTable -> both reset to None.
+    sqlx::query(
+        "UPDATE sync_pipelines SET last_cursor_value = ?, target_schema_snapshot_json = ? WHERE id = ?",
+    )
+    .bind("42")
+    .bind(snapshot)
+    .bind(&pipeline_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let struct_edit = app
+        .send(authed_json(
+            "PATCH",
+            &format!("/api/v1/sync-pipelines/{pipeline_id}"),
+            &admin_cookie,
+            json!({ "sourceTable": "invoices" }),
+        ))
+        .await;
+    assert_eq!(struct_edit.status, StatusCode::OK, "{}", struct_edit.text());
+    assert!(struct_edit.json()["lastCursorValue"].is_null());
+    let row = app
+        .state
+        .store()
+        .get_sync_pipeline(&pipeline_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.last_cursor_value.is_none());
+    assert!(row.target_schema_snapshot_json.is_none());
+}
+
+#[tokio::test]
+async fn run_with_wait_true_returns_404_when_run_row_disappears() {
+    let app = TestApp::new().await;
+    let admin_cookie = app.bootstrap_admin().await;
+    let pg_id = app
+        .create_connector(&admin_cookie, "pg-src", "postgres", Some(5432))
+        .await;
+    let ch_id = app
+        .create_connector(&admin_cookie, "ch-dst", "clickhouse", Some(8123))
+        .await;
+
+    let created = app
+        .create_pipeline(
+            &admin_cookie,
+            incremental_payload("vanishing-run", &pg_id, &ch_id),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let pipeline_id = created.json()["id"].as_str().unwrap().to_string();
+
+    let pool = app.state.store().pool().clone();
+    let pid = pipeline_id.clone();
+    let deleter = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        sqlx::query("DELETE FROM sync_runs WHERE pipeline_id = ?")
+            .bind(&pid)
+            .execute(&pool)
+            .await
+            .expect("delete run");
+    });
+
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        app.send(authed_empty(
+            "POST",
+            &format!("/api/v1/sync-pipelines/{pipeline_id}/run?wait=true"),
+            &admin_cookie,
+        )),
+    )
+    .await
+    .expect("wait=true must return 404 promptly instead of spinning 30s");
+    deleter.await.unwrap();
+
+    assert_eq!(resp.status, StatusCode::NOT_FOUND, "{}", resp.text());
+    assert_eq!(resp.json()["error"]["code"], json!("NOT_FOUND"));
 }

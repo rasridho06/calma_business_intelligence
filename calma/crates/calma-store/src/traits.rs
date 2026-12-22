@@ -145,12 +145,16 @@ pub trait SyncRepo {
         connector_id: &str,
     ) -> Result<Vec<String>, ApiError>;
 
-    /// Updates an existing sync pipeline row. Returns `false` when no such
-    /// pipeline exists.
+    /// Updates an existing sync pipeline row inside a write transaction.
+    /// Fails with `ErrorCode::SyncAlreadyRunning` (`409`) when an active
+    /// (`queued` or `running`) run exists for the pipeline. Returns `false`
+    /// when no such pipeline exists.
     async fn update_sync_pipeline(&self, pipeline: &SyncPipeline) -> Result<bool, ApiError>;
 
-    /// Deletes a sync pipeline; its runs cascade away via the foreign key.
-    /// Returns `false` when no such pipeline exists.
+    /// Deletes a sync pipeline inside a write transaction; its runs cascade
+    /// away via the foreign key. Fails with `ErrorCode::SyncAlreadyRunning`
+    /// (`409`) when an active (`queued` or `running`) run exists for the
+    /// pipeline. Returns `false` when no such pipeline exists.
     async fn delete_sync_pipeline(&self, id: &str) -> Result<bool, ApiError>;
 
     /// Enqueues a new `queued` sync run, snapshotting the pipeline's current

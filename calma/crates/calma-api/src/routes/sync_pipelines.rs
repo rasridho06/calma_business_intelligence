@@ -447,9 +447,31 @@ pub async fn update_sync_pipeline(
         updated.exclude_columns = exclude_columns;
     }
 
-    // Always preserve cursor state, schema snapshot, and creation metadata.
-    updated.last_cursor_value = existing.last_cursor_value.clone();
-    updated.target_schema_snapshot_json = existing.target_schema_snapshot_json.clone();
+    // Reset stale cursor/schema state whenever structural source, target, PK,
+    // excluded columns, mode, or cursor identity fields change.
+    let schema_changed = updated.source_connector_id != existing.source_connector_id
+        || updated.source_schema != existing.source_schema
+        || updated.source_table != existing.source_table
+        || updated.target_connector_id != existing.target_connector_id
+        || updated.target_database != existing.target_database
+        || updated.target_table != existing.target_table
+        || updated.primary_key != existing.primary_key
+        || updated.exclude_columns != existing.exclude_columns;
+    let cursor_changed = schema_changed
+        || updated.mode != existing.mode
+        || updated.cursor_column != existing.cursor_column
+        || updated.cursor_type != existing.cursor_type;
+
+    updated.last_cursor_value = if cursor_changed {
+        None
+    } else {
+        existing.last_cursor_value.clone()
+    };
+    updated.target_schema_snapshot_json = if schema_changed {
+        None
+    } else {
+        existing.target_schema_snapshot_json.clone()
+    };
     updated.created_by = existing.created_by.clone();
     updated.created_at = existing.created_at.clone();
     updated.updated_at = now_rfc3339();
@@ -485,15 +507,7 @@ pub async fn update_sync_pipeline(
         .await?;
     }
 
-    if state
-        .store()
-        .has_active_sync_run(&id)
-        .await
-        .map_err(ApiFailure::from)?
-    {
-        return Err(sync_already_running(&id));
-    }
-
+    // Active-run guard is enforced atomically inside SyncRepo::update_sync_pipeline.
     let ok = state
         .store()
         .update_sync_pipeline(&updated)
@@ -527,25 +541,7 @@ pub async fn delete_sync_pipeline(
 ) -> ApiResult<StatusCode> {
     require_role(auth.user.role, &WRITE_ROLES)?;
 
-    if state
-        .store()
-        .get_sync_pipeline(&id)
-        .await
-        .map_err(ApiFailure::from)?
-        .is_none()
-    {
-        return Err(not_found_pipeline());
-    }
-
-    if state
-        .store()
-        .has_active_sync_run(&id)
-        .await
-        .map_err(ApiFailure::from)?
-    {
-        return Err(sync_already_running(&id));
-    }
-
+    // Active-run guard is enforced atomically inside SyncRepo::delete_sync_pipeline.
     let deleted = state
         .store()
         .delete_sync_pipeline(&id)
@@ -604,17 +600,22 @@ pub async fn run_sync_pipeline(
     let mut latest = run;
     while Instant::now() < deadline {
         sleep(WAIT_POLL_INTERVAL).await;
-        if let Some(current) = state
+        let current = state
             .store()
             .get_sync_run(&latest.id)
             .await
             .map_err(ApiFailure::from)?
-        {
-            let is_terminal = current.status.is_terminal();
-            latest = current;
-            if is_terminal {
-                return Ok((StatusCode::OK, Json(SyncRunDto::from(&latest))));
-            }
+            .ok_or_else(|| {
+                ApiFailure::from(ApiError::new(
+                    404,
+                    ErrorCode::NotFound,
+                    "sync run not found",
+                ))
+            })?;
+        let is_terminal = current.status.is_terminal();
+        latest = current;
+        if is_terminal {
+            return Ok((StatusCode::OK, Json(SyncRunDto::from(&latest))));
         }
     }
 

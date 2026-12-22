@@ -196,9 +196,24 @@ async fn pipeline_crud_duplicate_name_conflict_and_connector_refs() {
     missing.id = "does-not-exist".to_string();
     assert!(!store.update_sync_pipeline(&missing).await.unwrap());
 
-    // Deleting a pipeline cascades to its sync_runs.
+    // Deleting a pipeline with terminal runs cascades to its sync_runs.
     let run = store
         .enqueue_sync_run("pipe-1", "user-1", T1)
+        .await
+        .unwrap();
+    store
+        .complete_sync_run(&SyncRunCompletion {
+            run_id: run.id.clone(),
+            status: SyncRunStatus::Failed,
+            rows_read: 0,
+            rows_written: 0,
+            bytes_written: 0,
+            rows_skipped_null_cursor: 0,
+            cursor_after: None,
+            error_summary: Some("terminal".to_string()),
+            target_schema_snapshot_json: None,
+            finished_at: T2.to_string(),
+        })
         .await
         .unwrap();
     assert!(store.delete_sync_pipeline("pipe-1").await.unwrap());
@@ -663,6 +678,86 @@ async fn complete_sync_run_cursor_and_snapshot_semantics() {
     let p = store.get_sync_pipeline("pipe-1").await.unwrap().unwrap();
     assert_eq!(p.last_cursor_value.as_deref(), Some(T1));
     assert_eq!(p.target_schema_snapshot_json.as_deref(), Some("{\"v\":1}"));
+
+    store.close().await;
+}
+
+#[tokio::test]
+async fn update_and_delete_reject_active_runs_atomically() {
+    let dir = TempDir::new().unwrap();
+    let store = setup_store(&dir).await;
+
+    let mut pipeline = sample_pipeline("pipe-guard", "guarded-sync", "conn-pg", "conn-ch");
+    store.create_sync_pipeline(&pipeline).await.unwrap();
+
+    // Queued run blocks both update and delete with 409 SYNC_ALREADY_RUNNING.
+    let run = store
+        .enqueue_sync_run("pipe-guard", "user-1", T1)
+        .await
+        .unwrap();
+    pipeline.name = "renamed-while-queued".to_string();
+    let upd_err = store
+        .update_sync_pipeline(&pipeline)
+        .await
+        .expect_err("queued run must block update");
+    assert_eq!(upd_err.status, 409);
+    assert_eq!(upd_err.code, ErrorCode::SyncAlreadyRunning);
+    let del_err = store
+        .delete_sync_pipeline("pipe-guard")
+        .await
+        .expect_err("queued run must block delete");
+    assert_eq!(del_err.status, 409);
+    assert_eq!(del_err.code, ErrorCode::SyncAlreadyRunning);
+    assert_eq!(
+        store
+            .get_sync_pipeline("pipe-guard")
+            .await
+            .unwrap()
+            .unwrap()
+            .name,
+        "guarded-sync"
+    );
+
+    // Running run also blocks both update and delete.
+    store.claim_next_queued_run("worker-1", T2).await.unwrap();
+    let upd_err = store
+        .update_sync_pipeline(&pipeline)
+        .await
+        .expect_err("running run must block update");
+    assert_eq!(upd_err.code, ErrorCode::SyncAlreadyRunning);
+    let del_err = store
+        .delete_sync_pipeline("pipe-guard")
+        .await
+        .expect_err("running run must block delete");
+    assert_eq!(del_err.code, ErrorCode::SyncAlreadyRunning);
+
+    // Once terminal, update and delete succeed.
+    store
+        .complete_sync_run(&SyncRunCompletion {
+            run_id: run.id,
+            status: SyncRunStatus::Failed,
+            rows_read: 0,
+            rows_written: 0,
+            bytes_written: 0,
+            rows_skipped_null_cursor: 0,
+            cursor_after: None,
+            error_summary: Some("boom".to_string()),
+            target_schema_snapshot_json: None,
+            finished_at: T3.to_string(),
+        })
+        .await
+        .unwrap();
+    assert!(store.update_sync_pipeline(&pipeline).await.unwrap());
+    assert_eq!(
+        store
+            .get_sync_pipeline("pipe-guard")
+            .await
+            .unwrap()
+            .unwrap()
+            .name,
+        "renamed-while-queued"
+    );
+    assert!(store.delete_sync_pipeline("pipe-guard").await.unwrap());
 
     store.close().await;
 }
