@@ -707,8 +707,16 @@ async fn ac_04_viewer_rbac_enforcement() {
         ("POST", "/api/v1/query/execute"),
         ("POST", "/api/v1/connectors"),
         ("POST", "/api/v1/sync-pipelines"),
+        ("GET", "/api/v1/workspace?mode=head"),
+        ("POST", "/api/v1/datasets/ds-1/preview"),
+        ("POST", "/api/v1/charts/ch-1/data"),
+        ("POST", "/api/v1/dashboards/d1/publish"),
+        ("DELETE", "/api/v1/dashboards/d1/publish"),
         ("GET", "/api/v1/commits"),
         ("POST", "/api/v1/commits"),
+        ("GET", "/api/v1/commits/diff?from=c1&to=c1"),
+        ("GET", "/api/v1/blame?assetType=dashboard&assetId=d1"),
+        ("POST", "/api/v1/commits/c1/rollback"),
         ("GET", "/api/v1/users"),
     ] {
         let response = app
@@ -1011,35 +1019,6 @@ async fn method_mismatch_answers_json_405_with_method_not_allowed() {
             response.json()["error"]["code"],
             serde_json::json!("METHOD_NOT_ALLOWED"),
             "the 405 must use the error envelope: {}",
-            response.text()
-        );
-    }
-}
-
-#[tokio::test]
-async fn not_implemented_stub_answers_501_with_not_implemented_code() {
-    let app = TestApp::new().await;
-    app.bootstrap_admin("ops@example.com", "StrongPass!2026")
-        .await;
-    let cookie = app.login("ops@example.com", "StrongPass!2026").await;
-
-    for (method, path) in [("GET", "/api/v1/commits"), ("POST", "/api/v1/commits")] {
-        let response = app
-            .send(with_origin(
-                with_cookie(json_request(method, path, serde_json::json!({})), &cookie),
-                ORIGIN,
-            ))
-            .await;
-        assert_eq!(
-            response.status,
-            StatusCode::NOT_IMPLEMENTED,
-            "{method} {path} must answer 501: {}",
-            response.text()
-        );
-        assert_eq!(
-            response.json()["error"]["code"],
-            serde_json::json!("NOT_IMPLEMENTED"),
-            "{method} {path} must use the error envelope: {}",
             response.text()
         );
     }

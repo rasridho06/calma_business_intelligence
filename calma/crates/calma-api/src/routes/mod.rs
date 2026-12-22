@@ -5,9 +5,10 @@ pub mod connectors;
 pub mod dashboards;
 pub mod health;
 pub mod query;
-pub mod rbac_stubs;
 pub mod sync_pipelines;
 pub mod users;
+pub mod vcs;
+pub mod workspace;
 
 use axum::extract::DefaultBodyLimit;
 use axum::http::{StatusCode, Uri};
@@ -113,9 +114,21 @@ pub fn build_api_router(state: AppState) -> Router {
             get(sync_pipelines::list_sync_runs),
         )
         .route(
-            "/v1/commits",
-            get(rbac_stubs::list_commits).post(rbac_stubs::create_commit),
+            "/v1/datasets/{id}/preview",
+            post(workspace::preview_dataset),
         )
+        .route("/v1/charts/{id}/data", post(workspace::get_head_chart_data))
+        .route(
+            "/v1/dashboards/{id}/publish",
+            post(dashboards::publish_dashboard).delete(dashboards::unpublish_dashboard),
+        )
+        .route(
+            "/v1/commits",
+            get(vcs::list_commits).post(vcs::create_commit),
+        )
+        .route("/v1/commits/diff", get(vcs::diff_commits))
+        .route("/v1/blame", get(vcs::blame_asset))
+        .route("/v1/commits/{id}/rollback", post(vcs::rollback_commit))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::middleware::guard_writer,
@@ -127,7 +140,12 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/v1/auth/login", post(auth::login))
         .route("/v1/auth/logout", post(auth::logout))
         .route("/v1/auth/me", get(auth::me))
+        .route("/v1/workspace", get(workspace::get_workspace))
         .route("/v1/dashboards", get(dashboards::list_dashboards))
+        .route(
+            "/v1/dashboards/{id}/charts/{chart_id}/data",
+            post(dashboards::get_published_chart_data),
+        )
         .merge(admin_routes)
         .merge(writer_routes)
         .with_state(state)

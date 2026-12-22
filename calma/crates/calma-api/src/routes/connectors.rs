@@ -14,6 +14,7 @@ use calma_connector::{
 use calma_core::{ApiError, ErrorCode};
 use calma_store::{
     ConnectorRecord, ConnectorRepo, DiscoveredColumn, DiscoveredTable, SyncRepo, UserRole,
+    WorkspaceRepo,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
@@ -412,14 +413,22 @@ pub async fn delete_connector(
         .list_sync_pipelines_for_connector(&id)
         .await
         .map_err(ApiFailure::from)?;
-    if !blocking_pipelines.is_empty() {
+    let blocking_datasets = state
+        .store()
+        .list_datasets_referencing_connector(&id)
+        .await
+        .map_err(ApiFailure::from)?;
+    if !blocking_pipelines.is_empty() || !blocking_datasets.is_empty() {
         return Err(ApiFailure::from(
             ApiError::new(
                 409,
                 ErrorCode::Conflict,
-                "connector is still referenced by one or more sync pipelines",
+                "connector is still referenced by sync pipelines or datasets",
             )
-            .with_details(serde_json::json!({ "syncPipelineIds": blocking_pipelines })),
+            .with_details(serde_json::json!({
+                "syncPipelineIds": blocking_pipelines,
+                "datasetIds": blocking_datasets,
+            })),
         ));
     }
 

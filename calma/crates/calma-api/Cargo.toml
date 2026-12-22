@@ -20,6 +20,7 @@ calma-store = { workspace = true }
 calma-auth = { workspace = true }
 calma-connector = { workspace = true }
 calma-sync = { workspace = true }
+calma-bi = { path = "../calma-bi" }
 
 [dev-dependencies]
 tokio = { workspace = true }

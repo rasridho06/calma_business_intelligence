@@ -820,6 +820,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "calma-auth",
+ "calma-bi",
  "calma-connector",
  "calma-core",
  "calma-store",
