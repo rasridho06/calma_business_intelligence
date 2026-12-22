@@ -823,9 +823,11 @@ dependencies = [
  "calma-bi",
  "calma-connector",
  "calma-core",
+ "calma-dbt",
  "calma-store",
  "calma-sync",
  "chrono",
+ "flate2",
  "hex",
  "percent-encoding",
  "reqwest 0.12.28",
@@ -833,6 +835,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sqlx",
+ "tar",
  "tempfile",
  "testcontainers",
  "testcontainers-modules",
@@ -840,6 +843,7 @@ dependencies = [
  "tower",
  "tracing",
  "uuid",
+ "zip",
 ]
 
 [[package]]

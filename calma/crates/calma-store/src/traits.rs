@@ -321,6 +321,10 @@ pub trait DbtRepo {
         connector_id: &str,
     ) -> Result<Vec<String>, ApiError>;
 
+    async fn count_dbt_nodes(&self, project_id: &str) -> Result<i64, ApiError>;
+
+    async fn has_active_dbt_run(&self, project_id: &str) -> Result<bool, ApiError>;
+
     #[allow(clippy::too_many_arguments)]
     async fn record_artifact_import_snapshot(
         &self,

@@ -159,11 +159,12 @@ async fn to_project_dto(
         .map_err(ApiFailure::from)?
         .map(|c| c.connector_type)
         .unwrap_or_else(|| "unknown".to_string());
-    let nodes = state
+    let node_count = state
         .store()
-        .list_dbt_nodes(&project.id)
+        .count_dbt_nodes(&project.id)
         .await
-        .map_err(ApiFailure::from)?;
+        .map_err(ApiFailure::from)?
+        .max(0) as usize;
     let last_run_status = state
         .store()
         .list_dbt_runs(&project.id, 1)
@@ -185,7 +186,7 @@ async fn to_project_dto(
         threads: project.threads,
         timeout_secs: project.timeout_secs,
         allow_network_packages: project.allow_network_packages,
-        node_count: nodes.len(),
+        node_count,
         last_manifest_at: project.last_manifest_at.clone(),
         last_run_status,
         created_at: project.created_at.clone(),
@@ -563,6 +564,18 @@ pub async fn upload_dbt_bundle(
             "bundle upload is only supported for managed_bundle dbt projects",
         ));
     }
+    if state
+        .store()
+        .has_active_dbt_run(&id)
+        .await
+        .map_err(ApiFailure::from)?
+    {
+        return Err(ApiFailure::from(ApiError::new(
+            409,
+            ErrorCode::DbtAlreadyRunning,
+            "a dbt run is already queued or running for this project",
+        )));
+    }
 
     let max_bytes = usize::try_from(state.config().max_upload_bytes).unwrap_or(usize::MAX);
     let mut file_bytes: Option<Vec<u8>> = None;
@@ -674,8 +687,20 @@ pub async fn import_dbt_artifacts(
     let manifest_raw =
         manifest_bytes.ok_or_else(|| validation("multipart field 'manifest' is required"))?;
     let now = now_rfc3339();
-    let parsed_manifest = parse_manifest_json(&id, &manifest_raw, &now)
-        .map_err(|e| ApiFailure::from(e.into_api_error()))?;
+    let project_id_for_parse = id.clone();
+    let now_for_parse = now.clone();
+    let parsed_manifest = tokio::task::spawn_blocking(move || {
+        parse_manifest_json(&project_id_for_parse, &manifest_raw, &now_for_parse)
+    })
+    .await
+    .map_err(|e| {
+        ApiFailure::from(ApiError::new(
+            500,
+            ErrorCode::InternalError,
+            format!("manifest parse task failed: {e}"),
+        ))
+    })?
+    .map_err(|e| ApiFailure::from(e.into_api_error()))?;
 
     // Decrypt target connector secret solely for redacting any accidental leak in run_results.
     let secret_opt = if let Some(conn) = state
@@ -692,12 +717,22 @@ pub async fn import_dbt_artifacts(
     };
 
     let run_results = if let Some(rr_raw) = run_results_bytes {
-        let secrets: Vec<&str> = secret_opt
-            .as_ref()
-            .map(|s| vec![s.expose()])
-            .unwrap_or_default();
-        parse_run_results_json("", &rr_raw, &secrets)
-            .map_err(|e| ApiFailure::from(e.into_api_error()))?
+        tokio::task::spawn_blocking(move || {
+            let secrets: Vec<&str> = secret_opt
+                .as_ref()
+                .map(|s| vec![s.expose()])
+                .unwrap_or_default();
+            parse_run_results_json("", &rr_raw, &secrets)
+        })
+        .await
+        .map_err(|e| {
+            ApiFailure::from(ApiError::new(
+                500,
+                ErrorCode::InternalError,
+                format!("run_results parse task failed: {e}"),
+            ))
+        })?
+        .map_err(|e| ApiFailure::from(e.into_api_error()))?
     } else {
         Vec::new()
     };

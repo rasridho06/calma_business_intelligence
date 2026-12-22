@@ -567,6 +567,7 @@ async fn sql_contract_engine_detects_row_14999_violations_and_handles_nulls_and_
         "SELECT order_id, status, coupon_code, updated_at FROM orders",
         &contract,
         &caps,
+        false,
     )
     .await
     .unwrap();
@@ -632,6 +633,7 @@ async fn sql_contract_engine_detects_row_14999_violations_and_handles_nulls_and_
         "SELECT order_id, status, updated_at FROM orders WHERE 1 = 0",
         &empty_contract,
         &caps,
+        false,
     )
     .await
     .unwrap();
@@ -647,4 +649,160 @@ async fn sql_contract_engine_detects_row_14999_violations_and_handles_nulls_and_
         v.rule.as_str(),
         "null_violation" | "uniqueness_violation" | "accepted_values_violation"
     )));
+}
+
+#[tokio::test]
+async fn review_fixes_is_queryable_acl_trailing_comment_and_dir_entry_bomb() {
+    use calma_bi::{ColumnContractDef, ContractColumnType, DatasetContractDef};
+    use calma_connector::{
+        materialize_uploaded_file, EngineContext, LocalFileEngine, SqlDialect, UploadFormat,
+    };
+    use calma_core::{QueryCaps, SecretString};
+    use calma_dbt::{evaluate_sql_contract, extract_dbt_bundle_with_limits};
+    use calma_store::ConnectorRecord;
+
+    // 1. Important #7: Directory entries count toward MAX_BUNDLE_FILES (EC-3)
+    let mut dir_zip_buf = Cursor::new(Vec::new());
+    {
+        let mut w = zip::ZipWriter::new(&mut dir_zip_buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        w.start_file("dbt_project.yml", opts).unwrap();
+        w.write_all(DBT_PROJECT_YML).unwrap();
+        for i in 0..12 {
+            w.add_directory(format!("empty_dir_{i}/"), opts).unwrap();
+        }
+        w.finish().unwrap();
+    }
+    let dir_dest = TempDir::new().unwrap();
+    let err = extract_dbt_bundle_with_limits(
+        &dir_zip_buf.into_inner(),
+        Some("dirs.zip"),
+        &dir_dest.path().join("src"),
+        1024 * 1024,
+        10,
+    )
+    .unwrap_err();
+    assert_eq!(err.into_api_error().code, ErrorCode::ByteLimitExceeded);
+
+    // 2. Important #8 (Review Focus #1): Lying ZIP header (declared uncompressed_size = 64, actual > 100 KiB)
+    let mut lying_zip = build_zip(&[
+        ("dbt_project.yml", DBT_PROJECT_YML),
+        ("models/big.sql", &vec![b'a'; 200 * 1024]),
+    ]);
+    // Tamper the uncompressed size field in both local file header (offset 22) and central dir
+    // for models/big.sql (204800 = 0x00032000 LE -> 0x00000040 = 64).
+    let needle = (200u32 * 1024).to_le_bytes();
+    let forged = 64u32.to_le_bytes();
+    let mut patched = 0usize;
+    for i in 0..lying_zip.len().saturating_sub(4) {
+        if lying_zip[i..i + 4] == needle {
+            lying_zip[i..i + 4].copy_from_slice(&forged);
+            patched += 1;
+        }
+    }
+    assert!(
+        patched >= 1,
+        "expected to forge ZIP uncompressed size header"
+    );
+    let lying_dest = TempDir::new().unwrap();
+    let err = extract_dbt_bundle_with_limits(
+        &lying_zip,
+        Some("lying.zip"),
+        &lying_dest.path().join("src"),
+        16 * 1024,
+        100,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err.into_api_error().code,
+        ErrorCode::ByteLimitExceeded | ErrorCode::ValidationError
+    ));
+    assert!(!lying_dest.path().join("src").exists());
+
+    // 3. Critical #1 (is_queryable = false blocked for non-admin) & Important #6 (trailing SQL -- comment)
+    let tmp = TempDir::new().unwrap();
+    let csv_path = tmp.path().join("mini.csv");
+    std::fs::write(&csv_path, "id,status\n1,paid\n").unwrap();
+    let mut table = materialize_uploaded_file(
+        &csv_path,
+        UploadFormat::Csv,
+        &tmp.path().join("parquet"),
+        "c1",
+        "t1",
+        "mini",
+    )
+    .await
+    .unwrap();
+
+    let connector = ConnectorRecord {
+        id: "c1".into(),
+        name: "local".into(),
+        connector_type: "local_file".into(),
+        host: None,
+        port: None,
+        database_name: None,
+        schema_name: None,
+        username: None,
+        password_ciphertext: None,
+        password_nonce: None,
+        key_id: None,
+        tls: false,
+        status: "connected".into(),
+        last_error: None,
+        last_tested_at: None,
+        created_by: "u1".into(),
+        created_at: "2026-12-22T00:00:00.000Z".into(),
+        updated_at: "2026-12-22T00:00:00.000Z".into(),
+    };
+    let contract = DatasetContractDef {
+        columns: vec![ColumnContractDef {
+            name: "status".into(),
+            expected_type: ContractColumnType::String,
+            nullable: false,
+            unique: None,
+            accepted_values: Some(vec!["paid".into(), r"back\slash".into()]),
+            description: None,
+        }],
+        freshness: None,
+    };
+    let engine = LocalFileEngine::new();
+    let caps = QueryCaps::new(30_000, 50_000, 20_971_520);
+
+    // Trailing -- comment must not swallow `) AS _calma_probe`
+    let tables_ok = vec![table.clone()];
+    let ctx_ok =
+        EngineContext::new(&connector, SecretString::new(""), None).with_tables(&tables_ok);
+    let (passed, rows, _, _) = evaluate_sql_contract(
+        &engine,
+        &ctx_ok,
+        SqlDialect::LocalFile,
+        "SELECT id, status FROM mini -- trailing comment",
+        &contract,
+        &caps,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(passed);
+    assert_eq!(rows, 1);
+
+    // Non-queryable table must be rejected with 403 FORBIDDEN for non-admin (Critical #1)
+    table.is_queryable = false;
+    let tables_blocked = vec![table];
+    let ctx_blocked =
+        EngineContext::new(&connector, SecretString::new(""), None).with_tables(&tables_blocked);
+    let err = evaluate_sql_contract(
+        &engine,
+        &ctx_blocked,
+        SqlDialect::LocalFile,
+        "SELECT id, status FROM mini",
+        &contract,
+        &caps,
+        false,
+    )
+    .await
+    .unwrap_err();
+    let api_err = err.into_api_error();
+    assert_eq!(api_err.status, 403);
+    assert_eq!(api_err.code, ErrorCode::Forbidden);
 }

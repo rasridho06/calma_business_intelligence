@@ -78,6 +78,7 @@ pub async fn run_contract_check(
 
     let registry = EngineRegistry::with_default_engines();
     let caps = state.config().query_caps;
+    let is_admin = auth.user.role == UserRole::Admin;
 
     let (commit_id, dbt_run_id, passed, row_count_checked, violations, elapsed_ms) = match req
         .target_type
@@ -130,10 +131,17 @@ pub async fn run_contract_check(
                 EngineContext::new(&connector, secret, state.config().host_allowlist.as_ref())
                     .with_tables(&tables);
 
-            let (passed, rows, violations, elapsed) =
-                evaluate_sql_contract(engine.as_ref(), &ctx, dialect, &ds.sql, &contract, &caps)
-                    .await
-                    .map_err(|e| ApiFailure::from(e.into_api_error()))?;
+            let (passed, rows, violations, elapsed) = evaluate_sql_contract(
+                engine.as_ref(),
+                &ctx,
+                dialect,
+                &ds.sql,
+                &contract,
+                &caps,
+                is_admin,
+            )
+            .await
+            .map_err(|e| ApiFailure::from(e.into_api_error()))?;
             (
                 Some(row.head_commit_id),
                 None,
@@ -199,10 +207,17 @@ pub async fn run_contract_check(
                 EngineContext::new(&connector, secret, state.config().host_allowlist.as_ref())
                     .with_tables(&tables);
 
-            let (passed, rows, violations, elapsed) =
-                evaluate_dbt_model_contract(engine.as_ref(), &ctx, dialect, &node, &columns, &caps)
-                    .await
-                    .map_err(|e| ApiFailure::from(e.into_api_error()))?;
+            let (passed, rows, violations, elapsed) = evaluate_dbt_model_contract(
+                engine.as_ref(),
+                &ctx,
+                dialect,
+                &node,
+                &columns,
+                &caps,
+                is_admin,
+            )
+            .await
+            .map_err(|e| ApiFailure::from(e.into_api_error()))?;
 
             let latest_run_id = state
                 .store()

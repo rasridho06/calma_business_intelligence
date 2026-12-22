@@ -2750,6 +2750,25 @@ impl DbtRepo for SqliteStore {
         .map_err(db_error)
     }
 
+    async fn count_dbt_nodes(&self, project_id: &str) -> Result<i64, ApiError> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM dbt_nodes WHERE project_id = ?")
+            .bind(project_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db_error)
+    }
+
+    async fn has_active_dbt_run(&self, project_id: &str) -> Result<bool, ApiError> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM dbt_runs WHERE project_id = ? AND status IN ('queued', 'running')",
+        )
+        .bind(project_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_error)?;
+        Ok(count > 0)
+    }
+
     async fn record_artifact_import_snapshot(
         &self,
         project_id: &str,

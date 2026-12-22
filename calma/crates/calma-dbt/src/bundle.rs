@@ -302,16 +302,16 @@ pub fn extract_dbt_bundle_with_limits(
             let Some(rel) = sanitize_archive_rel_path(&entry_name)? else {
                 continue;
             };
+            file_count += 1;
+            if file_count > max_files {
+                return Err(DbtError::ByteLimitExceeded(format!(
+                    "bundle entry count exceeds ceiling of {max_files} entries"
+                )));
+            }
             if entry.is_dir() {
                 fs::create_dir_all(staging.path().join(&rel))
                     .map_err(|e| DbtError::Upstream(format!("failed to create dir: {e}")))?;
                 continue;
-            }
-            file_count += 1;
-            if file_count > max_files {
-                return Err(DbtError::ByteLimitExceeded(format!(
-                    "bundle entry count exceeds ceiling of {max_files} files"
-                )));
             }
             if is_profiles_yml(&rel) {
                 stripped_profiles_yml = true;
@@ -344,16 +344,16 @@ pub fn extract_dbt_bundle_with_limits(
             let Some(rel) = sanitize_archive_rel_path(raw_str)? else {
                 continue;
             };
+            file_count += 1;
+            if file_count > max_files {
+                return Err(DbtError::ByteLimitExceeded(format!(
+                    "bundle entry count exceeds ceiling of {max_files} entries"
+                )));
+            }
             if entry_type.is_dir() {
                 fs::create_dir_all(staging.path().join(&rel))
                     .map_err(|e| DbtError::Upstream(format!("failed to create dir: {e}")))?;
                 continue;
-            }
-            file_count += 1;
-            if file_count > max_files {
-                return Err(DbtError::ByteLimitExceeded(format!(
-                    "bundle entry count exceeds ceiling of {max_files} files"
-                )));
             }
             if is_profiles_yml(&rel) {
                 stripped_profiles_yml = true;
@@ -385,11 +385,22 @@ pub fn extract_dbt_bundle_with_limits(
     let bundle_hash = hex::encode(hasher.finalize());
 
     if dest_dir.exists() {
-        fs::remove_dir_all(dest_dir)
-            .map_err(|e| DbtError::Upstream(format!("failed to clear previous bundle dir: {e}")))?;
+        let backup = parent.join(format!(".calma-dbt-bak-{}", uuid::Uuid::new_v4().simple()));
+        fs::rename(dest_dir, &backup).map_err(|e| {
+            DbtError::Upstream(format!("failed to stage previous bundle backup: {e}"))
+        })?;
+        if let Err(err) = fs::rename(&project_root, dest_dir) {
+            let _ = fs::rename(&backup, dest_dir);
+            return Err(DbtError::Upstream(format!(
+                "failed to commit extracted bundle dir: {err}"
+            )));
+        }
+        let _ = fs::remove_dir_all(&backup);
+    } else {
+        fs::rename(&project_root, dest_dir).map_err(|e| {
+            DbtError::Upstream(format!("failed to commit extracted bundle dir: {e}"))
+        })?;
     }
-    fs::rename(&project_root, dest_dir)
-        .map_err(|e| DbtError::Upstream(format!("failed to commit extracted bundle dir: {e}")))?;
 
     Ok(ExtractedBundleInfo {
         bundle_hash,

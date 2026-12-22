@@ -894,3 +894,254 @@ async fn ac_10_ac_11_and_ec_11_vcs_dataset_contracts_and_15k_row_sql_verificatio
     assert_eq!(uniq_blame["authorEmail"], "bob@calma.test");
     assert_eq!(uniq_blame["commitId"], c3_id);
 }
+
+#[tokio::test]
+async fn review_fixes_acl_csrf_active_bundle_lock_and_ec09_ec11_api_coverage() {
+    let app =
+        TestApp::with_env(&[("CALMA_CONNECTOR_HOST_ALLOWLIST", "10.99.0.0/16".to_string())]).await;
+    let (admin, alice, _bob, viewer) = app.bootstrap_and_users().await;
+
+    // 1. CSRF check: mutating POST without Origin is rejected with 403
+    let no_origin_req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/dbt-projects")
+        .header(header::COOKIE, &alice)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "name": "NoOrigin",
+                "sourceMode": "managed_bundle",
+                "targetConnectorId": "x",
+                "targetSchema": "s"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let no_origin_resp = app.send(no_origin_req).await;
+    assert_eq!(no_origin_resp.status, StatusCode::FORBIDDEN);
+
+    // 2. Upload CSV + toggle is_queryable = false -> editor gets 403 on /contracts/check (Critical #1)
+    let up = app
+        .multipart_req(
+            "/api/v1/connectors/upload",
+            &alice,
+            &[
+                ("name", None, b"acl-local"),
+                ("tableName", None, b"orders"),
+                (
+                    "file",
+                    Some("orders.csv"),
+                    b"id,status,updated_at\n1,paid,2026-12-22T00:00:00Z\n",
+                ),
+            ],
+        )
+        .await;
+    assert_eq!(up.status, StatusCode::CREATED);
+    let up_json = up.json();
+    let conn_id = up_json["id"].as_str().unwrap().to_string();
+    let table_id = up_json["tables"][0]["id"].as_str().unwrap().to_string();
+
+    let c1 = app
+        .json_req(
+            "POST",
+            "/api/v1/commits",
+            Some(&alice),
+            Some(json!({
+                "parentCommitId": null,
+                "message": "Create ACL dataset + empty dataset",
+                "mutations": [
+                    {
+                        "assetType": "dataset",
+                        "assetId": "ds-acl",
+                        "action": "create",
+                        "baseBlobHash": null,
+                        "payload": {
+                            "name": "ACL Orders",
+                            "connectorId": conn_id,
+                            "sql": "SELECT id, status, updated_at FROM orders -- comment",
+                            "contract": {
+                                "columns": [
+                                    { "name": "id", "expectedType": "int64", "nullable": false, "unique": true }
+                                ]
+                            }
+                        }
+                    },
+                    {
+                        "assetType": "dataset",
+                        "assetId": "ds-empty",
+                        "action": "create",
+                        "baseBlobHash": null,
+                        "payload": {
+                            "name": "Empty Orders",
+                            "connectorId": conn_id,
+                            "sql": "SELECT id, status, updated_at FROM orders WHERE 1 = 0",
+                            "contract": {
+                                "columns": [
+                                    { "name": "id", "expectedType": "int64", "nullable": false, "unique": true }
+                                ],
+                                "freshness": {
+                                    "timestampColumn": "updated_at",
+                                    "maxAgeSeconds": 3600
+                                }
+                            }
+                        }
+                    }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(c1.status, StatusCode::CREATED);
+
+    // EC-11: 0-row freshness check over HTTP returns freshness_violation with actual="no_rows"
+    let empty_chk = app
+        .json_req(
+            "POST",
+            "/api/v1/contracts/check",
+            Some(&alice),
+            Some(json!({ "targetType": "dataset", "targetId": "ds-empty" })),
+        )
+        .await;
+    assert_eq!(empty_chk.status, StatusCode::OK);
+    let empty_json = empty_chk.json();
+    assert_eq!(empty_json["passed"], false);
+    assert_eq!(empty_json["rowCountChecked"], 0);
+    assert!(empty_json["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["rule"] == "freshness_violation" && v["actual"] == "no_rows"));
+
+    // Admin sets is_queryable = false on `orders`
+    let toggle = app
+        .json_req(
+            "PATCH",
+            &format!("/api/v1/connectors/{conn_id}/tables/{table_id}"),
+            Some(&admin),
+            Some(json!({ "isQueryable": false })),
+        )
+        .await;
+    assert_eq!(toggle.status, StatusCode::OK);
+
+    // Editor MUST receive 403 FORBIDDEN on /contracts/check; Admin still gets 200 OK
+    let ed_chk = app
+        .json_req(
+            "POST",
+            "/api/v1/contracts/check",
+            Some(&alice),
+            Some(json!({ "targetType": "dataset", "targetId": "ds-acl" })),
+        )
+        .await;
+    assert_eq!(ed_chk.status, StatusCode::FORBIDDEN);
+
+    let adm_chk = app
+        .json_req(
+            "POST",
+            "/api/v1/contracts/check",
+            Some(&admin),
+            Some(json!({ "targetType": "dataset", "targetId": "ds-acl" })),
+        )
+        .await;
+    assert_eq!(adm_chk.status, StatusCode::OK);
+    assert_eq!(adm_chk.json()["passed"], true);
+
+    // 3. PATCH & DELETE /dbt-projects/{id}, editor allowNetworkPackages=true -> 403,
+    //    admin local_path without CALMA_DBT_PROJECTS_ROOT -> 400, viewer 403 on /nodes
+    let pg = app
+        .json_req(
+            "POST",
+            "/api/v1/connectors",
+            Some(&admin),
+            Some(json!({
+                "name": "pg-allowlisted",
+                "type": "postgres",
+                "host": "10.99.0.5",
+                "port": 5432,
+                "database": "app",
+                "username": "postgres",
+                "password": "pw"
+            })),
+        )
+        .await;
+    assert_eq!(pg.status, StatusCode::CREATED);
+    let pg_id = pg.json()["id"].as_str().unwrap().to_string();
+
+    let ed_net = app
+        .json_req(
+            "POST",
+            "/api/v1/dbt-projects",
+            Some(&alice),
+            Some(json!({
+                "name": "NetPkg",
+                "sourceMode": "managed_bundle",
+                "targetConnectorId": pg_id,
+                "targetSchema": "analytics",
+                "allowNetworkPackages": true
+            })),
+        )
+        .await;
+    assert_eq!(ed_net.status, StatusCode::FORBIDDEN);
+
+    let adm_no_root = app
+        .json_req(
+            "POST",
+            "/api/v1/dbt-projects",
+            Some(&admin),
+            Some(json!({
+                "name": "NoRootLocal",
+                "sourceMode": "local_path",
+                "localPath": "/tmp",
+                "targetConnectorId": pg_id,
+                "targetSchema": "analytics"
+            })),
+        )
+        .await;
+    assert_eq!(adm_no_root.status, StatusCode::BAD_REQUEST);
+
+    let proj = app
+        .json_req(
+            "POST",
+            "/api/v1/dbt-projects",
+            Some(&alice),
+            Some(json!({
+                "name": "PatchDelProj",
+                "sourceMode": "managed_bundle",
+                "targetConnectorId": pg_id,
+                "targetSchema": "analytics"
+            })),
+        )
+        .await;
+    assert_eq!(proj.status, StatusCode::CREATED);
+    let proj_id = proj.json()["id"].as_str().unwrap().to_string();
+
+    let patch = app
+        .json_req(
+            "PATCH",
+            &format!("/api/v1/dbt-projects/{proj_id}"),
+            Some(&alice),
+            Some(json!({ "targetSchema": "marts", "threads": 2 })),
+        )
+        .await;
+    assert_eq!(patch.status, StatusCode::OK);
+    assert_eq!(patch.json()["targetSchema"], "marts");
+    assert_eq!(patch.json()["threads"], 2);
+
+    let v_nodes = app
+        .json_req(
+            "GET",
+            &format!("/api/v1/dbt-projects/{proj_id}/nodes"),
+            Some(&viewer),
+            None,
+        )
+        .await;
+    assert_eq!(v_nodes.status, StatusCode::FORBIDDEN);
+
+    let del = app
+        .json_req(
+            "DELETE",
+            &format!("/api/v1/dbt-projects/{proj_id}"),
+            Some(&alice),
+            None,
+        )
+        .await;
+    assert_eq!(del.status, StatusCode::NO_CONTENT);
+}

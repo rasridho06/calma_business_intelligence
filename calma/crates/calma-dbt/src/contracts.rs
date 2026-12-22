@@ -165,8 +165,17 @@ fn quote_ident(dialect: SqlDialect, ident: &str) -> Result<String, DbtError> {
     }
 }
 
-fn quote_sql_string(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+fn quote_sql_string(dialect: SqlDialect, value: &str) -> Result<String, DbtError> {
+    if value.contains('\0') {
+        return Err(DbtError::Validation(
+            "contract acceptedValues entry contains NUL byte".into(),
+        ));
+    }
+    let escaped = match dialect {
+        SqlDialect::ClickHouse => value.replace('\\', "\\\\").replace('\'', "''"),
+        SqlDialect::Postgres | SqlDialect::LocalFile => value.replace('\'', "''"),
+    };
+    Ok(format!("'{escaped}'"))
 }
 
 fn text_cast_type(dialect: SqlDialect) -> &'static str {
@@ -301,6 +310,7 @@ pub async fn evaluate_sql_contract(
     relation_sql: &str,
     contract: &DatasetContractDef,
     caps: &QueryCaps,
+    is_admin: bool,
 ) -> Result<(bool, i64, Vec<ContractViolationRecord>, u64), DbtError> {
     let skip_type_check_for: HashMap<String, bool> = HashMap::new();
     evaluate_sql_contract_inner(
@@ -311,6 +321,7 @@ pub async fn evaluate_sql_contract(
         contract,
         &skip_type_check_for,
         caps,
+        is_admin,
     )
     .await
 }
@@ -325,6 +336,7 @@ pub async fn evaluate_dbt_model_contract(
     node: &DbtNodeRecord,
     columns: &[DbtNodeColumnRecord],
     caps: &QueryCaps,
+    is_admin: bool,
 ) -> Result<(bool, i64, Vec<ContractViolationRecord>, u64), DbtError> {
     let contract = synthesize_dbt_model_contract(node, columns)?;
     let relation_sql = build_dbt_model_relation_sql(dialect, node)?;
@@ -342,10 +354,12 @@ pub async fn evaluate_dbt_model_contract(
         &contract,
         &skip_type_check_for,
         caps,
+        is_admin,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn evaluate_sql_contract_inner(
     engine: &dyn ConnectorEngine,
     ctx: &EngineContext<'_>,
@@ -354,6 +368,7 @@ async fn evaluate_sql_contract_inner(
     contract: &DatasetContractDef,
     skip_type_check_for: &HashMap<String, bool>,
     caps: &QueryCaps,
+    is_admin: bool,
 ) -> Result<(bool, i64, Vec<ContractViolationRecord>, u64), DbtError> {
     let started = Instant::now();
     let trimmed_sql = relation_sql.trim().trim_end_matches(';');
@@ -364,12 +379,12 @@ async fn evaluate_sql_contract_inner(
     }
 
     // Guard the inner relation SQL first (`NFR-4`).
-    guard(trimmed_sql, dialect, ctx.tables, true)
+    guard(trimmed_sql, dialect, ctx.tables, is_admin)
         .map_err(|e| map_engine_error(e.into_engine_error()))?;
 
     // Step 1: Schema probe (`LIMIT 0`) — also verifies host allowlist (`EC-9`).
-    let probe_sql = format!("SELECT * FROM ({trimmed_sql}) AS _calma_probe LIMIT 0");
-    guard(&probe_sql, dialect, ctx.tables, true)
+    let probe_sql = format!("SELECT * FROM (\n{trimmed_sql}\n) AS _calma_probe LIMIT 0");
+    guard(&probe_sql, dialect, ctx.tables, is_admin)
         .map_err(|e| map_engine_error(e.into_engine_error()))?;
     let probe_out = engine
         .execute(ctx, &probe_sql, caps)
@@ -457,8 +472,8 @@ async fn evaluate_sql_contract_inner(
             let slot_idx = agg_selects.len();
             let literals = allowed
                 .iter()
-                .map(|v| quote_sql_string(v))
-                .collect::<Vec<_>>()
+                .map(|v| quote_sql_string(dialect, v))
+                .collect::<Result<Vec<_>, DbtError>>()?
                 .join(", ");
             agg_selects.push(format!(
                 "COALESCE(SUM(CASE WHEN {qcol} IS NOT NULL AND CAST({qcol} AS {cast_ty}) NOT IN ({literals}) THEN 1 ELSE 0 END), 0) AS _c_acc_{idx}"
@@ -498,10 +513,10 @@ async fn evaluate_sql_contract_inner(
 
     // Step 2: Execute single-pass guarded read-only aggregate SQL (`FR-13`, `NFR-4`).
     let agg_sql = format!(
-        "SELECT {} FROM ({trimmed_sql}) AS _calma_contract_src",
+        "SELECT {} FROM (\n{trimmed_sql}\n) AS _calma_contract_src",
         agg_selects.join(", ")
     );
-    guard(&agg_sql, dialect, ctx.tables, true)
+    guard(&agg_sql, dialect, ctx.tables, is_admin)
         .map_err(|e| map_engine_error(e.into_engine_error()))?;
     let agg_out = engine
         .execute(ctx, &agg_sql, caps)
