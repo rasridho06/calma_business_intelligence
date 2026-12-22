@@ -7,12 +7,16 @@ pub mod traits;
 
 pub use models::{
     compute_tree_content_hash, AssetBlobRecord, AssetChangeHistoryRow, AssetChangeSummary,
-    AssetKind, AuditEvent, ChangeAction, ConnectorRecord, CursorType, DiscoveredColumn,
-    DiscoveredTable, MaterializedAssetRow, NewWorkspaceCommit, PreparedAssetChange,
-    PublishedDashboardSummary, SchemaPolicy, Session, SyncMode, SyncPipeline, SyncRun,
-    SyncRunCompletion, SyncRunStatus, TreeEntry, User, UserRole, WorkspaceCommitRecord,
+    AssetKind, AuditEvent, ChangeAction, ConnectorRecord, ContractCheckRunRecord,
+    ContractTargetType, ContractViolationRecord, CursorType, DbtCommand, DbtNodeColumnRecord,
+    DbtNodeRecord, DbtProjectRecord, DbtResourceType, DbtRunNodeResultRecord, DbtRunRecord,
+    DbtRunStatus, DbtSourceMode, DiscoveredColumn, DiscoveredTable, MaterializedAssetRow,
+    NewWorkspaceCommit, PreparedAssetChange, PublishedDashboardSummary, SchemaPolicy, Session,
+    SyncMode, SyncPipeline, SyncRun, SyncRunCompletion, SyncRunStatus, TreeEntry, User, UserRole,
+    WorkspaceCommitRecord,
 };
 pub use sqlite::SqliteStore;
 pub use traits::{
-    AuditRepo, ConnectorRepo, DashboardReadRepo, SessionRepo, SyncRepo, UserRepo, WorkspaceRepo,
+    AuditRepo, ConnectorRepo, ContractRepo, DashboardReadRepo, DbtRepo, SessionRepo, SyncRepo,
+    UserRepo, WorkspaceRepo,
 };

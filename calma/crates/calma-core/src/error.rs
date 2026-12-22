@@ -19,6 +19,10 @@ pub enum ErrorCode {
     SchemaDrift,
     RateLimited,
     UpstreamError,
+    DbtRuntimeUnavailable,
+    DbtAlreadyRunning,
+    DbtRunTimeout,
+    UnsupportedDbtArtifactVersion,
     /// The route exists, but the feature is not implemented yet (the
     /// Milestone M2–M4 stubs answer `501`).
     NotImplemented,

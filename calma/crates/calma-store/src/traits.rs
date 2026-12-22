@@ -9,8 +9,10 @@ use calma_core::ApiError;
 
 use crate::models::{
     AssetBlobRecord, AssetChangeHistoryRow, AssetKind, AuditEvent, ConnectorRecord,
-    DiscoveredTable, MaterializedAssetRow, NewWorkspaceCommit, PublishedDashboardSummary, Session,
-    SyncPipeline, SyncRun, SyncRunCompletion, TreeEntry, User, WorkspaceCommitRecord,
+    ContractCheckRunRecord, ContractTargetType, DbtNodeColumnRecord, DbtNodeRecord,
+    DbtProjectRecord, DbtRunNodeResultRecord, DbtRunRecord, DiscoveredTable, MaterializedAssetRow,
+    NewWorkspaceCommit, PublishedDashboardSummary, Session, SyncPipeline, SyncRun,
+    SyncRunCompletion, TreeEntry, User, WorkspaceCommitRecord,
 };
 
 /// CRUD access to the `users` table.
@@ -303,4 +305,74 @@ pub trait WorkspaceRepo {
         &self,
         connector_id: &str,
     ) -> Result<Vec<String>, ApiError>;
+}
+
+/// Access to `dbt_projects`, `dbt_runs`, parsed `dbt_nodes`/`dbt_node_columns`,
+/// and `dbt_run_node_results` (`Spec 02 FR-1`, `FR-5`, `FR-7`, `FR-8`, `FR-9`).
+#[async_trait]
+pub trait DbtRepo {
+    async fn create_dbt_project(&self, project: &DbtProjectRecord) -> Result<(), ApiError>;
+    async fn get_dbt_project(&self, id: &str) -> Result<Option<DbtProjectRecord>, ApiError>;
+    async fn list_dbt_projects(&self) -> Result<Vec<DbtProjectRecord>, ApiError>;
+    async fn update_dbt_project(&self, project: &DbtProjectRecord) -> Result<bool, ApiError>;
+    async fn delete_dbt_project(&self, id: &str) -> Result<bool, ApiError>;
+    async fn list_dbt_projects_for_connector(
+        &self,
+        connector_id: &str,
+    ) -> Result<Vec<String>, ApiError>;
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record_artifact_import_snapshot(
+        &self,
+        project_id: &str,
+        manifest_hash: &str,
+        imported_at: &str,
+        triggered_by: &str,
+        nodes: &[DbtNodeRecord],
+        columns: &[DbtNodeColumnRecord],
+        run_results: &[DbtRunNodeResultRecord],
+    ) -> Result<DbtRunRecord, ApiError>;
+
+    async fn list_dbt_nodes(
+        &self,
+        project_id: &str,
+    ) -> Result<
+        Vec<(
+            DbtNodeRecord,
+            Vec<DbtNodeColumnRecord>,
+            Option<DbtRunNodeResultRecord>,
+        )>,
+        ApiError,
+    >;
+
+    async fn get_dbt_node(
+        &self,
+        project_id: &str,
+        unique_id: &str,
+    ) -> Result<Option<(DbtNodeRecord, Vec<DbtNodeColumnRecord>)>, ApiError>;
+
+    async fn list_dbt_runs(
+        &self,
+        project_id: &str,
+        limit: i64,
+    ) -> Result<Vec<DbtRunRecord>, ApiError>;
+
+    async fn get_dbt_run(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<(DbtRunRecord, Vec<DbtRunNodeResultRecord>)>, ApiError>;
+}
+
+/// Access to `contract_check_runs` (`Spec 02 FR-13`).
+#[async_trait]
+pub trait ContractRepo {
+    async fn insert_contract_check_run(&self, run: &ContractCheckRunRecord)
+        -> Result<(), ApiError>;
+
+    async fn list_contract_check_runs(
+        &self,
+        target_type: ContractTargetType,
+        target_id: &str,
+        limit: i64,
+    ) -> Result<Vec<ContractCheckRunRecord>, ApiError>;
 }

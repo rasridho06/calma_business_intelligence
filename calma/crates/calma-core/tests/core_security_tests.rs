@@ -368,3 +368,73 @@ fn the_upload_ceiling_defaults_to_200_mb_and_is_configurable() {
     let config = AppConfig::from_env_map(&env).unwrap();
     assert_eq!(config.max_upload_bytes, 1024);
 }
+
+// ---------------------------------------------------------------------------
+// Spec 02 M1: dbt runtime & project root configuration + ErrorCode variants.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn spec02_dbt_config_env_vars_parse_and_validate() {
+    let mut env = base_prod_env();
+    env.insert(
+        "CALMA_DBT_PROJECTS_ROOT".to_string(),
+        " /srv/dbt ".to_string(),
+    );
+    env.insert(
+        "CALMA_PYTHON".to_string(),
+        "/opt/calma/dbt-venv/bin/python".to_string(),
+    );
+    env.insert("CALMA_UV_BIN".to_string(), "/usr/local/bin/uv".to_string());
+    env.insert(
+        "CALMA_UV_FIND_LINKS".to_string(),
+        "/opt/wheelhouse".to_string(),
+    );
+    env.insert("CALMA_DBT_OFFLINE".to_string(), "true".to_string());
+
+    let config = AppConfig::from_env_map(&env).unwrap();
+    assert_eq!(
+        config.dbt_projects_root.as_deref(),
+        Some(std::path::Path::new("/srv/dbt"))
+    );
+    assert_eq!(
+        config.python_bin.as_deref(),
+        Some(std::path::Path::new("/opt/calma/dbt-venv/bin/python"))
+    );
+    assert_eq!(
+        config.uv_bin.as_deref(),
+        Some(std::path::Path::new("/usr/local/bin/uv"))
+    );
+    assert_eq!(
+        config.uv_find_links.as_deref(),
+        Some(std::path::Path::new("/opt/wheelhouse"))
+    );
+    assert!(config.dbt_offline);
+
+    let mut bad_env = base_prod_env();
+    bad_env.insert("CALMA_DBT_OFFLINE".to_string(), "maybe".to_string());
+    let err = AppConfig::from_env_map(&bad_env).unwrap_err();
+    assert!(
+        err.contains("CALMA_DBT_OFFLINE"),
+        "expected error mentioning CALMA_DBT_OFFLINE, got: {err}"
+    );
+}
+
+#[test]
+fn spec02_error_codes_serialize_as_screaming_snake_case() {
+    let cases = [
+        (
+            ErrorCode::DbtRuntimeUnavailable,
+            "\"DBT_RUNTIME_UNAVAILABLE\"",
+        ),
+        (ErrorCode::DbtAlreadyRunning, "\"DBT_ALREADY_RUNNING\""),
+        (ErrorCode::DbtRunTimeout, "\"DBT_RUN_TIMEOUT\""),
+        (
+            ErrorCode::UnsupportedDbtArtifactVersion,
+            "\"UNSUPPORTED_DBT_ARTIFACT_VERSION\"",
+        ),
+    ];
+    for (code, expected) in cases {
+        let json = serde_json::to_string(&code).unwrap();
+        assert_eq!(json, expected);
+    }
+}

@@ -167,6 +167,16 @@ pub struct AppConfig {
     pub query_caps: QueryCaps,
     /// The ceiling of an uploaded file in bytes (`FR-8`).
     pub max_upload_bytes: u64,
+    /// Optional host root directory confining `local_path` dbt projects (`Spec 02 FR-2`).
+    pub dbt_projects_root: Option<PathBuf>,
+    /// Optional pre-provisioned Python interpreter for `dbt` (`Spec 02 FR-4`).
+    pub python_bin: Option<PathBuf>,
+    /// Optional `uv` binary override for managed `dbt` venv provisioning (`Spec 02 FR-4`).
+    pub uv_bin: Option<PathBuf>,
+    /// Optional local wheelhouse path for air-gapped `uv pip install` (`Spec 02 FR-4`).
+    pub uv_find_links: Option<PathBuf>,
+    /// When `true`, forbids outbound network downloads during `dbt` provisioning (`Spec 02 FR-4`).
+    pub dbt_offline: bool,
 }
 
 impl fmt::Debug for AppConfig {
@@ -183,6 +193,11 @@ impl fmt::Debug for AppConfig {
             .field("shutdown_timeout_secs", &self.shutdown_timeout_secs)
             .field("query_caps", &self.query_caps)
             .field("max_upload_bytes", &self.max_upload_bytes)
+            .field("dbt_projects_root", &self.dbt_projects_root)
+            .field("python_bin", &self.python_bin)
+            .field("uv_bin", &self.uv_bin)
+            .field("uv_find_links", &self.uv_find_links)
+            .field("dbt_offline", &self.dbt_offline)
             .finish()
     }
 }
@@ -302,6 +317,16 @@ impl AppConfig {
             DEFAULT_MAX_UPLOAD_BYTES,
         )?;
 
+        let dbt_projects_root = parse_optional_path(env.get("CALMA_DBT_PROJECTS_ROOT"));
+        let python_bin = parse_optional_path(env.get("CALMA_PYTHON"));
+        let uv_bin = parse_optional_path(env.get("CALMA_UV_BIN"));
+        let uv_find_links = parse_optional_path(env.get("CALMA_UV_FIND_LINKS"));
+        let dbt_offline = parse_bool_flag(
+            env.get("CALMA_DBT_OFFLINE").map(String::as_str),
+            "CALMA_DBT_OFFLINE",
+            false,
+        )?;
+
         Ok(Self {
             env: env_mode,
             data_dir,
@@ -314,6 +339,11 @@ impl AppConfig {
             shutdown_timeout_secs,
             query_caps,
             max_upload_bytes,
+            dbt_projects_root,
+            python_bin,
+            uv_bin,
+            uv_find_links,
+            dbt_offline,
         })
     }
 }
@@ -340,6 +370,23 @@ fn parse_positive_u16(raw: Option<&str>, name: &str, default: u16) -> Result<u16
             }
             Ok(parsed)
         }
+    }
+}
+
+fn parse_optional_path(raw: Option<&String>) -> Option<PathBuf> {
+    raw.map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn parse_bool_flag(raw: Option<&str>, name: &str, default: bool) -> Result<bool, String> {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") => Ok(default),
+        Some("1") | Some("true") => Ok(true),
+        Some("0") | Some("false") => Ok(false),
+        Some(other) => Err(format!(
+            "invalid {name} '{other}': expected 'true', 'false', '1', or '0'"
+        )),
     }
 }
 
