@@ -121,11 +121,13 @@ fn parse_and_project(asset_type: AssetKind, json_str: &str) -> Result<Value, BiE
     project_for_diff_blame(asset_type, &parsed)
 }
 
-fn parse_opt_project(asset_type: AssetKind, json_opt: Option<&str>) -> Result<Value, BiError> {
-    match json_opt {
-        Some(s) => parse_and_project(asset_type, s),
-        None => Ok(Value::Null),
-    }
+fn parse_opt_project(
+    asset_type: AssetKind,
+    json_opt: Option<&str>,
+) -> Result<Option<Value>, BiError> {
+    json_opt
+        .map(|s| parse_and_project(asset_type, s))
+        .transpose()
 }
 
 fn index_blobs(blobs: &[(TreeEntry, String)]) -> HashMap<(AssetKind, &str), (&TreeEntry, &str)> {
@@ -153,51 +155,46 @@ fn sorted_union_keys<'a>(
     keys
 }
 
-fn collect_diff_fields(path: &str, before: &Value, after: &Value, out: &mut Vec<FieldDiff>) {
+fn collect_diff_fields(
+    path: &str,
+    before: Option<&Value>,
+    after: Option<&Value>,
+    out: &mut Vec<FieldDiff>,
+) {
     if before == after {
         return;
     }
     match (before, after) {
-        (Value::Object(b), Value::Object(a)) => {
+        (Some(Value::Object(b)), Some(Value::Object(a))) => {
             for key in sorted_union_keys(b.keys().map(String::as_str), a.keys().map(String::as_str))
             {
                 let child = format!("{path}/{}", escape_json_pointer(key));
-                collect_diff_fields(
-                    &child,
-                    b.get(key).unwrap_or(&Value::Null),
-                    a.get(key).unwrap_or(&Value::Null),
-                    out,
-                );
+                collect_diff_fields(&child, b.get(key), a.get(key), out);
             }
         }
-        (Value::Null, Value::Object(m)) | (Value::Object(m), Value::Null) if !m.is_empty() => {
-            let added = matches!(before, Value::Null);
+        (None, Some(Value::Object(m))) | (Some(Value::Object(m)), None) if !m.is_empty() => {
+            let added = before.is_none();
             for key in sorted_union_keys(m.keys().map(String::as_str), std::iter::empty()) {
                 let child = format!("{path}/{}", escape_json_pointer(key));
                 if let Some(val) = m.get(key) {
                     if added {
-                        collect_diff_fields(&child, &Value::Null, val, out);
+                        collect_diff_fields(&child, None, Some(val), out);
                     } else {
-                        collect_diff_fields(&child, val, &Value::Null, out);
+                        collect_diff_fields(&child, Some(val), None, out);
                     }
                 }
             }
         }
-        (Value::Array(b), Value::Array(a)) if !b.is_empty() || !a.is_empty() => {
+        (Some(Value::Array(b)), Some(Value::Array(a))) if !b.is_empty() || !a.is_empty() => {
             for idx in 0..b.len().max(a.len()) {
                 let child = format!("{path}/{idx}");
-                collect_diff_fields(
-                    &child,
-                    b.get(idx).unwrap_or(&Value::Null),
-                    a.get(idx).unwrap_or(&Value::Null),
-                    out,
-                );
+                collect_diff_fields(&child, b.get(idx), a.get(idx), out);
             }
         }
         _ => out.push(FieldDiff {
             path: path.to_string(),
-            before: before.clone(),
-            after: after.clone(),
+            before: before.cloned().unwrap_or(Value::Null),
+            after: after.cloned().unwrap_or(Value::Null),
         }),
     }
 }
@@ -230,22 +227,16 @@ fn collect_leaves(
     }
 }
 
-fn get_by_segments<'a>(root: &'a Value, segments: &[String]) -> &'a Value {
-    let mut cur = root;
+fn get_by_segments<'a>(root: Option<&'a Value>, segments: &[String]) -> Option<&'a Value> {
+    let mut cur = root?;
     for seg in segments {
         match cur {
-            Value::Object(map) => match map.get(seg) {
-                Some(next) => cur = next,
-                None => return &Value::Null,
-            },
-            Value::Array(items) => match seg.parse::<usize>().ok().and_then(|i| items.get(i)) {
-                Some(next) => cur = next,
-                None => return &Value::Null,
-            },
-            _ => return &Value::Null,
+            Value::Object(map) => cur = map.get(seg)?,
+            Value::Array(items) => cur = items.get(seg.parse::<usize>().ok()?)?,
+            _ => return None,
         }
     }
-    cur
+    Some(cur)
 }
 
 /// Computes structural diffs between two commit trees, skipping identical `blob_hash`es in O(1).
@@ -272,7 +263,7 @@ pub fn compute_structural_diff(
         let before = parse_opt_project(asset_type, before_json)?;
         let after = parse_opt_project(asset_type, after_json)?;
         let mut field_diffs = Vec::new();
-        collect_diff_fields("", &before, &after, &mut field_diffs);
+        collect_diff_fields("", before.as_ref(), after.as_ref(), &mut field_diffs);
         if change_kind != DiffChangeKind::Modified || !field_diffs.is_empty() {
             entries.push(AssetDiffEntry {
                 asset_type,
@@ -311,7 +302,8 @@ pub fn compute_field_blame(
         let newly_resolved: Vec<String> = unresolved
             .iter()
             .filter(|(_, path_segs)| {
-                get_by_segments(&before, path_segs) != get_by_segments(&after, path_segs)
+                get_by_segments(before.as_ref(), path_segs)
+                    != get_by_segments(after.as_ref(), path_segs)
             })
             .map(|(path, _)| path.clone())
             .collect();
@@ -679,5 +671,142 @@ mod tests {
         assert_eq!(deleted.action, ChangeAction::Delete);
         assert_eq!(deleted.target_blob_hash, None);
         assert_eq!(deleted.target_canonical_json, None);
+    }
+
+    #[test]
+    fn explicit_null_key_is_distinguished_from_absent_in_diff_and_blame() {
+        let base = blob(
+            AssetKind::Chart,
+            "c1",
+            json!({
+                "name": "Revenue",
+                "datasetId": "orders",
+                "chartType": "bar",
+                "metricIds": ["gmv"],
+                "dimensionColumns": [],
+                "echartsOptions": {}
+            }),
+        );
+        let with_null = blob(
+            AssetKind::Chart,
+            "c1",
+            json!({
+                "name": "Revenue",
+                "datasetId": "orders",
+                "chartType": "bar",
+                "metricIds": ["gmv"],
+                "dimensionColumns": [],
+                "echartsOptions": { "tooltip": null }
+            }),
+        );
+        let without_opts = blob(
+            AssetKind::Chart,
+            "c1",
+            json!({
+                "name": "Revenue",
+                "datasetId": "orders",
+                "chartType": "bar",
+                "metricIds": ["gmv"],
+                "dimensionColumns": []
+            }),
+        );
+
+        // Adding explicit null inside existing object emits Modified + FieldDiff.
+        let added = compute_structural_diff(
+            std::slice::from_ref(&base),
+            std::slice::from_ref(&with_null),
+        )
+        .expect("diff add null");
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].change_kind, DiffChangeKind::Modified);
+        assert_eq!(
+            added[0].field_diffs,
+            vec![FieldDiff {
+                path: "/echartsOptions/tooltip".into(),
+                before: Value::Null,
+                after: Value::Null,
+            }]
+        );
+
+        // Removing explicit null emits Modified + FieldDiff.
+        let removed = compute_structural_diff(
+            std::slice::from_ref(&with_null),
+            std::slice::from_ref(&base),
+        )
+        .expect("diff remove null");
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].change_kind, DiffChangeKind::Modified);
+        assert_eq!(
+            removed[0].field_diffs,
+            vec![FieldDiff {
+                path: "/echartsOptions/tooltip".into(),
+                before: Value::Null,
+                after: Value::Null,
+            }]
+        );
+
+        // Adding echartsOptions with only a null key also emits Modified + FieldDiff.
+        let added_obj = compute_structural_diff(
+            std::slice::from_ref(&without_opts),
+            std::slice::from_ref(&with_null),
+        )
+        .expect("diff add null obj");
+        assert_eq!(added_obj.len(), 1);
+        assert_eq!(added_obj[0].change_kind, DiffChangeKind::Modified);
+        assert_eq!(
+            added_obj[0].field_diffs,
+            vec![FieldDiff {
+                path: "/echartsOptions/tooltip".into(),
+                before: Value::Null,
+                after: Value::Null,
+            }]
+        );
+
+        // Blame attributes /echartsOptions/tooltip to c2 and stops early before poison c0.
+        let history = vec![
+            AssetChangeHistoryRow {
+                commit_id: "c2".into(),
+                author_email: "bob@example.com".into(),
+                message: "Disable tooltip".into(),
+                created_at: "2026-12-22T02:00:00Z".into(),
+                action: ChangeAction::Update,
+                before_canonical_json: Some(base.1.clone()),
+                after_canonical_json: Some(with_null.1.clone()),
+            },
+            AssetChangeHistoryRow {
+                commit_id: "c1".into(),
+                author_email: "alice@example.com".into(),
+                message: "Create chart".into(),
+                created_at: "2026-12-22T01:00:00Z".into(),
+                action: ChangeAction::Create,
+                before_canonical_json: None,
+                after_canonical_json: Some(base.1),
+            },
+            AssetChangeHistoryRow {
+                commit_id: "c0".into(),
+                author_email: "poison@example.com".into(),
+                message: "Poison".into(),
+                created_at: "2026-12-21T00:00:00Z".into(),
+                action: ChangeAction::Update,
+                before_canonical_json: Some("{invalid-json".into()),
+                after_canonical_json: Some("{invalid-json".into()),
+            },
+        ];
+
+        let blame = compute_field_blame(AssetKind::Chart, &with_null.1, &history)
+            .expect("blame attributes explicit null and stops early");
+        let tooltip = blame
+            .iter()
+            .find(|b| b.path == "/echartsOptions/tooltip")
+            .expect("tooltip blamed");
+        assert_eq!(tooltip.commit_id, "c2");
+        assert_eq!(tooltip.author_email, "bob@example.com");
+
+        let name = blame
+            .iter()
+            .find(|b| b.path == "/name")
+            .expect("name blamed");
+        assert_eq!(name.commit_id, "c1");
+        assert_eq!(name.author_email, "alice@example.com");
     }
 }
