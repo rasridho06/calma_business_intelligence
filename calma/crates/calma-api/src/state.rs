@@ -29,6 +29,8 @@ pub struct AppState {
     /// `None` means "bootstrap is not available" — the plain token is never
     /// kept in memory beyond the configuration itself.
     bootstrap_token_hash: Option<String>,
+    /// In-process lock serializing workspace read-validate-write critical sections.
+    workspace_write_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -46,6 +48,7 @@ impl AppState {
             cipher: Arc::new(cipher),
             rate_limiter: Arc::new(rate_limiter),
             bootstrap_token_hash,
+            workspace_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -72,6 +75,12 @@ impl AppState {
     /// The SHA-256 hex digest of the one-time bootstrap token, if any.
     pub fn bootstrap_token_hash(&self) -> Option<&str> {
         self.bootstrap_token_hash.as_deref()
+    }
+
+    /// Serialize read-validate-write workspace mutations across VCS commits,
+    /// rollbacks, dashboard publish/unpublish, and connector deletion.
+    pub(crate) async fn lock_workspace_write(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.workspace_write_lock.lock().await
     }
 }
 

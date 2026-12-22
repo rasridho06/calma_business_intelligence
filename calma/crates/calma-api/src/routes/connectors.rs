@@ -408,6 +408,8 @@ pub async fn delete_connector(
 ) -> ApiResult<StatusCode> {
     require_role(auth.user.role, &[UserRole::Admin, UserRole::Editor])?;
 
+    let ws_guard = state.lock_workspace_write().await;
+
     let blocking_pipelines = state
         .store()
         .list_sync_pipelines_for_connector(&id)
@@ -444,6 +446,8 @@ pub async fn delete_connector(
             "connector not found",
         )));
     }
+
+    drop(ws_guard);
 
     let parquet_dir = state.config().data_dir.join("parquet").join(&id);
     let _ = tokio::fs::remove_dir_all(&parquet_dir).await;

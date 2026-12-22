@@ -9,9 +9,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use calma_bi::{
-    canonicalize_asset, compute_field_blame, compute_structural_diff, plan_rollback_mutations,
-    validate_asset_sql_at_commit, validate_workspace_integrity, AssetDiffEntry, AssetPayload,
-    AssetTarget, BlameField,
+    canonicalize_asset, compile_chart_query, compute_field_blame, compute_structural_diff,
+    plan_rollback_mutations, validate_asset_sql_at_commit, validate_workspace_integrity,
+    AssetDiffEntry, AssetPayload, AssetTarget, BlameField,
 };
 use calma_connector::{DiscoveredTable, SqlDialect};
 use calma_core::{ApiError, ErrorCode};
@@ -191,8 +191,10 @@ async fn ensure_no_published_dashboard_deleted(
     Ok(())
 }
 
-/// Validate SQL safety on every created/updated Dataset and Metric against its
-/// backing connector dialect and table ACL (`FR-10a.5`, `AC-13`).
+/// Validate SQL safety on every created/updated Dataset, every created/updated
+/// or dataset-dependent Metric, and every created/updated or dependent Chart's
+/// composed SQL against its backing connector dialect and table ACL
+/// (`FR-10a.5`, `AC-13`).
 async fn validate_mutated_assets_sql(
     state: &AppState,
     changes: &[PreparedAssetChange],
@@ -200,52 +202,168 @@ async fn validate_mutated_assets_sql(
     connectors_by_id: &HashMap<String, ConnectorRecord>,
     is_admin: bool,
 ) -> ApiResult<()> {
-    let mut tables_cache: HashMap<String, Vec<DiscoveredTable>> = HashMap::new();
+    let mut mutated_dataset_ids: HashSet<String> = HashSet::new();
+    let mut metric_ids_to_check: HashSet<String> = HashSet::new();
+    let mut chart_ids_to_check: HashSet<String> = HashSet::new();
 
     for change in changes {
         if change.action == ChangeAction::Delete {
             continue;
         }
-        if !matches!(change.asset_type, AssetKind::Dataset | AssetKind::Metric) {
-            continue;
+        match change.asset_type {
+            AssetKind::Dataset => {
+                mutated_dataset_ids.insert(change.asset_id.clone());
+            }
+            AssetKind::Metric => {
+                metric_ids_to_check.insert(change.asset_id.clone());
+            }
+            AssetKind::Chart => {
+                chart_ids_to_check.insert(change.asset_id.clone());
+            }
+            AssetKind::Dashboard => {}
         }
-        let Some(payload) = candidate.get(&(change.asset_type, change.asset_id.clone())) else {
-            continue;
-        };
-        let connector_id = match payload {
-            AssetPayload::Dataset(ds) => ds.connector_id.as_str(),
-            AssetPayload::Metric(m) => {
-                match candidate.get(&(AssetKind::Dataset, m.dataset_id.clone())) {
-                    Some(AssetPayload::Dataset(ds)) => ds.connector_id.as_str(),
-                    _ => continue,
+    }
+
+    // Any existing metric referencing a mutated dataset must be re-validated.
+    for ((kind, asset_id), payload) in candidate {
+        if *kind == AssetKind::Metric {
+            if let AssetPayload::Metric(m) = payload {
+                if mutated_dataset_ids.contains(&m.dataset_id) {
+                    metric_ids_to_check.insert(asset_id.clone());
                 }
             }
-            AssetPayload::Chart(_) | AssetPayload::Dashboard(_) => continue,
+        }
+    }
+
+    // Any existing chart referencing a mutated dataset or re-validated metric
+    // must be re-compiled and guarded.
+    for ((kind, asset_id), payload) in candidate {
+        if *kind == AssetKind::Chart {
+            if let AssetPayload::Chart(c) = payload {
+                let dataset_changed = mutated_dataset_ids.contains(&c.dataset_id);
+                let metric_changed = c
+                    .metric_ids
+                    .iter()
+                    .any(|mid| metric_ids_to_check.contains(mid));
+                if dataset_changed || metric_changed {
+                    chart_ids_to_check.insert(asset_id.clone());
+                }
+            }
+        }
+    }
+
+    let mut tables_cache: HashMap<String, Vec<DiscoveredTable>> = HashMap::new();
+
+    async fn load_tables<'a>(
+        state: &AppState,
+        connector_id: &str,
+        cache: &'a mut HashMap<String, Vec<DiscoveredTable>>,
+    ) -> ApiResult<&'a [DiscoveredTable]> {
+        if !cache.contains_key(connector_id) {
+            let loaded = state
+                .store()
+                .list_discovered_tables(connector_id)
+                .await
+                .map_err(ApiFailure::from)?;
+            cache.insert(connector_id.to_string(), loaded);
+        }
+        cache.get(connector_id).map(Vec::as_slice).ok_or_else(|| {
+            ApiFailure::from(ApiError::new(
+                500,
+                ErrorCode::InternalError,
+                format!("failed caching discovered tables for connector '{connector_id}'"),
+            ))
+        })
+    }
+
+    // 1. Validate mutated Datasets.
+    let mut sorted_datasets: Vec<&String> = mutated_dataset_ids.iter().collect();
+    sorted_datasets.sort();
+    for ds_id in sorted_datasets {
+        let Some(payload) = candidate.get(&(AssetKind::Dataset, ds_id.clone())) else {
+            continue;
         };
-        let Some(connector) = connectors_by_id.get(connector_id) else {
+        let AssetPayload::Dataset(ds) = payload else {
+            continue;
+        };
+        let Some(connector) = connectors_by_id.get(ds.connector_id.as_str()) else {
             continue;
         };
         let dialect = SqlDialect::from_connector_type(&connector.connector_type)
             .map_err(|e| ApiFailure::from(e.into_engine_error().into_api_error()))?;
-
-        let known_tables = match tables_cache.get(connector_id) {
-            Some(existing) => existing,
-            None => {
-                let loaded = state
-                    .store()
-                    .list_discovered_tables(connector_id)
-                    .await
-                    .map_err(ApiFailure::from)?;
-                tables_cache.insert(connector_id.to_string(), loaded);
-                match tables_cache.get(connector_id) {
-                    Some(inserted) => inserted,
-                    None => continue,
-                }
-            }
-        };
-
+        let known_tables = load_tables(state, ds.connector_id.as_str(), &mut tables_cache).await?;
         validate_asset_sql_at_commit(payload, dialect, known_tables, is_admin)
             .map_err(|e| ApiFailure::from(ApiError::from(e)))?;
+    }
+
+    // 2. Validate mutated & affected Metrics.
+    let mut sorted_metrics: Vec<&String> = metric_ids_to_check.iter().collect();
+    sorted_metrics.sort();
+    for m_id in sorted_metrics {
+        let Some(payload) = candidate.get(&(AssetKind::Metric, m_id.clone())) else {
+            continue;
+        };
+        let AssetPayload::Metric(m) = payload else {
+            continue;
+        };
+        let Some(AssetPayload::Dataset(ds)) =
+            candidate.get(&(AssetKind::Dataset, m.dataset_id.clone()))
+        else {
+            continue;
+        };
+        let Some(connector) = connectors_by_id.get(ds.connector_id.as_str()) else {
+            continue;
+        };
+        let dialect = SqlDialect::from_connector_type(&connector.connector_type)
+            .map_err(|e| ApiFailure::from(e.into_engine_error().into_api_error()))?;
+        let known_tables = load_tables(state, ds.connector_id.as_str(), &mut tables_cache).await?;
+        validate_asset_sql_at_commit(payload, dialect, known_tables, is_admin)
+            .map_err(|e| ApiFailure::from(ApiError::from(e)))?;
+    }
+
+    // 3. Compile and guard mutated & affected Charts (`FR-10a.5`).
+    let mut sorted_charts: Vec<&String> = chart_ids_to_check.iter().collect();
+    sorted_charts.sort();
+    for ch_id in sorted_charts {
+        let Some(AssetPayload::Chart(chart)) = candidate.get(&(AssetKind::Chart, ch_id.clone()))
+        else {
+            continue;
+        };
+        let Some(AssetPayload::Dataset(ds)) =
+            candidate.get(&(AssetKind::Dataset, chart.dataset_id.clone()))
+        else {
+            continue;
+        };
+        let Some(connector) = connectors_by_id.get(ds.connector_id.as_str()) else {
+            continue;
+        };
+        let dialect = SqlDialect::from_connector_type(&connector.connector_type)
+            .map_err(|e| ApiFailure::from(e.into_engine_error().into_api_error()))?;
+        let known_tables = load_tables(state, ds.connector_id.as_str(), &mut tables_cache).await?;
+
+        let mut metric_refs = Vec::with_capacity(chart.metric_ids.len());
+        for mid in &chart.metric_ids {
+            let Some(AssetPayload::Metric(metric)) =
+                candidate.get(&(AssetKind::Metric, mid.clone()))
+            else {
+                continue;
+            };
+            metric_refs.push((mid.as_str(), metric));
+        }
+
+        compile_chart_query(
+            dialect,
+            ds,
+            &metric_refs,
+            chart,
+            &[],
+            &[],
+            known_tables,
+            1,
+            true,
+            is_admin,
+        )
+        .map_err(|e| ApiFailure::from(ApiError::from(e)))?;
     }
 
     Ok(())
@@ -330,6 +448,8 @@ pub async fn create_commit(
     if req.mutations.is_empty() {
         return Err(validation("commit must contain at least one mutation"));
     }
+
+    let ws_guard = state.lock_workspace_write().await;
 
     let head_id = state
         .store()
@@ -442,6 +562,8 @@ pub async fn create_commit(
         })
         .await
         .map_err(ApiFailure::from)?;
+
+    drop(ws_guard);
 
     let dto = CommitDto::from(&commit);
     insert_audit(
@@ -567,6 +689,8 @@ pub async fn rollback_commit(
 ) -> ApiResult<(StatusCode, Json<CommitDto>)> {
     require_role(auth.user.role, &[UserRole::Admin, UserRole::Editor])?;
 
+    let ws_guard = state.lock_workspace_write().await;
+
     if state
         .store()
         .get_workspace_commit(&target_commit_id)
@@ -681,6 +805,8 @@ pub async fn rollback_commit(
         })
         .await
         .map_err(ApiFailure::from)?;
+
+    drop(ws_guard);
 
     let dto = CommitDto::from(&commit);
     insert_audit(

@@ -130,6 +130,8 @@ pub async fn publish_dashboard(
 ) -> ApiResult<Json<DashboardDto>> {
     require_role(auth.user.role, &[UserRole::Admin, UserRole::Editor])?;
 
+    let ws_guard = state.lock_workspace_write().await;
+
     let head_commit_id = state
         .store()
         .get_branch_head(MAIN_BRANCH)
@@ -143,6 +145,8 @@ pub async fn publish_dashboard(
         .await
         .map_err(ApiFailure::from)?
         .ok_or_else(|| not_found("dashboard not found"))?;
+
+    drop(ws_guard);
 
     insert_audit(
         &state,
@@ -176,6 +180,8 @@ pub async fn unpublish_dashboard(
 ) -> ApiResult<StatusCode> {
     require_role(auth.user.role, &[UserRole::Admin, UserRole::Editor])?;
 
+    let ws_guard = state.lock_workspace_write().await;
+
     let updated = state
         .store()
         .set_dashboard_published_commit(&id, None, &now_rfc3339())
@@ -184,6 +190,8 @@ pub async fn unpublish_dashboard(
     if updated.is_none() {
         return Err(not_found("dashboard not found"));
     }
+
+    drop(ws_guard);
 
     insert_audit(
         &state,

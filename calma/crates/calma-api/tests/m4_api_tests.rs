@@ -1634,3 +1634,305 @@ async fn ec7_fr6_and_fr11_referential_guards_and_replacing_mergetree_warning() {
         "expected FR-11 ReplacingMergeTree warning: {ds}"
     );
 }
+
+#[tokio::test]
+async fn fr10a5_commit_guards_composed_chart_and_dependent_assets_on_dataset_change() {
+    let app = TestApp::new().await;
+    app.bootstrap_admin("admin@example.com", "StrongPass!2026")
+        .await;
+    let admin = app.login("admin@example.com", "StrongPass!2026").await;
+    let conn = app
+        .upload_csv(&admin, "Sales CSV", "sales", SALES_CSV)
+        .await;
+    let conn_id = conn["id"].as_str().unwrap().to_string();
+
+    // Seed a valid Dataset + Metric using backtick identifier quoting (accepted by GenericDialect)
+    // and a Chart referencing both.
+    let c1 = app
+        .commit(
+            &admin,
+            json!({
+                "parentCommitId": null,
+                "message": "C1 local_file dataset + backtick metric + chart",
+                "mutations": [
+                    {
+                        "assetType": "dataset",
+                        "assetId": "ds-sales",
+                        "action": "create",
+                        "baseBlobHash": null,
+                        "payload": {
+                            "name": "Sales",
+                            "connectorId": conn_id,
+                            "sql": "SELECT * FROM sales"
+                        }
+                    },
+                    {
+                        "assetType": "metric",
+                        "assetId": "m-bt",
+                        "action": "create",
+                        "baseBlobHash": null,
+                        "payload": {
+                            "name": "total_amount",
+                            "datasetId": "ds-sales",
+                            "expression": "SUM(`amount`)"
+                        }
+                    },
+                    {
+                        "assetType": "chart",
+                        "assetId": "ch-sales",
+                        "action": "create",
+                        "baseBlobHash": null,
+                        "payload": {
+                            "name": "Sales Bar",
+                            "datasetId": "ds-sales",
+                            "chartType": "bar",
+                            "metricIds": ["m-bt"],
+                            "dimensionColumns": ["region"]
+                        }
+                    }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(c1.status, StatusCode::CREATED, "{}", c1.text());
+    let c1_id = c1.json()["id"].as_str().unwrap().to_string();
+
+    // 1. Committing a Chart with an invalid/empty composition fails at commit time (400).
+    let bad_chart = app
+        .commit(
+            &admin,
+            json!({
+                "parentCommitId": c1_id,
+                "message": "invalid empty chart",
+                "mutations": [{
+                    "assetType": "chart",
+                    "assetId": "ch-empty",
+                    "action": "create",
+                    "baseBlobHash": null,
+                    "payload": {
+                        "name": "Empty",
+                        "datasetId": "ds-sales",
+                        "chartType": "table",
+                        "metricIds": [],
+                        "dimensionColumns": []
+                    }
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(
+        bad_chart.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        bad_chart.text()
+    );
+    assert_eq!(bad_chart.json()["error"]["code"], "VALIDATION_ERROR");
+
+    // 2. Committing a Chart with a NUL-byte identifier fails at commit time (400).
+    let nul_chart = app
+        .commit(
+            &admin,
+            json!({
+                "parentCommitId": c1_id,
+                "message": "invalid nul column chart",
+                "mutations": [{
+                    "assetType": "chart",
+                    "assetId": "ch-nul",
+                    "action": "create",
+                    "baseBlobHash": null,
+                    "payload": {
+                        "name": "Nul",
+                        "datasetId": "ds-sales",
+                        "chartType": "bar",
+                        "metricIds": ["m-bt"],
+                        "dimensionColumns": ["region\0drop"]
+                    }
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(
+        nul_chart.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        nul_chart.text()
+    );
+    assert_eq!(nul_chart.json()["error"]["code"], "VALIDATION_ERROR");
+
+    // 3. Updating Dataset to a PostgreSQL connector MUST re-validate unchanged dependent
+    //    Metric `m-bt` (backtick quoting fails PostgreSqlDialect) and reject with 400 QUERY_NOT_READ_ONLY.
+    let now = "2026-12-22T00:00:00.000Z";
+    let admin_id = app
+        .state
+        .store()
+        .list_users(None, 0)
+        .await
+        .unwrap()
+        .remove(0)
+        .id;
+    let pg_conn = calma_store::ConnectorRecord {
+        id: "pg-target".to_string(),
+        name: "PG".to_string(),
+        connector_type: "postgres".to_string(),
+        host: Some("127.0.0.1".to_string()),
+        port: Some(5432),
+        database_name: Some("analytics".to_string()),
+        schema_name: Some("public".to_string()),
+        username: Some("postgres".to_string()),
+        password_ciphertext: None,
+        password_nonce: None,
+        key_id: None,
+        tls: false,
+        status: "connected".to_string(),
+        last_error: None,
+        last_tested_at: Some(now.to_string()),
+        created_by: admin_id,
+        created_at: now.to_string(),
+        updated_at: now.to_string(),
+    };
+    app.state.store().create_connector(&pg_conn).await.unwrap();
+
+    let ds_h = app
+        .workspace_head_hash(&admin, "datasets", "ds-sales")
+        .await;
+    let switch_pg = app
+        .commit(
+            &admin,
+            json!({
+                "parentCommitId": c1_id,
+                "message": "switch ds-sales to postgres",
+                "mutations": [{
+                    "assetType": "dataset",
+                    "assetId": "ds-sales",
+                    "action": "update",
+                    "baseBlobHash": ds_h,
+                    "payload": {
+                        "name": "Sales",
+                        "connectorId": "pg-target",
+                        "sql": "SELECT region, amount FROM public.sales"
+                    }
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(
+        switch_pg.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        switch_pg.text()
+    );
+    assert_eq!(switch_pg.json()["error"]["code"], "QUERY_NOT_READ_ONLY");
+
+    // Confirm no extra commit was created.
+    let commits = app.send(authed_get("/api/v1/commits", &admin)).await.json();
+    assert_eq!(commits.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn concurrent_disjoint_commits_serialize_and_preserve_integrity() {
+    let app = TestApp::new().await;
+    app.bootstrap_admin("admin@example.com", "StrongPass!2026")
+        .await;
+    let admin = app.login("admin@example.com", "StrongPass!2026").await;
+    let conn = app
+        .upload_csv(&admin, "Sales CSV", "sales", SALES_CSV)
+        .await;
+    let conn_id = conn["id"].as_str().unwrap().to_string();
+
+    let c1 = app
+        .commit(
+            &admin,
+            json!({
+                "parentCommitId": null,
+                "message": "C1 seed dataset",
+                "mutations": [{
+                    "assetType": "dataset",
+                    "assetId": "ds-1",
+                    "action": "create",
+                    "baseBlobHash": null,
+                    "payload": {
+                        "name": "Sales",
+                        "connectorId": conn_id,
+                        "sql": "SELECT region, amount FROM sales"
+                    }
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(c1.status, StatusCode::CREATED, "{}", c1.text());
+    let c1_id = c1.json()["id"].as_str().unwrap().to_string();
+    let ds1_h = app.workspace_head_hash(&admin, "datasets", "ds-1").await;
+
+    let create_chart = app.commit(
+        &admin,
+        json!({
+            "parentCommitId": c1_id,
+            "message": "create chart referencing ds-1",
+            "mutations": [{
+                "assetType": "chart",
+                "assetId": "ch-1",
+                "action": "create",
+                "baseBlobHash": null,
+                "payload": {
+                    "name": "Chart 1",
+                    "datasetId": "ds-1",
+                    "chartType": "table",
+                    "metricIds": [],
+                    "dimensionColumns": ["region"]
+                }
+            }]
+        }),
+    );
+
+    let delete_dataset = app.commit(
+        &admin,
+        json!({
+            "parentCommitId": c1_id,
+            "message": "delete ds-1",
+            "mutations": [{
+                "assetType": "dataset",
+                "assetId": "ds-1",
+                "action": "delete",
+                "baseBlobHash": ds1_h,
+                "payload": null
+            }]
+        }),
+    );
+
+    let (res_a, res_b) = tokio::join!(create_chart, delete_dataset);
+    let statuses = [res_a.status, res_b.status];
+    let created_count = statuses
+        .iter()
+        .filter(|s| **s == StatusCode::CREATED)
+        .count();
+    let conflict_count = statuses
+        .iter()
+        .filter(|s| **s == StatusCode::CONFLICT)
+        .count();
+    assert_eq!(
+        (created_count, conflict_count),
+        (1, 1),
+        "expected exactly one 201 and one 409, got {statuses:?}: A={} B={}",
+        res_a.text(),
+        res_b.text()
+    );
+
+    let ws = app
+        .send(authed_get("/api/v1/workspace", &admin))
+        .await
+        .json();
+    let has_ds = ws["datasets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["id"] == "ds-1");
+    let has_ch = ws["charts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["id"] == "ch-1");
+    assert!(
+        !has_ch || has_ds,
+        "HEAD must stay referentially intact: ds-1={has_ds}, ch-1={has_ch}"
+    );
+}
