@@ -519,7 +519,7 @@ where
         let target_dir = run_dir.join("target");
         let log_dir = run_dir.join("logs");
         // Artifacts are ingested into SQLite, so nothing in the run dir outlives the run.
-        let _run_dir_guard = RemoveDirOnDrop(run_dir.clone());
+        let run_dir_guard = RemoveDirOnDrop(run_dir.clone());
         fs::create_dir_all(&target_dir)
             .and_then(|_| fs::create_dir_all(&log_dir))
             .map_err(|e| {
@@ -538,7 +538,7 @@ where
             project.threads,
         )
         .map_err(|e| (e, secret_plain.clone()))?;
-        let _profiles_guard = write_ephemeral_profiles(&profiles_dir, &profiles_yml)
+        let profiles_guard = write_ephemeral_profiles(&profiles_dir, &profiles_yml)
             .map_err(|e| (e, secret_plain.clone()))?;
 
         // 7. Wire cancellation & server shutdown watcher.
@@ -584,6 +584,7 @@ where
             if deps_res.outcome != (SubprocessOutcome::Exited { code: 0 }) {
                 let _ = watcher_stop.send(());
                 let _ = watcher_handle.await;
+                drop((profiles_guard, run_dir_guard));
                 let (status, summary) = map_subprocess_outcome(deps_res.outcome, "dbt deps");
                 self.store
                     .complete_dbt_run(&DbtRunCompletion {
@@ -741,6 +742,9 @@ where
         let (status, error_summary) =
             map_subprocess_outcome(sub_res.outcome, &format!("dbt {}", run.command.as_str()));
         let error_summary = error_summary.map(|s| redact_secret(&s, &secret_plain));
+        // Before the run turns terminal: a client that sees "finished" must not find
+        // `profiles/` still on disk (AC-4).
+        drop((profiles_guard, run_dir_guard));
 
         self.store
             .complete_dbt_run(&DbtRunCompletion {
