@@ -1096,6 +1096,7 @@ mod tests {
             description: None,
             connector_id: "conn-1".to_string(),
             sql: sql.to_string(),
+            contract: None,
         }
     }
 

@@ -10,7 +10,6 @@
 
 **Spec:**
 - Approved Spec (EN): `docs/superpowers/specs/2026-12-19-calma-spec-01-foundation-vertical-slice-v2.md`
-- Approved Spec (ID): `docs/superpowers/specs/2026-12-19-calma-spec-01-foundation-vertical-slice-v2.id.md`
 - M3 Scope: **FR-11, FR-12, FR-13, FR-19**, **EC-6, EC-10, EC-14**, **NFR-3, NFR-9, NFR-10, NFR-11**
 - M3 Exit Gate: **AC-8, AC-9, AC-14** (`docs/superpowers/specs/2026-12-19-calma-spec-01-foundation-vertical-slice-v2.md:160-206`)
 

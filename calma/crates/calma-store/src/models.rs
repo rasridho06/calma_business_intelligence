@@ -571,3 +571,380 @@ pub struct MaterializedAssetRow {
     pub updated_by: String,
     pub updated_at: String,
 }
+
+// ---------------------------------------------------------------------------
+// Spec 02 — `dbt` projects, runs, parsed catalog nodes & contract checks.
+// ---------------------------------------------------------------------------
+
+/// Source provisioning mode for a `dbt` project (`Spec 02 FR-2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbtSourceMode {
+    ManagedBundle,
+    LocalPath,
+}
+
+impl DbtSourceMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DbtSourceMode::ManagedBundle => "managed_bundle",
+            DbtSourceMode::LocalPath => "local_path",
+        }
+    }
+}
+
+impl FromStr for DbtSourceMode {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "managed_bundle" => Ok(DbtSourceMode::ManagedBundle),
+            "local_path" => Ok(DbtSourceMode::LocalPath),
+            other => Err(ApiError::new(
+                400,
+                ErrorCode::ValidationError,
+                format!("unknown dbt source mode: {other:?}"),
+            )),
+        }
+    }
+}
+
+/// Supported `dbt` run commands (`Spec 02 FR-5`, `FR-8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbtCommand {
+    Parse,
+    Compile,
+    Run,
+    Test,
+    Build,
+    Seed,
+    ArtifactImport,
+}
+
+impl DbtCommand {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DbtCommand::Parse => "parse",
+            DbtCommand::Compile => "compile",
+            DbtCommand::Run => "run",
+            DbtCommand::Test => "test",
+            DbtCommand::Build => "build",
+            DbtCommand::Seed => "seed",
+            DbtCommand::ArtifactImport => "artifact_import",
+        }
+    }
+}
+
+impl FromStr for DbtCommand {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "parse" => Ok(DbtCommand::Parse),
+            "compile" => Ok(DbtCommand::Compile),
+            "run" => Ok(DbtCommand::Run),
+            "test" => Ok(DbtCommand::Test),
+            "build" => Ok(DbtCommand::Build),
+            "seed" => Ok(DbtCommand::Seed),
+            "artifact_import" => Ok(DbtCommand::ArtifactImport),
+            other => Err(ApiError::new(
+                400,
+                ErrorCode::ValidationError,
+                format!("unknown dbt command: {other:?}"),
+            )),
+        }
+    }
+}
+
+/// Lifecycle status stored in `dbt_runs.status` (`Spec 02 FR-5`, `FR-9`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbtRunStatus {
+    Queued,
+    Running,
+    Success,
+    Failed,
+    Cancelled,
+}
+
+impl DbtRunStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DbtRunStatus::Queued => "queued",
+            DbtRunStatus::Running => "running",
+            DbtRunStatus::Success => "success",
+            DbtRunStatus::Failed => "failed",
+            DbtRunStatus::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            DbtRunStatus::Success | DbtRunStatus::Failed | DbtRunStatus::Cancelled
+        )
+    }
+}
+
+impl FromStr for DbtRunStatus {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "queued" => Ok(DbtRunStatus::Queued),
+            "running" => Ok(DbtRunStatus::Running),
+            "success" => Ok(DbtRunStatus::Success),
+            "failed" => Ok(DbtRunStatus::Failed),
+            "cancelled" => Ok(DbtRunStatus::Cancelled),
+            other => Err(ApiError::new(
+                400,
+                ErrorCode::ValidationError,
+                format!("unknown dbt run status: {other:?}"),
+            )),
+        }
+    }
+}
+
+/// Resource kind parsed from `manifest.json` (`Spec 02 FR-7`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbtResourceType {
+    Model,
+    Source,
+    Seed,
+    Snapshot,
+    Test,
+}
+
+impl DbtResourceType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DbtResourceType::Model => "model",
+            DbtResourceType::Source => "source",
+            DbtResourceType::Seed => "seed",
+            DbtResourceType::Snapshot => "snapshot",
+            DbtResourceType::Test => "test",
+        }
+    }
+}
+
+impl FromStr for DbtResourceType {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "model" => Ok(DbtResourceType::Model),
+            "source" => Ok(DbtResourceType::Source),
+            "seed" => Ok(DbtResourceType::Seed),
+            "snapshot" => Ok(DbtResourceType::Snapshot),
+            "test" => Ok(DbtResourceType::Test),
+            other => Err(ApiError::new(
+                400,
+                ErrorCode::ValidationError,
+                format!("unknown dbt resource type: {other:?}"),
+            )),
+        }
+    }
+}
+
+/// A `dbt_projects` row (`Spec 02 FR-1`, `FR-2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbtProjectRecord {
+    pub id: String,
+    pub name: String,
+    pub source_mode: DbtSourceMode,
+    pub local_path: Option<String>,
+    pub bundle_hash: Option<String>,
+    pub dbt_project_name: Option<String>,
+    pub target_connector_id: String,
+    pub target_schema: String,
+    pub threads: i64,
+    pub timeout_secs: i64,
+    pub allow_network_packages: bool,
+    pub last_manifest_hash: Option<String>,
+    pub last_manifest_at: Option<String>,
+    pub created_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Summary row for `GET /api/v1/dbt-projects` fetched in a single query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbtProjectSummary {
+    pub project: DbtProjectRecord,
+    pub target_connector_type: String,
+    pub node_count: i64,
+    pub last_run_status: Option<String>,
+}
+
+/// Request payload for `DbtRepo::enqueue_dbt_run` (`Spec 02 FR-5`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewDbtRun {
+    pub id: String,
+    pub project_id: String,
+    pub command: DbtCommand,
+    pub select_expr: Option<String>,
+    pub exclude_expr: Option<String>,
+    pub full_refresh: bool,
+    pub timeout_secs: i64,
+    pub triggered_by: String,
+    pub created_at: String,
+}
+
+/// Parsed `manifest.json` catalog snapshot persisted atomically on run completion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbtManifestSnapshot {
+    pub manifest_hash: String,
+    pub updated_at: String,
+    pub nodes: Vec<DbtNodeRecord>,
+    pub columns: Vec<DbtNodeColumnRecord>,
+}
+
+/// Terminal completion payload for `DbtRepo::complete_dbt_run` (`Spec 02 FR-9`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbtRunCompletion {
+    pub run_id: String,
+    pub project_id: String,
+    pub status: DbtRunStatus,
+    pub log_tail: String,
+    pub error_summary: Option<String>,
+    pub finished_at: String,
+    pub manifest_snapshot: Option<DbtManifestSnapshot>,
+    pub node_results: Vec<DbtRunNodeResultRecord>,
+}
+
+/// A `dbt_runs` row (`Spec 02 FR-5`, `FR-8`, `FR-9`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbtRunRecord {
+    pub id: String,
+    pub project_id: String,
+    pub run_seq: i64,
+    pub command: DbtCommand,
+    pub select_expr: Option<String>,
+    pub exclude_expr: Option<String>,
+    pub full_refresh: bool,
+    pub timeout_secs: i64,
+    pub status: DbtRunStatus,
+    pub cancel_requested: bool,
+    pub worker_id: Option<String>,
+    pub heartbeat_at: Option<String>,
+    pub models_succeeded: i64,
+    pub models_failed: i64,
+    pub tests_passed: i64,
+    pub tests_failed: i64,
+    pub log_tail: String,
+    pub error_summary: Option<String>,
+    pub triggered_by: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub created_at: String,
+}
+
+/// A `dbt_nodes` row (`Spec 02 FR-7`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbtNodeRecord {
+    pub project_id: String,
+    pub unique_id: String,
+    pub resource_type: DbtResourceType,
+    pub package_name: String,
+    pub name: String,
+    pub database_name: Option<String>,
+    pub schema_name: String,
+    pub relation_name: String,
+    pub materialization: Option<String>,
+    pub description: Option<String>,
+    pub tags: Vec<String>,
+    pub contract_enforced: bool,
+    pub raw_sql: Option<String>,
+    pub compiled_sql: Option<String>,
+    pub depends_on: Vec<String>,
+    pub updated_at: String,
+}
+
+/// A `dbt_node_columns` row (`Spec 02 FR-7`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbtNodeColumnRecord {
+    pub project_id: String,
+    pub unique_id: String,
+    pub column_name: String,
+    pub ordinal: i64,
+    pub data_type: Option<String>,
+    pub description: Option<String>,
+    pub not_null: bool,
+    pub is_unique: bool,
+    pub accepted_values: Option<Vec<String>>,
+}
+
+/// A `dbt_run_node_results` row (`Spec 02 FR-7`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbtRunNodeResultRecord {
+    pub run_id: String,
+    pub unique_id: String,
+    pub resource_type: String,
+    pub status: String,
+    pub execution_time_ms: i64,
+    pub rows_affected: Option<i64>,
+    pub failures: Option<i64>,
+    pub message: Option<String>,
+}
+
+/// Target kind for warehouse Data Contract verification (`Spec 02 FR-13`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContractTargetType {
+    Dataset,
+    DbtModel,
+}
+
+impl ContractTargetType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ContractTargetType::Dataset => "dataset",
+            ContractTargetType::DbtModel => "dbt_model",
+        }
+    }
+}
+
+impl FromStr for ContractTargetType {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "dataset" => Ok(ContractTargetType::Dataset),
+            "dbt_model" => Ok(ContractTargetType::DbtModel),
+            other => Err(ApiError::new(
+                400,
+                ErrorCode::ValidationError,
+                format!("unknown contract target type: {other:?}"),
+            )),
+        }
+    }
+}
+
+/// One contract violation persisted inside `contract_check_runs.violations_json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContractViolationRecord {
+    pub column: Option<String>,
+    pub rule: String,
+    pub expected: String,
+    pub actual: String,
+    pub violation_count: i64,
+}
+
+/// A `contract_check_runs` row (`Spec 02 FR-13`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContractCheckRunRecord {
+    pub id: String,
+    pub target_type: ContractTargetType,
+    pub target_id: String,
+    pub commit_id: Option<String>,
+    pub dbt_run_id: Option<String>,
+    pub passed: bool,
+    pub row_count_checked: i64,
+    pub violations: Vec<ContractViolationRecord>,
+    pub elapsed_ms: i64,
+    pub checked_by: String,
+    pub checked_at: String,
+}

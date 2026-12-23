@@ -1,0 +1,31 @@
+[package]
+name = "calma-dbt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+calma-bi = { workspace = true }
+calma-connector = { workspace = true }
+calma-core = { workspace = true }
+calma-store = { workspace = true }
+
+chrono = { workspace = true }
+flate2 = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_norway = { workspace = true }
+sha2 = { workspace = true }
+tar = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+zip = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

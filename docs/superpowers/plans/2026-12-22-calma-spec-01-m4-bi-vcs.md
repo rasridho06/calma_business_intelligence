@@ -10,7 +10,6 @@
 
 **Spec:**
 - Approved Spec (EN): `docs/superpowers/specs/2026-12-19-calma-spec-01-foundation-vertical-slice-v2.md`
-- Approved Spec (ID): `docs/superpowers/specs/2026-12-19-calma-spec-01-foundation-vertical-slice-v2.id.md`
 - M4 Scope: **FR-6 (Dataset ref guard), FR-10a.5, FR-11 (Dataset `FINAL` warning), FR-14, FR-15, FR-16, FR-17, FR-18**, **EC-3, EC-7**, **NFR-2, NFR-4, NFR-7, NFR-8, NFR-9, NFR-10, NFR-11**, **OS-13**
 - M4 Exit Gate: **AC-4 (full), AC-10, AC-11, AC-12, AC-15**, and **NFR-2** (`< 200 ms` p95 at 500 assets / 2,000 commits)
 

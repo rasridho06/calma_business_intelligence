@@ -9,6 +9,7 @@ members = [
   "crates/calma-connector",
   "crates/calma-sync",
   "crates/calma-bi",
+  "crates/calma-dbt",
 ]
 
 [workspace.package]
@@ -23,6 +24,8 @@ calma-auth = { path = "crates/calma-auth" }
 calma-api = { path = "crates/calma-api" }
 calma-connector = { path = "crates/calma-connector" }
 calma-sync = { path = "crates/calma-sync" }
+calma-bi = { path = "crates/calma-bi" }
+calma-dbt = { path = "crates/calma-dbt" }
 
 axum = { version = "0.8", features = ["multipart"] }
 tokio = { version = "1", features = ["full"] }
@@ -61,6 +64,13 @@ datafusion = "56"
 sqlparser = { version = "0.63", features = ["visitor"] }
 testcontainers = "0.29"
 testcontainers-modules = { version = "0.16", features = ["postgres", "clickhouse"] }
+
+# Spec 02 — pure-Rust dbt archive & YAML parsing (NFR-8).
+flate2 = "1.1"
+tar = "0.4"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+serde_norway = "0.9"
+libc = "0.2"
 
 # No DWARF debuginfo (DataFusion / Arrow are huge) so local `target/` stays
 # compact and linking uses far less RAM. For backtrace line numbers, run with
