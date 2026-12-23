@@ -98,7 +98,7 @@ fn selector_validation_rejects_flag_and_shell_injection() {
 fn ephemeral_profiles_yml_uses_env_var_and_escapes_yaml_values() {
     let pg = sample_connector("postgres", "db.internal:5432", 5432, true);
     let pg_yml = render_ephemeral_profiles_yml("jaffle", &pg, "marts_prod", 4).unwrap();
-    assert!(pg_yml.contains("env_var('CALMA_DBT_TARGET_PASSWORD')"));
+    assert!(pg_yml.contains("env_var('DBT_ENV_SECRET_CALMA_TARGET_PASSWORD')"));
     assert!(!pg_yml.contains("SuperS3cret"));
     let parsed_pg: serde_norway::Value = serde_norway::from_str(&pg_yml).unwrap();
     assert_eq!(
@@ -116,7 +116,7 @@ fn ephemeral_profiles_yml_uses_env_var_and_escapes_yaml_values() {
 
     let ch = sample_connector("clickhouse", "ch.internal", 8443, true);
     let ch_yml = render_ephemeral_profiles_yml("shop", &ch, "analytics", 2).unwrap();
-    assert!(ch_yml.contains("env_var('CALMA_DBT_TARGET_PASSWORD')"));
+    assert!(ch_yml.contains("env_var('DBT_ENV_SECRET_CALMA_TARGET_PASSWORD')"));
     let parsed_ch: serde_norway::Value = serde_norway::from_str(&ch_yml).unwrap();
     assert_eq!(
         parsed_ch["shop"]["outputs"]["calma"]["type"].as_str(),
@@ -130,6 +130,18 @@ fn ephemeral_profiles_yml_uses_env_var_and_escapes_yaml_values() {
         parsed_ch["shop"]["outputs"]["calma"]["schema"].as_str(),
         Some("analytics")
     );
+
+    // dbt-clickhouse rejects `database` unless it equals `schema`.
+    let marts = render_ephemeral_profiles_yml("shop", &ch, "marts", 2).unwrap();
+    let marts: serde_norway::Value = serde_norway::from_str(&marts).unwrap();
+    assert!(marts["shop"]["outputs"]["calma"].get("database").is_none());
+
+    // profiles.yml is Jinja-rendered, where the secret env var is readable.
+    let leak = "{{ env_var('DBT_ENV_SECRET_CALMA_TARGET_PASSWORD') }}";
+    assert!(render_ephemeral_profiles_yml("shop", &ch, leak, 2).is_err());
+    let mut bad_user = ch.clone();
+    bad_user.username = Some("{% if 1 %}x{% endif %}".into());
+    assert!(render_ephemeral_profiles_yml("shop", &bad_user, "marts", 2).is_err());
 }
 
 #[test]
@@ -225,7 +237,7 @@ async fn subprocess_runner_env_clear_timeout_process_group_kill_and_cancel() {
     let run_dir = dir.path().join("run1");
     std::fs::create_dir_all(&run_dir).unwrap();
 
-    // 1. Verify env_clear strips CALMA_MASTER_KEY & CALMA_BOOTSTRAP_TOKEN while passing CALMA_DBT_TARGET_PASSWORD
+    // 1. Verify env_clear strips CALMA_MASTER_KEY & CALMA_BOOTSTRAP_TOKEN while passing DBT_ENV_SECRET_CALMA_TARGET_PASSWORD
     std::env::set_var("CALMA_MASTER_KEY", "test-master-key-must-not-leak");
     std::env::set_var("CALMA_BOOTSTRAP_TOKEN", "test-bootstrap-must-not-leak");
     let (_tx, rx) = watch::channel(CancelReason::None);
@@ -234,7 +246,7 @@ async fn subprocess_runner_env_clear_timeout_process_group_kill_and_cancel() {
             program: PathBuf::from("/bin/sh"),
             args: vec![
                 "-c".into(),
-                "echo MK=${CALMA_MASTER_KEY:-ABSENT} BT=${CALMA_BOOTSTRAP_TOKEN:-ABSENT} PW=${CALMA_DBT_TARGET_PASSWORD:-ABSENT}".into(),
+                "echo MK=${CALMA_MASTER_KEY:-ABSENT} BT=${CALMA_BOOTSTRAP_TOKEN:-ABSENT} PW=${DBT_ENV_SECRET_CALMA_TARGET_PASSWORD:-ABSENT}".into(),
             ],
             cwd: run_dir.clone(),
             home_dir: run_dir.clone(),
@@ -603,4 +615,167 @@ async fn m2_review_fixes_dropped_cancel_tx_does_not_deadlock_and_pg_defaults_mat
     assert!(!payroll.is_queryable);
     let fct = merged.iter().find(|t| t.name == "fct_orders").unwrap();
     assert!(fct.is_queryable);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancel_kills_grandchild_that_ignores_sigterm() {
+    let dir = TempDir::new().unwrap();
+    let pid_file = dir.path().join("grandchild.pid");
+    let script = format!(
+        "sh -c 'trap \"\" TERM; exec sleep 60' >/dev/null 2>&1 & echo $! > '{}'; wait",
+        pid_file.display()
+    );
+    let (tx, rx) = watch::channel(CancelReason::None);
+    let cancel = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let _ = tx.send(CancelReason::UserCancelled);
+    });
+    run_dbt_subprocess(
+        SubprocessSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), script],
+            cwd: dir.path().to_path_buf(),
+            home_dir: dir.path().to_path_buf(),
+            venv_dir: None,
+            target_password: String::new(),
+            timeout: Duration::from_secs(10),
+            grace_period: Duration::from_millis(300),
+        },
+        rx,
+    )
+    .await
+    .unwrap();
+    cancel.await.unwrap();
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    if alive {
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert!(!alive, "grandchild {pid} survived cancel");
+}
+
+/// A fake interpreter stands in for dbt: it renders the password into a compiled
+/// manifest the way `adapter.config.credentials.password` would.
+#[cfg(unix)]
+#[tokio::test]
+async fn worker_redacts_manifest_and_removes_run_dir() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    use calma_core::SecretCipher;
+    use calma_dbt::{DbtWorker, DbtWorkerConfig};
+    use calma_store::{
+        ConnectorRepo, DbtCommand, DbtProjectRecord, DbtRepo, DbtRunStatus, DbtSourceMode,
+        NewDbtRun, SqliteStore, User, UserRepo, UserRole,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(
+        SqliteStore::connect(&dir.path().join("calma.db"))
+            .await
+            .unwrap(),
+    );
+    let now = "2026-12-23T00:00:00.000Z";
+    store
+        .create_user(&User {
+            id: "u1".into(),
+            email: "admin@example.com".into(),
+            name: "Admin".into(),
+            password_hash: "hash".into(),
+            role: UserRole::Admin,
+            disabled: false,
+            created_at: now.into(),
+            updated_at: now.into(),
+        })
+        .await
+        .unwrap();
+
+    let fake_python = dir.path().join("fake-python");
+    std::fs::write(
+        &fake_python,
+        r#"#!/bin/sh
+if [ "$1" = "-c" ]; then
+  echo '{"python_version":"3.12.0","dbt_core_version":"1.11.6","adapters":["postgres"]}'
+  exit 0
+fi
+while [ $# -gt 0 ]; do [ "$1" = "--target-path" ] && target="$2"; shift; done
+cat > "$target/manifest.json" <<JSON
+{"metadata":{"dbt_schema_version":"https://schemas.getdbt.com/dbt/manifest/v12.json"},
+"sources":{},"nodes":{"model.p.m":{"unique_id":"model.p.m","resource_type":"model",
+"package_name":"p","name":"m","schema":"public","alias":"m",
+"compiled_code":"select '$DBT_ENV_SECRET_CALMA_TARGET_PASSWORD' as pw"}}}
+JSON
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_python, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cfg = test_app_config(dir.path().to_path_buf());
+    cfg.python_bin = Some(fake_python);
+    cfg.dbt_projects_root = Some(dir.path().join("root"));
+    let proj = dir.path().join("root/p");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(proj.join("dbt_project.yml"), "name: 'p'\nprofile: 'p'\n").unwrap();
+
+    let cipher = Arc::new(SecretCipher::from_key_bytes(cfg.master_key));
+    let secret = cipher.encrypt("c1", "LeakMe-9f3a!").unwrap();
+    let mut conn = sample_connector("postgres", "127.0.0.1", 5432, false);
+    conn.password_ciphertext = Some(secret.ciphertext);
+    conn.password_nonce = Some(secret.nonce.to_vec());
+    conn.key_id = Some(secret.key_id);
+    store.create_connector(&conn).await.unwrap();
+    store
+        .create_dbt_project(&DbtProjectRecord {
+            id: "p1".into(),
+            name: "P".into(),
+            source_mode: DbtSourceMode::LocalPath,
+            local_path: Some(proj.display().to_string()),
+            bundle_hash: None,
+            dbt_project_name: Some("p".into()),
+            target_connector_id: "c1".into(),
+            target_schema: "public".into(),
+            threads: 1,
+            timeout_secs: 60,
+            allow_network_packages: false,
+            last_manifest_hash: None,
+            last_manifest_at: None,
+            created_by: "u1".into(),
+            created_at: now.into(),
+            updated_at: now.into(),
+        })
+        .await
+        .unwrap();
+    store
+        .enqueue_dbt_run(&NewDbtRun {
+            id: "r1".into(),
+            project_id: "p1".into(),
+            command: DbtCommand::Parse,
+            select_expr: None,
+            exclude_expr: None,
+            full_refresh: false,
+            timeout_secs: 60,
+            triggered_by: "u1".into(),
+            created_at: now.into(),
+        })
+        .await
+        .unwrap();
+
+    let worker = DbtWorker::new(Arc::clone(&store), cfg, cipher, DbtWorkerConfig::default());
+    let (_sd_tx, sd_rx) = watch::channel(false);
+    assert!(worker.run_once(&sd_rx).await.unwrap());
+
+    let (run, _) = store.get_dbt_run("r1").await.unwrap().unwrap();
+    assert_eq!(run.status, DbtRunStatus::Success, "{:?}", run.error_summary);
+    let nodes = store.list_dbt_nodes("p1").await.unwrap();
+    assert_eq!(
+        nodes[0].0.compiled_sql.as_deref(),
+        Some("select '[REDACTED]' as pw")
+    );
+    assert!(!dir.path().join("dbt/runs/r1").exists());
 }

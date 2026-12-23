@@ -438,3 +438,19 @@ fn spec02_error_codes_serialize_as_screaming_snake_case() {
         assert_eq!(json, expected);
     }
 }
+
+#[test]
+fn relative_data_dir_is_absolutized_for_child_processes() {
+    // The dbt child runs with the project dir as cwd, so `./data` would not resolve.
+    let mut env = base_prod_env();
+    env.insert("CALMA_DATA_DIR".to_string(), "./data".to_string());
+    assert!(AppConfig::from_env_map(&env)
+        .unwrap()
+        .data_dir
+        .is_absolute());
+    env.remove("CALMA_DATA_DIR");
+    assert!(AppConfig::from_env_map(&env)
+        .unwrap()
+        .data_dir
+        .is_absolute());
+}

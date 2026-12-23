@@ -239,6 +239,29 @@ fn connector_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ConnectorRecord, 
     })
 }
 
+/// `(models_succeeded, models_failed, tests_passed, tests_failed)`. Unit tests
+/// count as tests; hook `operation`s count as neither.
+fn tally_run_node_results(results: &[DbtRunNodeResultRecord]) -> (i64, i64, i64, i64) {
+    let (mut ok, mut failed, mut tests_ok, mut tests_failed) = (0, 0, 0, 0);
+    for res in results {
+        let status = res.status.to_ascii_lowercase();
+        match res.resource_type.as_str() {
+            "operation" => {}
+            "test" | "unit_test" => match status.as_str() {
+                "pass" | "success" | "warn" => tests_ok += 1,
+                "fail" | "error" => tests_failed += 1,
+                _ => {}
+            },
+            _ => match status.as_str() {
+                "success" | "pass" => ok += 1,
+                "error" | "fail" => failed += 1,
+                _ => {}
+            },
+        }
+    }
+    (ok, failed, tests_ok, tests_failed)
+}
+
 #[async_trait]
 impl UserRepo for SqliteStore {
     async fn create_user(&self, user: &User) -> Result<(), ApiError> {
@@ -2840,24 +2863,8 @@ impl DbtRepo for SqliteStore {
         .await
         .map_err(db_error)?;
 
-        let mut models_succeeded = 0i64;
-        let mut models_failed = 0i64;
-        let mut tests_passed = 0i64;
-        let mut tests_failed = 0i64;
-        for res in run_results {
-            let status_lc = res.status.to_ascii_lowercase();
-            if res.resource_type == "test" {
-                if matches!(status_lc.as_str(), "pass" | "success" | "warn") {
-                    tests_passed += 1;
-                } else if matches!(status_lc.as_str(), "fail" | "error") {
-                    tests_failed += 1;
-                }
-            } else if matches!(status_lc.as_str(), "success" | "pass") {
-                models_succeeded += 1;
-            } else if matches!(status_lc.as_str(), "error" | "fail") {
-                models_failed += 1;
-            }
-        }
+        let (models_succeeded, models_failed, tests_passed, tests_failed) =
+            tally_run_node_results(run_results);
 
         let run_id = uuid::Uuid::new_v4().to_string();
         let run = DbtRunRecord {
@@ -3450,24 +3457,8 @@ impl DbtRepo for SqliteStore {
             .await
             .map_err(db_error)?;
 
-        let mut models_succeeded = 0i64;
-        let mut models_failed = 0i64;
-        let mut tests_passed = 0i64;
-        let mut tests_failed = 0i64;
-        for res in &completion.node_results {
-            let status_lc = res.status.to_ascii_lowercase();
-            if res.resource_type == "test" {
-                if matches!(status_lc.as_str(), "pass" | "success" | "warn") {
-                    tests_passed += 1;
-                } else if matches!(status_lc.as_str(), "fail" | "error") {
-                    tests_failed += 1;
-                }
-            } else if matches!(status_lc.as_str(), "success" | "pass") {
-                models_succeeded += 1;
-            } else if matches!(status_lc.as_str(), "error" | "fail") {
-                models_failed += 1;
-            }
-        }
+        let (models_succeeded, models_failed, tests_passed, tests_failed) =
+            tally_run_node_results(&completion.node_results);
 
         // Fence against stale/reaped workers (Critical #3) and ensure
         // cancel_requested + non-zero exit records Cancelled rather than Failed

@@ -828,6 +828,7 @@ dependencies = [
  "calma-sync",
  "chrono",
  "flate2",
+ "futures-util",
  "hex",
  "percent-encoding",
  "reqwest 0.12.28",

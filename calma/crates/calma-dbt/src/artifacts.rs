@@ -21,6 +21,30 @@ pub struct ParsedManifest {
     pub columns: Vec<DbtNodeColumnRecord>,
 }
 
+impl ParsedManifest {
+    /// Replaces `secret` in every free-text field before it is persisted (`NFR-1`).
+    pub fn redact(&mut self, secret: &str) {
+        if secret.is_empty() {
+            return;
+        }
+        let scrub = |s: &mut String| {
+            if s.contains(secret) {
+                *s = s.replace(secret, "[REDACTED]");
+            }
+        };
+        for n in &mut self.nodes {
+            n.description.iter_mut().for_each(scrub);
+            n.raw_sql.iter_mut().for_each(scrub);
+            n.compiled_sql.iter_mut().for_each(scrub);
+            n.tags.iter_mut().for_each(scrub);
+        }
+        for c in &mut self.columns {
+            c.description.iter_mut().for_each(scrub);
+            c.accepted_values.iter_mut().flatten().for_each(scrub);
+        }
+    }
+}
+
 fn check_manifest_schema_version(doc: &Value) -> Result<String, DbtError> {
     let uri = doc
         .pointer("/metadata/dbt_schema_version")

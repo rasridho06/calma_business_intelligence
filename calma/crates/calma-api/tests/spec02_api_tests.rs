@@ -28,6 +28,7 @@ use calma_api::{build_api_router, hash_bootstrap_token, AppState};
 use calma_auth::LoginRateLimiter;
 use calma_core::{AppConfig, SecretCipher};
 use calma_store::SqliteStore;
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -554,6 +555,7 @@ async fn ac_06_artifact_import_nodes_catalog_and_v99_rejection() {
                 "alias": "stg_orders",
                 "config": { "materialized": "view" },
                 "depends_on": { "nodes": ["source.shop.raw.orders"] },
+                "compiled_code": "select 'VerySecretChPassword!' as leaked",
                 "columns": { "id": { "name": "id", "data_type": "bigint" } }
             },
             "test.shop.not_null_stg_orders_id": {
@@ -640,6 +642,7 @@ async fn ac_06_artifact_import_nodes_catalog_and_v99_rejection() {
     let msg = test_node["lastResult"]["message"].as_str().unwrap();
     assert!(!msg.contains("VerySecretChPassword!"));
     assert!(msg.contains("[REDACTED]"));
+    assert_eq!(stg["compiledSql"], "select '[REDACTED]' as leaked");
 
     // v99 manifest fails 400 UNSUPPORTED_DBT_ARTIFACT_VERSION without wiping existing nodes
     let bad_manifest = json!({
@@ -1461,4 +1464,74 @@ async fn ac_01_ac_05_and_ec_07_runtime_probe_run_queue_selector_and_cancel_api()
         let resp_no_origin = app.router.clone().oneshot(req_no_origin).await.unwrap();
         assert_eq!(resp_no_origin.status(), StatusCode::FORBIDDEN);
     }
+}
+
+#[tokio::test]
+async fn slow_bundle_upload_does_not_revert_a_concurrent_patch() {
+    let app = TestApp::new().await;
+    let (_admin, alice, _bob, _viewer) = app.bootstrap_and_users().await;
+    let conn = app
+        .json_req(
+            "POST",
+            "/api/v1/connectors",
+            Some(&alice),
+            Some(json!({
+                "name": "pg", "type": "postgres", "host": "127.0.0.1", "port": 5432,
+                "database": "wh", "username": "u", "password": "p4ssw0rd!"
+            })),
+        )
+        .await;
+    let proj = app
+        .json_req(
+            "POST",
+            "/api/v1/dbt-projects",
+            Some(&alice),
+            Some(json!({
+                "name": "Slow", "sourceMode": "managed_bundle",
+                "targetConnectorId": conn.json()["id"], "targetSchema": "before"
+            })),
+        )
+        .await;
+    let id = proj.json()["id"].as_str().unwrap().to_string();
+
+    let zip = build_zip(&[("dbt_project.yml", b"name: 'slow'\n")]);
+    let mut head =
+        b"--XB\r\nContent-Disposition: form-data; name=\"file\"; filename=\"p.zip\"\r\n\r\n"
+            .to_vec();
+    head.extend_from_slice(&zip);
+    let (polled_tx, polled_rx) = tokio::sync::oneshot::channel::<()>();
+    let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+    // The tail is only requested once the handler is reading the body.
+    let body = futures_util::stream::once(async move { Ok::<_, std::io::Error>(head) }).chain(
+        futures_util::stream::once(async move {
+            let _ = polled_tx.send(());
+            let _ = go_rx.await;
+            Ok(b"\r\n--XB--\r\n".to_vec())
+        }),
+    );
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/api/v1/dbt-projects/{id}/bundle"))
+        .header(header::COOKIE, &alice)
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::CONTENT_TYPE, "multipart/form-data; boundary=XB")
+        .body(Body::from_stream(body))
+        .unwrap();
+
+    let patch = async {
+        polled_rx.await.unwrap();
+        let res = app
+            .json_req(
+                "PATCH",
+                &format!("/api/v1/dbt-projects/{id}"),
+                Some(&alice),
+                Some(json!({ "targetSchema": "after" })),
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::OK);
+        go_tx.send(()).unwrap();
+    };
+    let (upload, ()) = tokio::join!(app.send(req), patch);
+    assert_eq!(upload.status, StatusCode::OK);
+    assert_eq!(upload.json()["targetSchema"], "after");
 }

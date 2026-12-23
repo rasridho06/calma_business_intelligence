@@ -518,6 +518,8 @@ where
         let profiles_dir = run_dir.join("profiles");
         let target_dir = run_dir.join("target");
         let log_dir = run_dir.join("logs");
+        // Artifacts are ingested into SQLite, so nothing in the run dir outlives the run.
+        let _run_dir_guard = RemoveDirOnDrop(run_dir.clone());
         fs::create_dir_all(&target_dir)
             .and_then(|_| fs::create_dir_all(&log_dir))
             .map_err(|e| {
@@ -569,7 +571,8 @@ where
                     cwd: project_dir.clone(),
                     home_dir: run_dir.clone(),
                     venv_dir: runtime.venv_dir.clone(),
-                    target_password: secret_plain.clone(),
+                    // packages.yml may reference secret env vars; deps needs none.
+                    target_password: String::new(),
                     timeout,
                     grace_period: DEFAULT_GRACE_PERIOD,
                 },
@@ -664,12 +667,15 @@ where
             })
             .await
             {
-                Ok(Ok(m)) => Some(DbtManifestSnapshot {
-                    manifest_hash: m.manifest_hash,
-                    updated_at: finished_at.clone(),
-                    nodes: m.nodes,
-                    columns: m.columns,
-                }),
+                Ok(Ok(mut m)) => {
+                    m.redact(&secret_plain);
+                    Some(DbtManifestSnapshot {
+                        manifest_hash: m.manifest_hash,
+                        updated_at: finished_at.clone(),
+                        nodes: m.nodes,
+                        columns: m.columns,
+                    })
+                }
                 Ok(Err(err)) => {
                     tracing::warn!(
                         dbt_project_id = %run.project_id,
@@ -756,7 +762,7 @@ where
             DbtCommand::Run | DbtCommand::Build | DbtCommand::Seed
         );
         let any_model_succeeded = node_results.iter().any(|r| {
-            r.resource_type != "test"
+            matches!(r.resource_type.as_str(), "model" | "seed" | "snapshot")
                 && matches!(r.status.to_ascii_lowercase().as_str(), "success" | "pass")
         });
         if is_materializing_cmd
@@ -814,6 +820,18 @@ where
                     error = ?err,
                     "failed to refresh connector catalog after dbt run"
                 );
+            }
+        }
+    }
+}
+
+struct RemoveDirOnDrop(std::path::PathBuf);
+
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_dir_all(&self.0) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(path = %self.0.display(), error = %err, "failed to remove dbt run dir");
             }
         }
     }

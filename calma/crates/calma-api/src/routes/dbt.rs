@@ -608,7 +608,7 @@ pub async fn upload_dbt_bundle(
 ) -> ApiResult<Json<DbtProjectDto>> {
     require_role(auth.user.role, &[UserRole::Admin, UserRole::Editor])?;
 
-    let mut project = state
+    let project = state
         .store()
         .get_dbt_project(&id)
         .await
@@ -655,6 +655,34 @@ pub async fn upload_dbt_bundle(
     }
 
     let bytes = file_bytes.ok_or_else(|| validation("multipart field 'file' is required"))?;
+
+    // The body can take long to arrive: re-read and re-check under the lock that
+    // PATCH and run enqueue also take, then swap the source tree.
+    let _ws_guard = state.lock_workspace_write().await;
+    let mut project = state
+        .store()
+        .get_dbt_project(&id)
+        .await
+        .map_err(ApiFailure::from)?
+        .ok_or_else(|| {
+            ApiFailure::from(ApiError::new(
+                404,
+                ErrorCode::NotFound,
+                "dbt project not found",
+            ))
+        })?;
+    if state
+        .store()
+        .has_active_dbt_run(&id)
+        .await
+        .map_err(ApiFailure::from)?
+    {
+        return Err(ApiFailure::from(ApiError::new(
+            409,
+            ErrorCode::DbtAlreadyRunning,
+            "a dbt run is already queued or running for this project",
+        )));
+    }
     let dest_dir = state
         .config()
         .data_dir
@@ -750,7 +778,7 @@ pub async fn import_dbt_artifacts(
     let now = now_rfc3339();
     let project_id_for_parse = id.clone();
     let now_for_parse = now.clone();
-    let parsed_manifest = tokio::task::spawn_blocking(move || {
+    let mut parsed_manifest = tokio::task::spawn_blocking(move || {
         parse_manifest_json(&project_id_for_parse, &manifest_raw, &now_for_parse)
     })
     .await
@@ -776,6 +804,9 @@ pub async fn import_dbt_artifacts(
     } else {
         None
     };
+    if let Some(secret) = &secret_opt {
+        parsed_manifest.redact(secret.expose());
+    }
 
     let run_results = if let Some(rr_raw) = run_results_bytes {
         tokio::task::spawn_blocking(move || {
@@ -1048,6 +1079,8 @@ pub async fn trigger_dbt_run(
     let full_refresh = req.full_refresh.unwrap_or(false)
         && matches!(req.command, DbtCommand::Run | DbtCommand::Build);
 
+    // Not while a bundle upload is swapping the source tree.
+    let _ws_guard = state.lock_workspace_write().await;
     let run = state
         .store()
         .enqueue_dbt_run(&NewDbtRun {

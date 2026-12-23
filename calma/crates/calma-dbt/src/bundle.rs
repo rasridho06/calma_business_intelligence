@@ -330,6 +330,10 @@ pub fn extract_dbt_bundle_with_limits(
             let entry = entry_res
                 .map_err(|e| DbtError::Validation(format!("corrupt .tar.gz entry: {e}")))?;
             let entry_type = entry.header().entry_type();
+            // `git archive` puts a PAX global header first; it carries no file.
+            if entry_type.is_pax_global_extensions() {
+                continue;
+            }
             if !(entry_type.is_file() || entry_type.is_dir()) {
                 return Err(DbtError::Validation(format!(
                     "unsupported tar entry type ({entry_type:?}) in dbt bundle"

@@ -89,7 +89,7 @@ pub fn parse_dbt_profile_name(project_dir: &Path) -> Result<String, DbtError> {
     Ok(profile.to_string())
 }
 
-/// Renders an ephemeral `profiles.yml` using `{{ env_var('CALMA_DBT_TARGET_PASSWORD') }}`
+/// Renders an ephemeral `profiles.yml` using `{{ env_var('DBT_ENV_SECRET_CALMA_TARGET_PASSWORD') }}`
 /// so plaintext passwords never touch disk (`FR-6`, `AC-4`, Review Focus #3).
 pub fn render_ephemeral_profiles_yml(
     profile_name: &str,
@@ -104,6 +104,23 @@ pub fn render_ephemeral_profiles_yml(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| DbtError::Validation("target connector has no host configured".into()))?;
     let threads = threads.clamp(1, 8);
+
+    // dbt renders profiles.yml values as Jinja, where the secret env var is readable.
+    for value in [
+        Some(target_schema),
+        Some(host),
+        connector.username.as_deref(),
+        connector.database_name.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if ["{{", "{%", "{#"].iter().any(|m| value.contains(m)) {
+            return Err(DbtError::Validation(
+                "targetSchema and connector fields must not contain Jinja delimiters".into(),
+            ));
+        }
+    }
 
     let mut output_map = serde_norway::Mapping::new();
     match connector.connector_type.as_str() {
@@ -132,7 +149,7 @@ pub fn render_ephemeral_profiles_yml(
             output_map.insert("user".into(), user.into());
             output_map.insert(
                 "password".into(),
-                "{{ env_var('CALMA_DBT_TARGET_PASSWORD') }}".into(),
+                "{{ env_var('DBT_ENV_SECRET_CALMA_TARGET_PASSWORD') }}".into(),
             );
             output_map.insert("dbname".into(), database.into());
             output_map.insert("schema".into(), target_schema.into());
@@ -149,12 +166,6 @@ pub fn render_ephemeral_profiles_yml(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("default");
-            let database = connector
-                .database_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("default");
             let default_port = if connector.tls { 8443 } else { 8123 };
             let port = connector.port.unwrap_or(default_port);
             output_map.insert("type".into(), "clickhouse".into());
@@ -163,9 +174,8 @@ pub fn render_ephemeral_profiles_yml(
             output_map.insert("user".into(), user.into());
             output_map.insert(
                 "password".into(),
-                "{{ env_var('CALMA_DBT_TARGET_PASSWORD') }}".into(),
+                "{{ env_var('DBT_ENV_SECRET_CALMA_TARGET_PASSWORD') }}".into(),
             );
-            output_map.insert("database".into(), database.into());
             output_map.insert("schema".into(), target_schema.into());
             output_map.insert("threads".into(), threads.into());
             output_map.insert("secure".into(), connector.tls.into());
@@ -194,10 +204,10 @@ pub fn render_ephemeral_profiles_yml(
     let rendered = serde_norway::to_string(&root)
         .map_err(|e| DbtError::Upstream(format!("failed to serialize profiles.yml: {e}")))?;
     // Normalize single-quoted YAML escaping so the literal file contains
-    // `env_var('CALMA_DBT_TARGET_PASSWORD')` verbatim (AC-4).
+    // `env_var('DBT_ENV_SECRET_CALMA_TARGET_PASSWORD')` verbatim (AC-4).
     Ok(rendered.replace(
-        "'{{ env_var(''CALMA_DBT_TARGET_PASSWORD'') }}'",
-        "\"{{ env_var('CALMA_DBT_TARGET_PASSWORD') }}\"",
+        "'{{ env_var(''DBT_ENV_SECRET_CALMA_TARGET_PASSWORD'') }}'",
+        "\"{{ env_var('DBT_ENV_SECRET_CALMA_TARGET_PASSWORD') }}\"",
     ))
 }
 
@@ -355,12 +365,8 @@ async fn terminate_process_group(child: &mut tokio::process::Child, grace_period
         unsafe {
             libc::kill(pgid, libc::SIGTERM);
         }
-        if tokio::time::timeout(grace_period, child.wait())
-            .await
-            .is_ok()
-        {
-            return;
-        }
+        let _ = tokio::time::timeout(grace_period, child.wait()).await;
+        // Always: the direct child exiting says nothing about its grandchildren.
         unsafe {
             libc::kill(pgid, libc::SIGKILL);
         }
@@ -407,7 +413,10 @@ pub async fn run_dbt_subprocess(
     cmd.env("PYTHONIOENCODING", "utf-8");
     cmd.env("DO_NOT_TRACK", "1");
     cmd.env("DBT_SEND_ANONYMOUS_USAGE_STATS", "false");
-    cmd.env("CALMA_DBT_TARGET_PASSWORD", &spec.target_password);
+    cmd.env(
+        "DBT_ENV_SECRET_CALMA_TARGET_PASSWORD",
+        &spec.target_password,
+    );
 
     #[cfg(unix)]
     cmd.process_group(0);

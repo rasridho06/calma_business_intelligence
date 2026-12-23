@@ -24,6 +24,7 @@ calma-bi = { workspace = true }
 calma-dbt = { workspace = true }
 
 [dev-dependencies]
+futures-util = { workspace = true }
 tokio = { workspace = true }
 tower = { workspace = true }
 tempfile = { workspace = true }

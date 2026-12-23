@@ -945,3 +945,29 @@ async fn medium_review_fixes_local_path_strict_child_and_unrecognized_dbt_type()
     );
     assert_eq!(rows, 2);
 }
+
+#[test]
+fn git_archive_tarball_with_pax_global_header_extracts() {
+    let enc = GzEncoder::new(Vec::new(), Compression::default());
+    let mut builder = tar::Builder::new(enc);
+    let comment = b"52 comment=0123456789012345678901234567890123456789\n";
+    let mut pax = tar::Header::new_ustar();
+    pax.set_entry_type(tar::EntryType::XGlobalHeader);
+    pax.set_size(comment.len() as u64);
+    pax.set_mode(0o644);
+    builder
+        .append_data(&mut pax, "pax_global_header", &comment[..])
+        .unwrap();
+    let yml = b"name: 'shop'\n";
+    let mut header = tar::Header::new_gnu();
+    header.set_size(yml.len() as u64);
+    header.set_mode(0o644);
+    builder
+        .append_data(&mut header, "dbt_project.yml", &yml[..])
+        .unwrap();
+    let bytes = builder.into_inner().unwrap().finish().unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let info = extract_dbt_bundle(&bytes, Some("p.tar.gz"), &dir.path().join("src")).unwrap();
+    assert_eq!(info.file_count, 1);
+}

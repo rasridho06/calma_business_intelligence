@@ -591,3 +591,37 @@ async fn complete_dbt_run_fences_terminal_runs_cancel_beats_failed_and_reap_uses
     assert!(proj_after.last_manifest_hash.is_none());
     assert_eq!(store.count_dbt_nodes("proj-f").await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn run_counters_treat_unit_tests_as_tests_and_ignore_operations() {
+    let (_dir, store, user_id, conn_id) = setup_store().await;
+    let project = sample_project("proj-u", "Units", &conn_id, &user_id);
+    store.create_dbt_project(&project).await.unwrap();
+    let result = |kind: &str, status: &str| DbtRunNodeResultRecord {
+        run_id: String::new(),
+        unique_id: format!("{kind}.shop.x"),
+        resource_type: kind.to_string(),
+        status: status.to_string(),
+        execution_time_ms: 1,
+        rows_affected: None,
+        failures: None,
+        message: None,
+    };
+    let run = store
+        .record_artifact_import_snapshot(
+            "proj-u",
+            "sha",
+            T1,
+            &user_id,
+            &[],
+            &[],
+            &[
+                result("model", "success"),
+                result("unit_test", "pass"),
+                result("operation", "success"),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!((run.models_succeeded, run.tests_passed), (1, 1));
+}

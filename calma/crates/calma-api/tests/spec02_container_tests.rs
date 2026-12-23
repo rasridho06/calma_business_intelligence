@@ -201,7 +201,7 @@ async fn ac_11_clickhouse_15000_row_dataset_contract_verification() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(test_res["success"], true);
 
-    let (st, _, _) = json_req(
+    let (st, _, created) = json_req(
         &router,
         "POST",
         "/api/v1/commits",
@@ -231,6 +231,7 @@ async fn ac_11_clickhouse_15000_row_dataset_contract_verification() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
+    let head_commit = created["id"].clone();
 
     let (st, _, chk) = json_req(
         &router,
@@ -252,6 +253,49 @@ async fn ac_11_clickhouse_15000_row_dataset_contract_verification() {
         && v["violationCount"] == 1));
     // LowCardinality(String) & Decimal(12,2) must NOT trigger incompatible_type (Review Focus #4)
     assert!(!violations.iter().any(|v| v["rule"] == "incompatible_type"));
+
+    // ClickHouse 24.8 exports Date/DateTime to Arrow as UInt16/UInt32.
+    let (st, _, commits) = json_req(
+        &router,
+        "POST",
+        "/api/v1/commits",
+        Some(&admin),
+        Some(json!({
+            "parentCommitId": head_commit,
+            "message": "Contracted temporal columns",
+            "mutations": [{
+                "assetType": "dataset",
+                "assetId": "ds-ch-time",
+                "action": "create",
+                "baseBlobHash": null,
+                "payload": {
+                    "name": "CH Time",
+                    "connectorId": conn_id,
+                    "sql": "SELECT today() AS d, now() AS ts, toNullable(now64(3)) AS ts64",
+                    "contract": {
+                        "columns": [
+                            { "name": "d", "expectedType": "date", "nullable": false },
+                            { "name": "ts", "expectedType": "timestamp", "nullable": false },
+                            { "name": "ts64", "expectedType": "timestamp", "nullable": true }
+                        ],
+                        "freshness": { "timestampColumn": "ts", "maxAgeSeconds": 3600 }
+                    }
+                }
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{commits}");
+    let (st, _, chk) = json_req(
+        &router,
+        "POST",
+        "/api/v1/contracts/check",
+        Some(&admin),
+        Some(json!({ "targetType": "dataset", "targetId": "ds-ch-time" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{chk}");
+    assert_eq!(chk["passed"], true, "{chk}");
 }
 
 #[tokio::test]
@@ -717,7 +761,7 @@ async fn ac_03_and_ac_04_real_dbt_postgres_and_clickhouse_build_with_secret_isol
     let (st, _, conn_list) =
         json_req(&router, "GET", "/api/v1/connectors", Some(&admin), None).await;
     assert_eq!(st, StatusCode::OK);
-    let pg_tables = conn_list["connectors"]
+    let pg_tables = conn_list
         .as_array()
         .unwrap()
         .iter()

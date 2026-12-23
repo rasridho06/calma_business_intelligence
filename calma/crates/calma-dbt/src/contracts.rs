@@ -406,6 +406,47 @@ async fn evaluate_sql_contract_inner(
         );
     }
 
+    // ClickHouse 24.8 exports `Date`/`DateTime` to Arrow as UInt16/UInt32, so ask
+    // the server for the real type. `any` over zero rows still returns one row.
+    if dialect == SqlDialect::ClickHouse && !live_cols.is_empty() {
+        let names: Vec<(String, String)> = live_cols
+            .iter()
+            .map(|(k, (name, _))| (k.clone(), name.clone()))
+            .collect();
+        let selects = names
+            .iter()
+            .enumerate()
+            .map(|(i, (_, name))| {
+                Ok(format!(
+                    "toTypeName(any({})) AS _t{i}",
+                    quote_ident(dialect, name)?
+                ))
+            })
+            .collect::<Result<Vec<_>, DbtError>>()?;
+        let type_sql = format!(
+            "SELECT {} FROM (SELECT * FROM (\n{trimmed_sql}\n) AS _calma_types_src LIMIT 0)",
+            selects.join(", ")
+        );
+        guard(&type_sql, dialect, ctx.tables, is_admin)
+            .map_err(|e| map_engine_error(e.into_engine_error()))?;
+        let type_out = engine
+            .execute(ctx, &type_sql, caps)
+            .await
+            .map_err(map_engine_error)?;
+        if let Some(row) = type_out.rows.first() {
+            for ((key, _), native) in names.iter().zip(row) {
+                let Some(native) = native.as_str() else {
+                    continue;
+                };
+                if unwrap_wrapper_type(native).starts_with("Date") {
+                    if let Some(col) = live_cols.get_mut(key) {
+                        col.1 = native.to_string();
+                    }
+                }
+            }
+        }
+    }
+
     let mut violations: Vec<ContractViolationRecord> = Vec::new();
     let mut agg_selects: Vec<String> = vec!["COUNT(*) AS _calma_total".to_string()];
 
@@ -497,10 +538,16 @@ async fn evaluate_sql_contract_inner(
 
     if let Some(freshness) = &contract.freshness {
         let key = freshness.timestamp_column.to_ascii_lowercase();
-        if let Some((actual_ts_name, _)) = live_cols.get(&key) {
+        if let Some((actual_ts_name, actual_ty)) = live_cols.get(&key) {
             let qts = quote_ident(dialect, actual_ts_name)?;
             let slot_idx = agg_selects.len();
-            agg_selects.push(format!("MAX({qts}) AS _calma_max_ts"));
+            let is_ch_date = dialect == SqlDialect::ClickHouse
+                && unwrap_wrapper_type(actual_ty).starts_with("Date");
+            agg_selects.push(if is_ch_date {
+                format!("toString(toTimeZone(toDateTime64(MAX({qts}), 3), 'UTC')) AS _calma_max_ts")
+            } else {
+                format!("MAX({qts}) AS _calma_max_ts")
+            });
             slots.push((
                 slot_idx,
                 AggSlot::Freshness {

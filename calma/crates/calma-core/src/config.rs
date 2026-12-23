@@ -217,6 +217,9 @@ impl AppConfig {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR));
+        // Absolute, because the dbt child runs with the project dir as its cwd.
+        let data_dir = std::path::absolute(&data_dir)
+            .map_err(|e| format!("invalid CALMA_DATA_DIR '{}': {e}", data_dir.display()))?;
 
         let port = parse_positive_u16(
             env.get("CALMA_PORT").map(String::as_str),
