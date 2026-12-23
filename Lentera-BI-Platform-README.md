@@ -1,3 +1,5 @@
+> **Old prototype.** This describes the earlier Next.js version. The current project is [Calma](README.md).
+
 # Lentera BI Platform
 
 A comprehensive Business Intelligence platform inspired by Apache Superset, built with Next.js 16, TypeScript, Tailwind CSS 4, and shadcn/ui.
