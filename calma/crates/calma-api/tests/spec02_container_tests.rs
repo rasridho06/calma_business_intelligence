@@ -885,7 +885,7 @@ async fn ac_03_and_ac_04_real_dbt_postgres_and_clickhouse_build_with_secret_isol
     let (st, _, conn_list_ch) =
         json_req(&router, "GET", "/api/v1/connectors", Some(&admin), None).await;
     assert_eq!(st, StatusCode::OK, "{conn_list_ch}");
-    let ch_tables = conn_list_ch["connectors"]
+    let ch_tables = conn_list_ch
         .as_array()
         .unwrap()
         .iter()
