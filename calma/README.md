@@ -7,11 +7,12 @@ embedded single-page application, the guarded read-only connector engines
 Apache Arrow streaming sync engine (`PostgreSQL → ClickHouse`), the BI Studio
 with Apache ECharts and immutable workspace VCS, and the operational commands —
 there is no separate frontend server, no external service dependency and no
-runtime dependency on Node.js.
+runtime dependency on Node.js. Spec 02 adds dbt projects and data contracts
+(section 8d); only *running* dbt needs Python.
 
-This document is the operator/developer guide for Milestones M1–M4. Everything
-below is checked against the source of this branch
-(`calma/crates/calma-{core,store,auth,connector,sync,bi,api,cli}`).
+This document is the operator/developer guide for Spec 01 (Milestones M1–M4)
+and Spec 02 (Milestones M1–M2). Spec 02 M3 (lineage, impact analysis and the
+dbt view in the SPA) is planned but **not implemented**.
 
 ---
 
@@ -77,7 +78,7 @@ calma: backup written to '/var/backups/calma-2026-12-20.db'
 | `CALMA_MASTER_KEY` | in `production` | — | The 32-byte root secret: **base64** or **64-character hex**. Generate one with `openssl rand -hex 32`. |
 | `CALMA_CONNECTOR_HOST_ALLOWLIST` | in `production` | — | Comma-separated list of the hosts a connector may point at: an **IP address**, a **CIDR block** or a **hostname**. Must be non-empty in production. |
 | `CALMA_ALLOWED_ORIGINS` | no | empty | Comma-separated list of extra origins accepted by the CSRF guard (see section 3). |
-| `CALMA_DATA_DIR` | no | `./data` | The directory that holds `calma.db` (and the development `master.key`). |
+| `CALMA_DATA_DIR` | no | `./data` | The directory that holds `calma.db` (and the development `master.key`). Resolved to an absolute path at startup. |
 | `CALMA_BOOTSTRAP_TOKEN` | no | — | The one-time token of the first-run bootstrap. When set, it is **never printed**; when unset, the server prints a generated token once. |
 | `CALMA_PORT` | no | `8080` | The TCP port of the HTTP server. `calma serve --port` overrides it. |
 | `CALMA_SESSION_TTL_SECS` | no | `43200` | The lifetime of a session cookie. |
@@ -86,6 +87,11 @@ calma: backup written to '/var/backups/calma-2026-12-20.db'
 | `CALMA_QUERY_MAX_ROWS` | no | `10000` | Default maximum rows returned per query (hard ceiling: `50000`). |
 | `CALMA_QUERY_MAX_BYTES` | no | `5242880` | Default maximum transferred bytes per query — 5 MiB (hard ceiling: `20971520` / 20 MiB). |
 | `CALMA_MAX_UPLOAD_BYTES` | no | `209715200` | Maximum CSV/Parquet upload size in bytes — default 200 MiB (`FR-8`). |
+| `CALMA_DBT_PROJECTS_ROOT` | no | — | Directory that `local_path` dbt projects must live under. Unset: `local_path` is rejected. |
+| `CALMA_PYTHON` | no | — | A Python interpreter that already has `dbt-core` and the adapter. When set, Calma never invokes `uv` or the network to provision dbt. |
+| `CALMA_UV_BIN` | no | found in `<data>/bin` or `PATH` | The `uv` binary used to create `<CALMA_DATA_DIR>/dbt-venv`. |
+| `CALMA_UV_FIND_LINKS` | no | — | A wheelhouse for offline provisioning. |
+| `CALMA_DBT_OFFLINE` | no | `false` | Forbids downloads: needs `CALMA_PYTHON` or `CALMA_UV_FIND_LINKS`, and blocks `dbt deps`. |
 | `CALMA_LOG` / `RUST_LOG` | no | `info` | The `tracing` filter of the JSON log sink. `CALMA_LOG` wins over `RUST_LOG`. |
 
 ### `CALMA_MASTER_KEY`
@@ -461,6 +467,44 @@ endpoint exceeds `--max-p95-ms`.
 
 ---
 
+## 8d. dbt Projects & Data Contracts (Spec 02, Milestones M1–M2)
+
+API only: the SPA has no dbt view yet. All routes need the `admin` or `editor`
+role. Full contract:
+`../docs/superpowers/specs/2026-12-22-calma-spec-02-dbt-lineage.md`.
+
+| Endpoint (`/api/v1`) | Purpose |
+|---|---|
+| `GET /dbt/runtime` | Is a Python/dbt runtime available? |
+| `GET`/`POST /dbt-projects`, `GET`/`PATCH`/`DELETE /dbt-projects/:id` | Manage projects (`managed_bundle` or, admin only, `local_path`). |
+| `POST /dbt-projects/:id/bundle` | Upload a `.tar.gz` or `.zip` project (multipart field `file`). |
+| `POST /dbt-projects/:id/artifacts` | Import `manifest` and optional `runResults` (50 MiB each); needs no Python. |
+| `GET /dbt-projects/:id/nodes` | Catalog of models and columns. |
+| `GET`/`POST /dbt-projects/:id/runs` | `parse`, `compile`, `run`, `test`, `build`, `seed`. |
+| `GET /dbt-runs/:runId`, `POST /dbt-runs/:runId/cancel` | Run detail (`logTail`, node results) and cancel. |
+| `POST /contracts/check`, `GET /contracts/checks` | Run and list data contract checks. |
+
+A project targets a `postgres` or `clickhouse` connector and a `targetSchema`.
+For ClickHouse, a run requires `targetSchema` to equal the connector database.
+
+### Runtime
+
+Without `CALMA_PYTHON`, the first run creates `<CALMA_DATA_DIR>/dbt-venv` with
+`uv`, using the versions pinned in `ci/versions.toml`. The dbt worker runs in
+`--role all` and `--role worker`. One run per project can be queued or running.
+The run directory is deleted when the run ends; only `logTail` (256 KiB,
+redacted) and the parsed results are kept.
+
+### Known limits
+
+* **Anyone who can upload or edit dbt project code can read the target
+  connector's password** through dbt's own Jinja context. Grant `editor` only to
+  people you trust with that credential (see FR-6 in the spec).
+* Models with a custom `schema` config are not discovered after a ClickHouse run.
+* Deleting a project during a bundle upload can leave its source directory behind.
+
+---
+
 ## 9. Repository layout
 
 ```
@@ -471,10 +515,20 @@ calma/
   crates/calma-connector/  PostgreSQL, ClickHouse, DataFusion engines, redaction, and SQL AST guard
   crates/calma-sync/       PostgreSQL -> Arrow -> ClickHouse sync engine, DDL/drift guard, SyncWorker
   crates/calma-bi/         BI asset models, RFC 8785 JCS, diff/blame, integrity, SQL dialect compiler
+  crates/calma-dbt/        dbt bundles and artifacts, data contracts, runtime probe, runner and worker
   crates/calma-api/        the HTTP API: routes, DTOs, middleware, query, sync, BI & VCS planes
   crates/calma-cli/        the binary: serve / bootstrap-admin / backup / bench, embedded SPA
   web/                     the Vite + React + ECharts SPA and Playwright E2E QA suite (`npm run test:e2e`)
 ```
+
+Local checks (the same commands as CI):
+
+```console
+$ cd calma/web && npm ci && npm run build
+$ cd .. && cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
+```
+
+Tests marked `#[ignore]` need Docker and run in the CI `container-tests` job.
 
 The specs of the platform live in `../docs/superpowers/specs/`, the plan and
 the ledger of this milestone in `../.superpowers/sdd/`.
