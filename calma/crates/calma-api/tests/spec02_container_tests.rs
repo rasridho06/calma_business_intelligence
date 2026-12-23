@@ -676,7 +676,7 @@ async fn ac_03_and_ac_04_real_dbt_postgres_and_clickhouse_build_with_secret_isol
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(st, StatusCode::CREATED, "{pg_conn}");
     let pg_conn_id = pg_conn["id"].as_str().unwrap().to_string();
 
     let (st, _, pg_proj) = json_req(
@@ -692,7 +692,7 @@ async fn ac_03_and_ac_04_real_dbt_postgres_and_clickhouse_build_with_secret_isol
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(st, StatusCode::CREATED, "{pg_proj}");
     let pg_proj_id = pg_proj["id"].as_str().unwrap().to_string();
 
     let pg_bundle = build_zip_bundle(&[
@@ -723,7 +723,7 @@ async fn ac_03_and_ac_04_real_dbt_postgres_and_clickhouse_build_with_secret_isol
         Some(json!({ "command": "build" })),
     )
     .await;
-    assert_eq!(st, StatusCode::ACCEPTED);
+    assert_eq!(st, StatusCode::ACCEPTED, "{enq_pg}");
     let pg_run_id = enq_pg["id"].as_str().unwrap().to_string();
     let pg_done = wait_for_run_terminal(&router, &pg_run_id, &admin).await;
     assert_eq!(
@@ -760,7 +760,7 @@ async fn ac_03_and_ac_04_real_dbt_postgres_and_clickhouse_build_with_secret_isol
     // AC-3: Verify auto-refreshed data_source_tables & live query on fct_daily_revenue
     let (st, _, conn_list) =
         json_req(&router, "GET", "/api/v1/connectors", Some(&admin), None).await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::OK, "{conn_list}");
     let pg_tables = conn_list
         .as_array()
         .unwrap()
@@ -787,7 +787,7 @@ async fn ac_03_and_ac_04_real_dbt_postgres_and_clickhouse_build_with_secret_isol
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::OK, "{qres}");
     assert_eq!(qres["rows"][0][0].to_string().trim_matches('"'), "750");
 
     // 2. Register ClickHouse connector & dbt project
@@ -807,7 +807,7 @@ async fn ac_03_and_ac_04_real_dbt_postgres_and_clickhouse_build_with_secret_isol
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(st, StatusCode::CREATED, "{ch_conn}");
     let ch_conn_id = ch_conn["id"].as_str().unwrap().to_string();
 
     let (st, _, ch_proj) = json_req(
@@ -823,7 +823,7 @@ async fn ac_03_and_ac_04_real_dbt_postgres_and_clickhouse_build_with_secret_isol
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(st, StatusCode::CREATED, "{ch_proj}");
     let ch_proj_id = ch_proj["id"].as_str().unwrap().to_string();
 
     let ch_bundle = build_zip_bundle(&[
@@ -854,7 +854,7 @@ async fn ac_03_and_ac_04_real_dbt_postgres_and_clickhouse_build_with_secret_isol
         Some(json!({ "command": "build" })),
     )
     .await;
-    assert_eq!(st, StatusCode::ACCEPTED);
+    assert_eq!(st, StatusCode::ACCEPTED, "{enq_ch}");
     let ch_run_id = enq_ch["id"].as_str().unwrap().to_string();
     let ch_done = wait_for_run_terminal(&router, &ch_run_id, &admin).await;
     assert_eq!(
@@ -864,7 +864,7 @@ async fn ac_03_and_ac_04_real_dbt_postgres_and_clickhouse_build_with_secret_isol
 
     let (st, _, conn_list_ch) =
         json_req(&router, "GET", "/api/v1/connectors", Some(&admin), None).await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::OK, "{conn_list_ch}");
     let ch_tables = conn_list_ch["connectors"]
         .as_array()
         .unwrap()
@@ -894,7 +894,7 @@ async fn ac_03_and_ac_04_real_dbt_postgres_and_clickhouse_build_with_secret_isol
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::OK, "{ch_q}");
     assert_eq!(ch_q["rows"][0][0].to_string().trim_matches('"'), "750");
 
     let _ = shutdown_tx.send(true);
