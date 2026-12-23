@@ -733,7 +733,10 @@ JSON
 
     let cipher = Arc::new(SecretCipher::from_key_bytes(cfg.master_key));
     let secret = cipher.encrypt("c1", "LeakMe-9f3a!").unwrap();
-    let mut conn = sample_connector("postgres", "127.0.0.1", 5432, false);
+    // A warehouse that never answers: catalog discovery blocks until we drop it.
+    let warehouse = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = i64::from(warehouse.local_addr().unwrap().port());
+    let mut conn = sample_connector("postgres", "127.0.0.1", port, false);
     conn.password_ciphertext = Some(secret.ciphertext);
     conn.password_nonce = Some(secret.nonce.to_vec());
     conn.key_id = Some(secret.key_id);
@@ -763,7 +766,7 @@ JSON
         .enqueue_dbt_run(&NewDbtRun {
             id: "r1".into(),
             project_id: "p1".into(),
-            command: DbtCommand::Parse,
+            command: DbtCommand::Run,
             select_expr: None,
             exclude_expr: None,
             full_refresh: false,
@@ -776,7 +779,16 @@ JSON
 
     let worker = DbtWorker::new(Arc::clone(&store), cfg, cipher, DbtWorkerConfig::default());
     let (_sd_tx, sd_rx) = watch::channel(false);
-    assert!(worker.run_once(&sd_rx).await.unwrap());
+    let handle = tokio::spawn(async move { worker.run_once(&sd_rx).await.unwrap() });
+    let socket = tokio::time::timeout(Duration::from_secs(30), warehouse.accept())
+        .await
+        .expect("catalog discovery must connect")
+        .unwrap();
+    // A client that sees "success" must already find the refreshed tables (`FR-9`).
+    let (during, _) = store.get_dbt_run("r1").await.unwrap().unwrap();
+    assert_eq!(during.status, DbtRunStatus::Running);
+    drop((socket, warehouse));
+    assert!(handle.await.unwrap());
 
     let (run, _) = store.get_dbt_run("r1").await.unwrap().unwrap();
     assert_eq!(run.status, DbtRunStatus::Success, "{:?}", run.error_summary);

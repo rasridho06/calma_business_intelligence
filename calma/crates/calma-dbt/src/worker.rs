@@ -746,21 +746,8 @@ where
         // `profiles/` still on disk (AC-4).
         drop((profiles_guard, run_dir_guard));
 
-        self.store
-            .complete_dbt_run(&DbtRunCompletion {
-                run_id: run.id.clone(),
-                project_id: run.project_id.clone(),
-                status,
-                log_tail: sub_res.log_tail,
-                error_summary,
-                finished_at: finished_at.clone(),
-                manifest_snapshot,
-                node_results: node_results.clone(),
-            })
-            .await
-            .map_err(|e| (DbtError::Engine(e), secret_plain.clone()))?;
-
         // 10. Auto-refresh `data_source_tables` on run/build/seed when any model ran or succeeded (FR-9, AC-3, Review Focus #4).
+        // Before the run turns terminal, so "success" means the tables are visible.
         let is_materializing_cmd = matches!(
             run.command,
             DbtCommand::Run | DbtCommand::Build | DbtCommand::Seed
@@ -776,6 +763,20 @@ where
             self.refresh_connector_catalog(&connector, secret, &finished_at)
                 .await;
         }
+
+        self.store
+            .complete_dbt_run(&DbtRunCompletion {
+                run_id: run.id.clone(),
+                project_id: run.project_id.clone(),
+                status,
+                log_tail: sub_res.log_tail,
+                error_summary,
+                finished_at: finished_at.clone(),
+                manifest_snapshot,
+                node_results,
+            })
+            .await
+            .map_err(|e| (DbtError::Engine(e), secret_plain.clone()))?;
 
         Ok((status, secret_plain))
     }
