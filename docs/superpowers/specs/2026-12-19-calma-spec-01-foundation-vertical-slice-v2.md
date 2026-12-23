@@ -696,7 +696,7 @@ interface BlameResponse {
 | asset_id | TEXT | NOT NULL |
 | blob_hash | TEXT | NOT NULL, REFERENCES `asset_blobs(hash)` |
 
-*(Primary key `(commit_id, asset_type, asset_id)`. HIPOTESIS (belum diuji): one full tree per commit costs about 500 rows × ~150 bytes ≈ 75 KB per commit at 500 assets. If NFR-2 benchmarks show this is too heavy at 2,000 commits, switch to delta trees. Measure in M4 before optimizing.)*
+*(Primary key `(commit_id, asset_type, asset_id)`. HYPOTHESIS (untested): one full tree per commit costs about 500 rows × ~150 bytes ≈ 75 KB per commit at 500 assets. If NFR-2 benchmarks show this is too heavy at 2,000 commits, switch to delta trees. Measure in M4 before optimizing.)*
 
 ### `workspace_asset_changes`
 | Field | Type | Constraints |

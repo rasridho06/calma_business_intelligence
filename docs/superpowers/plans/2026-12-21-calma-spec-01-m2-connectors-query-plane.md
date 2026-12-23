@@ -10,7 +10,6 @@
 
 **Spec:**
 - Approved Spec (EN): `docs/superpowers/specs/2026-12-19-calma-spec-01-foundation-vertical-slice-v2.md`
-- Approved Spec (ID): `docs/superpowers/specs/2026-12-19-calma-spec-01-foundation-vertical-slice-v2.id.md`
 - M1 plan (patterns to mirror): `docs/superpowers/plans/2026-12-20-calma-spec-01-m1-runtime-security-core.md`
 - M2 exit gate: **AC-5, AC-6, AC-7, AC-13** (`docs/superpowers/specs/2026-12-19-calma-spec-01-foundation-vertical-slice-v2.md:139-198`)
 

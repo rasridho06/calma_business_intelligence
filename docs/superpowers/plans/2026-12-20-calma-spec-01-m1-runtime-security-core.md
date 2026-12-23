@@ -10,7 +10,6 @@
 
 **Spec:**
 - Approved Spec (EN): `docs/superpowers/specs/2026-12-19-calma-spec-01-foundation-vertical-slice-v2.md`
-- Approved Spec (ID): `docs/superpowers/specs/2026-12-19-calma-spec-01-foundation-vertical-slice-v2.id.md`
 - Extracted TDD Stubs: `docs/superpowers/plans/2026-12-20-calma-spec-01-test-stubs.rs`
 
 ## Environment Prerequisites (Verified 2026-12-20)
