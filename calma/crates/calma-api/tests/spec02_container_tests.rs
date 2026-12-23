@@ -678,6 +678,16 @@ async fn ac_03_and_ac_04_real_dbt_postgres_and_clickhouse_build_with_secret_isol
     .await;
     assert_eq!(st, StatusCode::CREATED, "{pg_conn}");
     let pg_conn_id = pg_conn["id"].as_str().unwrap().to_string();
+    let (st, _, tested) = json_req(
+        &router,
+        "POST",
+        &format!("/api/v1/connectors/{pg_conn_id}/test"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tested}");
+    assert_eq!(tested["success"], true, "{tested}");
 
     let (st, _, pg_proj) = json_req(
         &router,
@@ -809,6 +819,16 @@ async fn ac_03_and_ac_04_real_dbt_postgres_and_clickhouse_build_with_secret_isol
     .await;
     assert_eq!(st, StatusCode::CREATED, "{ch_conn}");
     let ch_conn_id = ch_conn["id"].as_str().unwrap().to_string();
+    let (st, _, tested) = json_req(
+        &router,
+        "POST",
+        &format!("/api/v1/connectors/{ch_conn_id}/test"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tested}");
+    assert_eq!(tested["success"], true, "{tested}");
 
     let (st, _, ch_proj) = json_req(
         &router,
