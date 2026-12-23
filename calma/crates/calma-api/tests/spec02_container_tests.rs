@@ -714,18 +714,18 @@ async fn ac_03_and_ac_04_real_dbt_postgres_and_clickhouse_build_with_secret_isol
     }
 
     // AC-3: Verify auto-refreshed data_source_tables & live query on fct_daily_revenue
-    let (st, _, pg_tables) = json_req(
-        &router,
-        "GET",
-        &format!("/api/v1/connectors/{pg_conn_id}/tables"),
-        Some(&admin),
-        None,
-    )
-    .await;
+    let (st, _, conn_list) =
+        json_req(&router, "GET", "/api/v1/connectors", Some(&admin), None).await;
     assert_eq!(st, StatusCode::OK);
-    let names: Vec<&str> = pg_tables["tables"]
+    let pg_tables = conn_list["connectors"]
         .as_array()
         .unwrap()
+        .iter()
+        .find(|c| c["id"].as_str() == Some(pg_conn_id.as_str()))
+        .expect("pg connector present in list")["tables"]
+        .as_array()
+        .unwrap();
+    let names: Vec<&str> = pg_tables
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
@@ -818,18 +818,18 @@ async fn ac_03_and_ac_04_real_dbt_postgres_and_clickhouse_build_with_secret_isol
         "CH dbt build failed: {ch_done}"
     );
 
-    let (st, _, ch_tables) = json_req(
-        &router,
-        "GET",
-        &format!("/api/v1/connectors/{ch_conn_id}/tables"),
-        Some(&admin),
-        None,
-    )
-    .await;
+    let (st, _, conn_list_ch) =
+        json_req(&router, "GET", "/api/v1/connectors", Some(&admin), None).await;
     assert_eq!(st, StatusCode::OK);
-    let ch_names: Vec<&str> = ch_tables["tables"]
+    let ch_tables = conn_list_ch["connectors"]
         .as_array()
         .unwrap()
+        .iter()
+        .find(|c| c["id"].as_str() == Some(ch_conn_id.as_str()))
+        .expect("ch connector present in list")["tables"]
+        .as_array()
+        .unwrap();
+    let ch_names: Vec<&str> = ch_tables
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
@@ -918,7 +918,7 @@ async fn ac_07_and_ec_04_real_dbt_postgres_timeout_and_failing_test_artifacts() 
         ),
         (
             "models/slow_model.sql",
-            b"{{ config(materialized='table') }}\nselect pg_sleep(60) as slept\n",
+            b"{{ config(materialized='table') }}\nselect 1 as slept from pg_sleep(60)\n",
         ),
         (
             "models/null_model.sql",
