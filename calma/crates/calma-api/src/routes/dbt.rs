@@ -1241,3 +1241,122 @@ pub async fn cancel_dbt_run(
 
     Ok(Json(DbtRunSummaryDto::from(&updated)))
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    use calma_auth::LoginRateLimiter;
+    use calma_core::{AppConfig, SecretCipher};
+    use calma_store::{ConnectorRecord, ConnectorRepo, SqliteStore, User, UserRepo};
+
+    use super::*;
+
+    // In-crate because only the crate can hold the workspace lock.
+    #[tokio::test]
+    async fn run_enqueue_waits_for_the_workspace_write_lock() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let python = dir.path().join("fake-python");
+        std::fs::write(
+            &python,
+            "#!/bin/sh\necho '{\"python_version\":\"3.12.0\",\"dbt_core_version\":\"1.11.6\",\"adapters\":[\"postgres\"]}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HashMap::from([
+            ("CALMA_ENV".to_string(), "development".to_string()),
+            (
+                "CALMA_DATA_DIR".to_string(),
+                dir.path().display().to_string(),
+            ),
+            ("CALMA_MASTER_KEY".to_string(), "11".repeat(32)),
+        ]);
+        let mut config = AppConfig::from_env_map(&env).unwrap();
+        config.python_bin = Some(python);
+        let cipher = SecretCipher::from_key_bytes(config.master_key);
+        let store = SqliteStore::connect(&dir.path().join("calma.db"))
+            .await
+            .unwrap();
+
+        let now = now_rfc3339();
+        let user = User {
+            id: "u1".into(),
+            email: "admin@example.com".into(),
+            name: "Admin".into(),
+            password_hash: "hash".into(),
+            role: UserRole::Admin,
+            disabled: false,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        store.create_user(&user).await.unwrap();
+        store
+            .create_connector(&ConnectorRecord {
+                id: "c1".into(),
+                name: "wh".into(),
+                connector_type: "postgres".into(),
+                host: Some("127.0.0.1".into()),
+                port: Some(5432),
+                database_name: Some("wh".into()),
+                schema_name: None,
+                username: Some("u".into()),
+                password_ciphertext: None,
+                password_nonce: None,
+                key_id: None,
+                tls: false,
+                status: "connected".into(),
+                last_error: None,
+                last_tested_at: None,
+                created_by: "u1".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .await
+            .unwrap();
+        store
+            .create_dbt_project(&DbtProjectRecord {
+                id: "p1".into(),
+                name: "P".into(),
+                source_mode: DbtSourceMode::ManagedBundle,
+                local_path: None,
+                bundle_hash: Some("hash".into()),
+                dbt_project_name: Some("p".into()),
+                target_connector_id: "c1".into(),
+                target_schema: "public".into(),
+                threads: 1,
+                timeout_secs: 60,
+                allow_network_packages: false,
+                last_manifest_hash: None,
+                last_manifest_at: None,
+                created_by: "u1".into(),
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+        let state = AppState::new(config, store, cipher, LoginRateLimiter::new(5, 900), None);
+        let upload_in_progress = state.lock_workspace_write().await;
+        let mut trigger = tokio::spawn(trigger_dbt_run(
+            State(state.clone()),
+            AuthUser {
+                user,
+                session_id: "s1".into(),
+            },
+            Path("p1".to_string()),
+            Query(TriggerDbtRunQuery { wait: None }),
+            ValidJson(serde_json::from_value(serde_json::json!({ "command": "parse" })).unwrap()),
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), &mut trigger)
+                .await
+                .is_err(),
+            "enqueue must wait while the source tree is being swapped"
+        );
+        drop(upload_in_progress);
+        assert!(trigger.await.unwrap().is_ok());
+    }
+}

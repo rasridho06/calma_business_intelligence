@@ -168,6 +168,19 @@ pub fn render_ephemeral_profiles_yml(
                 .unwrap_or("default");
             let default_port = if connector.tls { 8443 } else { 8123 };
             let port = connector.port.unwrap_or(default_port);
+            // dbt materializes into `schema` (a ClickHouse database), while Calma
+            // discovers only the connector's database: keep them equal (`FR-9`).
+            let database = connector
+                .database_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default");
+            if target_schema != database {
+                return Err(DbtError::Validation(format!(
+                    "for ClickHouse, targetSchema must equal the connector database '{database}'"
+                )));
+            }
             output_map.insert("type".into(), "clickhouse".into());
             output_map.insert("host".into(), host.into());
             output_map.insert("port".into(), port.into());

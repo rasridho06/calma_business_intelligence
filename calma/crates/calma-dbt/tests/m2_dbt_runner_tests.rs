@@ -132,14 +132,17 @@ fn ephemeral_profiles_yml_uses_env_var_and_escapes_yaml_values() {
     );
 
     // dbt-clickhouse rejects `database` unless it equals `schema`.
-    let marts = render_ephemeral_profiles_yml("shop", &ch, "marts", 2).unwrap();
-    let marts: serde_norway::Value = serde_norway::from_str(&marts).unwrap();
-    assert!(marts["shop"]["outputs"]["calma"].get("database").is_none());
+    assert!(parsed_ch["shop"]["outputs"]["calma"]
+        .get("database")
+        .is_none());
+    // Calma discovers only the connector database, so no other target (`FR-9`).
+    let err = render_ephemeral_profiles_yml("shop", &ch, "marts", 2).unwrap_err();
+    assert!(err.to_string().contains("'analytics'"), "{err}");
 
     // profiles.yml is Jinja-rendered, where the secret env var is readable.
     let leak = "{{ env_var('DBT_ENV_SECRET_CALMA_TARGET_PASSWORD') }}";
-    assert!(render_ephemeral_profiles_yml("shop", &ch, leak, 2).is_err());
-    let mut bad_user = ch.clone();
+    assert!(render_ephemeral_profiles_yml("shop", &pg, leak, 2).is_err());
+    let mut bad_user = pg.clone();
     bad_user.username = Some("{% if 1 %}x{% endif %}".into());
     assert!(render_ephemeral_profiles_yml("shop", &bad_user, "marts", 2).is_err());
 }
@@ -704,6 +707,9 @@ if [ "$1" = "-c" ]; then
   echo '{"python_version":"3.12.0","dbt_core_version":"1.11.6","adapters":["postgres"]}'
   exit 0
 fi
+case "$*" in
+  *" deps "*) printf '%s' "$DBT_ENV_SECRET_CALMA_TARGET_PASSWORD" > deps_password; exit 0 ;;
+esac
 while [ $# -gt 0 ]; do [ "$1" = "--target-path" ] && target="$2"; shift; done
 cat > "$target/manifest.json" <<JSON
 {"metadata":{"dbt_schema_version":"https://schemas.getdbt.com/dbt/manifest/v12.json"},
@@ -722,6 +728,8 @@ JSON
     let proj = dir.path().join("root/p");
     std::fs::create_dir_all(&proj).unwrap();
     std::fs::write(proj.join("dbt_project.yml"), "name: 'p'\nprofile: 'p'\n").unwrap();
+
+    std::fs::write(proj.join("packages.yml"), "packages: []\n").unwrap();
 
     let cipher = Arc::new(SecretCipher::from_key_bytes(cfg.master_key));
     let secret = cipher.encrypt("c1", "LeakMe-9f3a!").unwrap();
@@ -742,7 +750,7 @@ JSON
             target_schema: "public".into(),
             threads: 1,
             timeout_secs: 60,
-            allow_network_packages: false,
+            allow_network_packages: true,
             last_manifest_hash: None,
             last_manifest_at: None,
             created_by: "u1".into(),
@@ -778,4 +786,9 @@ JSON
         Some("select '[REDACTED]' as pw")
     );
     assert!(!dir.path().join("dbt/runs/r1").exists());
+    // `dbt deps` ran, and without the target password.
+    assert_eq!(
+        std::fs::read_to_string(proj.join("deps_password")).unwrap(),
+        ""
+    );
 }
