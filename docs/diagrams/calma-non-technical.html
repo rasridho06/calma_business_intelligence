@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Calma in plain words, and the plan for 2027</title>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Serif:ital@0;1&display=swap" rel="stylesheet">
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{--paper:#f5f5f5;--ink:#2d3142;--muted:#4f5d75;--accent:#bf4520;--link:#2e5aa8;--sans:'Geist',system-ui,sans-serif;--serif:'Instrument Serif','Noto Serif',serif;--mono:'Geist Mono',ui-monospace,monospace}
+body{font-family:var(--sans);background:var(--paper);color:var(--ink);padding:3rem 2rem;line-height:1.5}
+.frame{max-width:1280px;margin:0 auto}
+.eyebrow{font-family:var(--mono);font-size:.7rem;font-weight:500;letter-spacing:.18em;text-transform:uppercase;color:var(--muted);margin-bottom:.5rem}
+h1{font-family:var(--serif);font-size:2.5rem;font-weight:400;letter-spacing:-.02em;line-height:1.15;margin-bottom:.75rem}
+h2{font-family:var(--serif);font-size:1.75rem;font-weight:400;letter-spacing:-.01em;line-height:1.2;margin-bottom:.5rem}
+p{max-width:70ch}a{color:var(--link)}nav{margin:1.25rem 0 0;display:flex;flex-wrap:wrap;gap:.5rem 1.5rem;font-size:.9rem}
+section{border-top:1px solid rgba(45,49,66,.12);margin-top:3rem;padding-top:2rem}.src{font-size:.8rem;color:var(--muted);margin-top:.75rem}
+.diagram-container{width:100%;overflow-x:auto;margin-top:1.25rem}
+svg{width:100%;display:block}
+@media print{.diagram-container{overflow-x:visible}svg{min-width:0!important}section{break-inside:avoid}}
+</style>
+</head>
+<body>
+<div class="frame">
+<header>
+<p class="eyebrow">Calma · non-technical version · 2026-12-24</p>
+<h1>Calma in plain words, and the plan for 2027</h1>
+<p>Calma collects data from other systems and turns it into dashboards. Picture 1 shows what it does now. Pictures 2 to 5 show ideas that are not built yet.</p>
+<nav aria-label="Diagrams"><a href="#plain-flow">1. From raw data to a shared dashboard</a><a href="#plain-preview">2. See the result before you save</a><a href="#plain-schedule">3. What happens when nobody is watching</a><a href="#plain-year">4. What 2027 should bring</a><a href="#plain-priorities">5. What comes first, and what waits</a></nav>
+<p class="src"><a href="calma-technical.html">Open the technical version</a></p>
+</header>
+<section id="plain-flow">
+<p class="eyebrow">1 · What it does today</p>
+<h2>From raw data to a shared dashboard</h2>
+<p>Five steps lead from raw data to a dashboard that others can read.</p>
+<div class="diagram-container"><svg viewBox="0 0 1280 440" style="min-width:1280px" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="plain-flow-title plain-flow-desc">
+<title id="plain-flow-title">From raw data to a shared dashboard</title>
+<desc id="plain-flow-desc">Five steps: copy the data, store it, tidy it, agree what each number means, and share a dashboard.</desc>
+<defs><marker id="plain-flow-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker><marker id="plain-flow-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker><marker id="plain-flow-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker></defs>
+<rect x="0" y="0" width="1280" height="440" fill="#f5f5f5"/>
+<rect x="80" y="120" width="224" height="48" fill="rgba(45,49,66,0.05)" data-role="rail" data-step="copy" data-index="1"/>
+<text x="192" y="60" fill="#4f5d75" font-size="12" font-weight="600" font-family="'Geist Mono', monospace" text-anchor="middle" data-role="number" data-step="copy">01</text>
+<line x1="192" y1="72" x2="192" y2="100" stroke="#bfc0c0"/>
+<circle cx="192" cy="144" r="36" fill="#f5f5f5" stroke="none"/>
+<circle cx="192" cy="144" r="36" fill="#f5f5f5" stroke="#2d3142" stroke-width="1" data-role="medallion" data-step="copy"/>
+<g aria-hidden="true" transform="translate(180 132)" fill="none" stroke="#2d3142" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6a8 3 0 1 0 16 0a8 3 0 1 0 -16 0"/><path d="M4 6v6a8 3 0 0 0 16 0v-6"/><path d="M4 12v6a8 3 0 0 0 16 0v-6"/></g>
+<text x="192" y="224" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Copy</text>
+<text x="192" y="252" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="middle">Take data from the</text>
+<text x="192" y="272" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="middle">database of an app</text>
+<rect x="304" y="120" width="224" height="48" fill="rgba(45,49,66,0.09)" data-role="rail" data-step="store" data-index="2"/>
+<text x="416" y="60" fill="#4f5d75" font-size="12" font-weight="600" font-family="'Geist Mono', monospace" text-anchor="middle" data-role="number" data-step="store">02</text>
+<line x1="416" y1="72" x2="416" y2="100" stroke="#bfc0c0"/>
+<circle cx="416" cy="144" r="36" fill="#f5f5f5" stroke="none"/>
+<circle cx="416" cy="144" r="36" fill="#f5f5f5" stroke="#2d3142" stroke-width="1" data-role="medallion" data-step="store"/>
+<g aria-hidden="true" transform="translate(404 132)" fill="none" stroke="#2d3142" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 4.5l0 9l-8 4.5l-8 -4.5l0 -9l8 -4.5"/><path d="M12 12l8 -4.5M12 12l0 9M12 12l-8 -4.5M16 5.25l-8 4.5"/></g>
+<text x="416" y="224" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Store</text>
+<text x="416" y="252" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="middle">Keep it in a place made</text>
+<text x="416" y="272" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="middle">for quick reports</text>
+<rect x="528" y="120" width="224" height="48" fill="rgba(45,49,66,0.05)" data-role="rail" data-step="tidy" data-index="3"/>
+<text x="640" y="60" fill="#4f5d75" font-size="12" font-weight="600" font-family="'Geist Mono', monospace" text-anchor="middle" data-role="number" data-step="tidy">03</text>
+<line x1="640" y1="72" x2="640" y2="100" stroke="#bfc0c0"/>
+<circle cx="640" cy="144" r="36" fill="#f5f5f5" stroke="none"/>
+<circle cx="640" cy="144" r="36" fill="#f5f5f5" stroke="#2d3142" stroke-width="1" data-role="medallion" data-step="tidy"/>
+<g aria-hidden="true" transform="translate(628 132)" fill="none" stroke="#2d3142" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10a7 7 0 1 0 14 0a7 7 0 1 0 -14 0"/><path d="M21 21l-6 -6"/></g>
+<text x="640" y="224" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Tidy</text>
+<text x="640" y="252" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="middle">Clean and combine it</text>
+<text x="640" y="272" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="middle">into useful tables</text>
+<rect x="752" y="120" width="224" height="48" fill="rgba(191,69,32,0.08)" data-role="rail" data-step="agree" data-index="4" data-focal="true"/>
+<text x="864" y="60" fill="#bf4520" font-size="12" font-weight="600" font-family="'Geist Mono', monospace" text-anchor="middle" data-role="number" data-step="agree">04</text>
+<line x1="864" y1="72" x2="864" y2="100" stroke="#bf4520"/>
+<circle cx="864" cy="144" r="36" fill="#f5f5f5" stroke="none"/>
+<circle cx="864" cy="144" r="36" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1" data-role="medallion" data-step="agree" data-focal="true"/>
+<g aria-hidden="true" transform="translate(852 132)" fill="none" stroke="#bf4520" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3v4a1 1 0 0 0 1 1h4"/><path d="M17 21h-10a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2h7l5 5v11a2 2 0 0 1 -2 2"/></g>
+<text x="864" y="224" fill="#bf4520" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Agree</text>
+<text x="864" y="252" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="middle">Decide once what each</text>
+<text x="864" y="272" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="middle">number means</text>
+<rect x="976" y="120" width="224" height="48" fill="rgba(45,49,66,0.05)" data-role="rail" data-step="share" data-index="5"/>
+<text x="1088" y="60" fill="#4f5d75" font-size="12" font-weight="600" font-family="'Geist Mono', monospace" text-anchor="middle" data-role="number" data-step="share">05</text>
+<line x1="1088" y1="72" x2="1088" y2="100" stroke="#bfc0c0"/>
+<circle cx="1088" cy="144" r="36" fill="#f5f5f5" stroke="none"/>
+<circle cx="1088" cy="144" r="36" fill="#f5f5f5" stroke="#2d3142" stroke-width="1" data-role="medallion" data-step="share"/>
+<g aria-hidden="true" transform="translate(1076 132)" fill="none" stroke="#2d3142" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7a4 4 0 1 0 8 0a4 4 0 1 0 -8 0"/><path d="M3 21v-2a4 4 0 0 1 4 -4h4a4 4 0 0 1 4 4v2"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/><path d="M21 21v-2a4 4 0 0 0 -3 -3.85"/></g>
+<text x="1088" y="224" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Share</text>
+<text x="1088" y="252" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="middle">Publish a dashboard</text>
+<text x="1088" y="272" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="middle">others can read</text>
+<line x1="40" y1="336" x2="1240" y2="336" stroke="rgba(45,49,66,0.1)" stroke-width="0.8"/>
+<text x="40" y="372" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">Today a person starts the copying and the tidying by hand. Copying works in one direction only.</text>
+<text x="40" y="400" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="start">The goal is to copy between any databases, in any direction, with every step documented and tracked.</text>
+</svg></div>
+<p class="src">Source: <a href="../../CLAUDE.md">project guide</a></p>
+</section>
+<section id="plain-preview">
+<p class="eyebrow">2 · Planned: preview</p>
+<h2>See the result before you save</h2>
+<p>Trying out a chart should not leave a trail of saved versions.</p>
+<div class="diagram-container"><svg viewBox="0 0 1280 520" style="min-width:1280px" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="plain-preview-title plain-preview-desc">
+<title id="plain-preview-title">See the result before you save</title>
+<desc id="plain-preview-desc">Today you must save a version before seeing a chart; with the change you see it first and save only when it is right.</desc>
+<defs><marker id="plain-preview-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker><marker id="plain-preview-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker><marker id="plain-preview-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker></defs>
+<rect x="0" y="0" width="1280" height="520" fill="#f5f5f5"/>
+<rect x="40" y="40" width="1200" height="176" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.1)" stroke-width="0.8"/>
+<text x="64" y="116" fill="#4f5d75" font-size="12" font-weight="500" font-family="'Geist Mono', monospace" text-anchor="start" letter-spacing="0.06em">TODAY</text>
+<rect x="40" y="232" width="1200" height="176" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.1)" stroke-width="0.8"/>
+<text x="64" y="308" fill="#4f5d75" font-size="12" font-weight="500" font-family="'Geist Mono', monospace" text-anchor="start" letter-spacing="0.06em">WITH THE CHANGE</text>
+<path d="M480,108 H608" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#plain-preview-arrow)"/>
+<path d="M848,108 H976" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#plain-preview-arrow)"/>
+<path d="M480,300 H608" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#plain-preview-arrow)"/>
+<path d="M848,300 H976" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#plain-preview-arrow)"/>
+<path d="M1096,140 V168 Q1096,176 1088,176 H368 Q360,176 360,168 V140" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#plain-preview-arrow)"/>
+<path d="M728,332 V360 Q728,368 720,368 H368 Q360,368 360,360 V332" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#plain-preview-arrow)"/>
+<rect x="580" y="186" width="296" height="16" rx="2" fill="#f5f5f5"/>
+<text x="728" y="198.32" fill="#5a6580" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">NOT RIGHT? CHANGE IT AND SAVE AGAIN</text>
+<rect x="436" y="378" width="216" height="16" rx="2" fill="#f5f5f5"/>
+<text x="544" y="390.32" fill="#5a6580" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">NOT RIGHT? JUST CHANGE IT</text>
+<rect x="886" y="276" width="52" height="16" rx="2" fill="#f5f5f5"/>
+<text x="912" y="288.32" fill="#bf4520" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">RIGHT</text>
+<rect x="240" y="76" width="240" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="240" y="76" width="240" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="360" y="113.76" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Change a chart</text>
+<rect x="608" y="76" width="240" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="608" y="76" width="240" height="64" rx="6" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.55)" stroke-width="1" stroke-dasharray="4,3"/>
+<text x="728" y="106" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Save a version</text>
+<text x="728" y="124" fill="#4f5d75" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle">before seeing anything</text>
+<rect x="976" y="76" width="240" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="976" y="76" width="240" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="1096" y="113.76" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">See the result</text>
+<rect x="240" y="268" width="240" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="240" y="268" width="240" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="360" y="305.76" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Change a chart</text>
+<rect x="608" y="268" width="240" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="608" y="268" width="240" height="64" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
+<text x="728" y="298" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">See the result</text>
+<text x="728" y="316" fill="#4f5d75" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle">nothing is saved yet</text>
+<rect x="976" y="268" width="240" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="976" y="268" width="240" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="1096" y="298" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Save a version</text>
+<text x="1096" y="316" fill="#4f5d75" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle">once, when it is right</text>
+<line x1="40" y1="440" x2="1240" y2="440" stroke="rgba(45,49,66,0.1)" stroke-width="0.8"/>
+<text x="40" y="472" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">Fewer throwaway versions in the history, and no guessing what a change will look like.</text>
+</svg></div>
+<p class="src">Source: <a href="../superpowers/specs/2026-12-24-calma-spec-01a-draft-preview.md">Spec 01A</a></p>
+</section>
+<section id="plain-schedule">
+<p class="eyebrow">3 · Planned: schedule</p>
+<h2>What happens when nobody is watching</h2>
+<p>Work can run at a set time, and the team hears about it when something goes wrong.</p>
+<div class="diagram-container"><svg viewBox="0 72 1280 448" style="min-width:1280px" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="plain-schedule-title plain-schedule-desc">
+<title id="plain-schedule-title">What happens when nobody is watching</title>
+<desc id="plain-schedule-desc">Flow: at the set time data is copied and tables rebuilt; if either step fails, the team gets a message, otherwise the reports are up to date.</desc>
+<defs><marker id="plain-schedule-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker><marker id="plain-schedule-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker><marker id="plain-schedule-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker></defs>
+<rect x="0" y="72" width="1280" height="448" fill="#f5f5f5"/>
+<path d="M200,160 H240" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#plain-schedule-arrow)"/>
+<path d="M416,160 H456" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#plain-schedule-arrow)"/>
+<path d="M600,160 H656" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#plain-schedule-arrow)"/>
+<path d="M832,160 H872" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#plain-schedule-arrow)"/>
+<path d="M1016,160 H1072" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#plain-schedule-arrow)"/>
+<path d="M528,216 V312 Q528,320 536,320 H640" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#plain-schedule-arrow)"/>
+<path d="M944,216 V312 Q944,320 936,320 H848" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#plain-schedule-arrow)"/>
+<rect x="610" y="136" width="36" height="16" rx="2" fill="#f5f5f5"/>
+<text x="628" y="148.32" fill="#5a6580" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">YES</text>
+<rect x="1026" y="136" width="36" height="16" rx="2" fill="#f5f5f5"/>
+<text x="1044" y="148.32" fill="#5a6580" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">YES</text>
+<rect x="546" y="260" width="28" height="16" rx="2" fill="#f5f5f5"/>
+<text x="560" y="272.32" fill="#5a6580" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">NO</text>
+<rect x="898" y="260" width="28" height="16" rx="2" fill="#f5f5f5"/>
+<text x="912" y="272.32" fill="#5a6580" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">NO</text>
+<rect x="40" y="128" width="160" height="64" rx="20" fill="#f5f5f5"/>
+<rect x="40" y="128" width="160" height="64" rx="20" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="120" y="158" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Set time comes</text>
+<text x="120" y="176" fill="#4f5d75" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle">for example 6 am</text>
+<rect x="240" y="128" width="176" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="240" y="128" width="176" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="328" y="158" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Copy new data</text>
+<text x="328" y="176" fill="#4f5d75" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle">tries again if cut off</text>
+<rect x="656" y="128" width="176" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="656" y="128" width="176" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="744" y="158" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Rebuild tables</text>
+<text x="744" y="176" fill="#4f5d75" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle">clean and combine</text>
+<rect x="1072" y="128" width="168" height="64" rx="20" fill="#f5f5f5"/>
+<rect x="1072" y="128" width="168" height="64" rx="20" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+<text x="1156" y="158" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Reports ready</text>
+<text x="1156" y="176" fill="#4f5d75" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle">data is up to date</text>
+<polygon points="528,104 600,160 528,216 456,160" fill="#f5f5f5"/>
+<polygon points="528,104 600,160 528,216 456,160" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="528" y="166" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Worked?</text>
+<polygon points="944,104 1016,160 944,216 872,160" fill="#f5f5f5"/>
+<polygon points="944,104 1016,160 944,216 872,160" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="944" y="166" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Worked?</text>
+<rect x="640" y="288" width="208" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="640" y="288" width="208" height="64" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
+<text x="744" y="318" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Message the team</text>
+<text x="744" y="336" fill="#4f5d75" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle">Slack or another tool</text>
+<line x1="40" y1="408" x2="1240" y2="408" stroke="rgba(45,49,66,0.1)" stroke-width="0.8"/>
+<text x="40" y="440" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">One message when it breaks, a daily reminder while it stays broken, and one when it works again.</text>
+<text x="40" y="468" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="start">If Calma itself is switched off, it cannot send a message. That needs a separate check.</text>
+</svg></div>
+<p class="src">Source: <a href="../superpowers/specs/2026-12-24-calma-spec-03-scheduling-alerts.md">Spec 03</a></p>
+</section>
+<section id="plain-year">
+<p class="eyebrow">4 · The year ahead</p>
+<h2>What 2027 should bring</h2>
+<p>Four steps, each ending with something people can use.</p>
+<div class="diagram-container"><svg viewBox="0 0 1280 520" style="min-width:1280px" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="plain-year-title plain-year-desc">
+<title id="plain-year-title">What 2027 should bring</title>
+<desc id="plain-year-desc">Timeline of 2027: by end of March Calma keeps a full record, by June it runs on its own, by September it copies in any direction, by December it connects to more databases.</desc>
+<defs><marker id="plain-year-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker><marker id="plain-year-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker><marker id="plain-year-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker></defs>
+<rect x="0" y="0" width="1280" height="520" fill="#f5f5f5"/>
+<line x1="120" y1="240" x2="1160" y2="240" stroke="#2d3142" stroke-width="1"/>
+<line x1="120" y1="232" x2="120" y2="248" stroke="#2d3142" stroke-width="1"/>
+<text x="120" y="268" fill="#4f5d75" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle">JAN 2027</text>
+<line x1="376" y1="232" x2="376" y2="248" stroke="#2d3142" stroke-width="1"/>
+<text x="376" y="268" fill="#4f5d75" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle">END OF MARCH</text>
+<line x1="636" y1="232" x2="636" y2="248" stroke="#2d3142" stroke-width="1"/>
+<text x="636" y="220" fill="#4f5d75" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle">END OF JUNE</text>
+<line x1="896" y1="232" x2="896" y2="248" stroke="#2d3142" stroke-width="1"/>
+<text x="896" y="268" fill="#4f5d75" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle">END OF SEPT</text>
+<line x1="1160" y1="232" x2="1160" y2="248" stroke="#2d3142" stroke-width="1"/>
+<text x="1160" y="220" fill="#4f5d75" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle">END OF DEC</text>
+<line x1="376" y1="156" x2="376" y2="240" stroke="rgba(45,49,66,0.3)" stroke-width="1"/>
+<circle cx="376" cy="240" r="6" fill="#bf4520"/>
+<text x="376" y="104" fill="#bf4520" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Keeps a full record</text>
+<text x="376" y="126" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="middle">Who changed what, what ran,</text>
+<text x="376" y="144" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="middle">and what came out of it</text>
+<line x1="636" y1="240" x2="636" y2="312" stroke="rgba(45,49,66,0.3)" stroke-width="1"/>
+<circle cx="636" cy="240" r="4" fill="#2d3142"/>
+<text x="636" y="336" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Runs on its own</text>
+<text x="636" y="358" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="middle">On a schedule, with a message</text>
+<text x="636" y="376" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="middle">when something breaks</text>
+<line x1="896" y1="156" x2="896" y2="240" stroke="rgba(45,49,66,0.3)" stroke-width="1"/>
+<circle cx="896" cy="240" r="4" fill="#2d3142"/>
+<text x="896" y="104" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Copies in any direction</text>
+<text x="896" y="126" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="middle">Between the databases it</text>
+<text x="896" y="144" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="middle">already knows</text>
+<line x1="1160" y1="240" x2="1160" y2="312" stroke="rgba(45,49,66,0.3)" stroke-width="1"/>
+<circle cx="1160" cy="240" r="4" fill="#2d3142"/>
+<text x="1160" y="336" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">More databases</text>
+<text x="1160" y="358" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="middle">MySQL first, then what</text>
+<text x="1160" y="376" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="middle">real users ask for</text>
+<line x1="40" y1="424" x2="1240" y2="424" stroke="rgba(45,49,66,0.1)" stroke-width="0.8"/>
+<text x="40" y="456" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">The order matters more than the dates. If something takes longer, the rest moves back in the same order.</text>
+<text x="40" y="484" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="start">The order is agreed. Nothing on this line is built yet.</text>
+</svg></div>
+<p class="src">Source: <a href="../research/reports/Calma%20product%20direction%202027.md">Research report</a></p>
+</section>
+<section id="plain-priorities">
+<p class="eyebrow">5 · Priorities</p>
+<h2>What comes first, and what waits</h2>
+<p>The record of every process comes first, so that everything added later is tracked from its first day.</p>
+<div class="diagram-container"><svg viewBox="0 0 1280 440" style="min-width:1280px" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="plain-priorities-title plain-priorities-desc">
+<title id="plain-priorities-title">What comes first, and what waits</title>
+<desc id="plain-priorities-desc">Board with four columns: first, then, later, and not in 2027, showing which improvements are planned in which order.</desc>
+<defs><marker id="plain-priorities-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker><marker id="plain-priorities-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker><marker id="plain-priorities-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker></defs>
+<rect x="0" y="0" width="1280" height="440" fill="#f5f5f5"/>
+<rect x="40" y="32" width="288" height="308" rx="8" fill="rgba(45,49,66,0.02)"/>
+<text x="56" y="60" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">First</text>
+<rect x="272" y="44" width="40" height="20" rx="2" fill="transparent" stroke="rgba(45,49,66,0.4)" stroke-width="0.8"/>
+<text x="292" y="58" fill="#4f5d75" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle">3</text>
+<line x1="40" y1="80" x2="328" y2="80" stroke="rgba(45,49,66,0.2)" stroke-width="1"/>
+<rect x="56" y="96" width="256" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="68" y="124" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">Newer building blocks</text>
+<text x="68" y="144" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="start">old versions lost support</text>
+<rect x="56" y="172" width="256" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="68" y="200" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">See before you save</text>
+<text x="68" y="220" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="start">preview a chart first</text>
+<rect x="56" y="248" width="256" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="68" y="276" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">Keep a full record</text>
+<text x="68" y="296" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="start">who changed what, what ran</text>
+<rect x="344" y="32" width="288" height="308" rx="8" fill="rgba(45,49,66,0.02)"/>
+<text x="360" y="60" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">Then</text>
+<rect x="576" y="44" width="40" height="20" rx="2" fill="transparent" stroke="rgba(45,49,66,0.4)" stroke-width="0.8"/>
+<text x="596" y="58" fill="#4f5d75" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle">3</text>
+<line x1="344" y1="80" x2="632" y2="80" stroke="rgba(45,49,66,0.2)" stroke-width="1"/>
+<rect x="360" y="96" width="256" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="372" y="124" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">Run on a schedule</text>
+<text x="372" y="144" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="start">no more manual copying</text>
+<rect x="360" y="172" width="256" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="372" y="200" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">Message on failure</text>
+<text x="372" y="220" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="start">know before others do</text>
+<rect x="360" y="248" width="256" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="372" y="276" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">Show who is affected</text>
+<text x="372" y="296" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="start">before a number changes</text>
+<rect x="648" y="32" width="288" height="308" rx="8" fill="rgba(45,49,66,0.02)"/>
+<text x="664" y="60" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">Later</text>
+<rect x="880" y="44" width="40" height="20" rx="2" fill="transparent" stroke="rgba(45,49,66,0.4)" stroke-width="0.8"/>
+<text x="900" y="58" fill="#4f5d75" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle">3</text>
+<line x1="648" y1="80" x2="936" y2="80" stroke="rgba(45,49,66,0.2)" stroke-width="1"/>
+<rect x="664" y="96" width="256" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="676" y="124" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">Copy in any direction</text>
+<text x="676" y="144" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="start">between known databases</text>
+<rect x="664" y="172" width="256" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="676" y="200" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">Data checks on screen</text>
+<text x="676" y="220" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="start">see which check failed</text>
+<rect x="664" y="248" width="256" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="676" y="276" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">More databases</text>
+<text x="676" y="296" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="start">MySQL first</text>
+<rect x="952" y="32" width="288" height="308" rx="8" fill="rgba(45,49,66,0.02)"/>
+<text x="968" y="60" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">Not in 2027</text>
+<rect x="1184" y="44" width="40" height="20" rx="2" fill="transparent" stroke="rgba(45,49,66,0.4)" stroke-width="0.8"/>
+<text x="1204" y="58" fill="#4f5d75" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle">3</text>
+<line x1="952" y1="80" x2="1240" y2="80" stroke="rgba(45,49,66,0.2)" stroke-width="1"/>
+<rect x="968" y="96" width="256" height="64" rx="6" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.35)" stroke-width="1" stroke-dasharray="4,3"/>
+<text x="980" y="124" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">Live streaming copies</text>
+<text x="980" y="144" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="start">scheduled copies first</text>
+<rect x="968" y="172" width="256" height="64" rx="6" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.35)" stroke-width="1" stroke-dasharray="4,3"/>
+<text x="980" y="200" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">Notebooks</text>
+<text x="980" y="220" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="start">little demand found</text>
+<rect x="968" y="248" width="256" height="64" rx="6" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.35)" stroke-width="1" stroke-dasharray="4,3"/>
+<text x="980" y="276" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">Team branches</text>
+<text x="980" y="296" fill="#4f5d75" font-size="12" font-family="'Geist', sans-serif" text-anchor="start">little demand found</text>
+<line x1="40" y1="364" x2="1240" y2="364" stroke="rgba(45,49,66,0.1)" stroke-width="0.8"/>
+<text x="40" y="396" fill="#2d3142" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">This order is the owner’s choice. No future Calma user has been interviewed yet.</text>
+</svg></div>
+<p class="src">Source: <a href="../research/reports/Calma%20product%20direction%202027.md">Research report</a></p>
+</section>
+</div>
+</body>
+</html>
