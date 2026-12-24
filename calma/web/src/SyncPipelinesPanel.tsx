@@ -21,6 +21,7 @@ import type {
   SyncRunDto,
   SyncRunStatus,
 } from "./api";
+import { parseCommaList } from "./CommaListInput";
 
 interface StructuredError {
   code: string;
@@ -81,13 +82,6 @@ function RunStatusBadge({ status }: { status: SyncRunStatus }): React.JSX.Elemen
       {status}
     </span>
   );
-}
-
-function parseCommaList(raw: string): string[] {
-  return raw
-    .split(",")
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0);
 }
 
 type ParsedOptionalInt =

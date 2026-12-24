@@ -549,4 +549,46 @@ test.describe.serial("Calma Spec 01 M4 BI Studio & VCS E2E", () => {
     expect(after.headCommitId).toBe(ws.headCommitId);
     expect(JSON.stringify(after.charts)).not.toContain("onerror");
   });
+
+  test("Chart dimensions accept several columns typed key by key", async ({ page }) => {
+    await signIn(page, server.baseUrl, editorEmail, editorPassword);
+    await page.getByRole("button", { name: "BI Studio" }).click();
+    await page.getByRole("button", { name: /^Charts \(/ }).click();
+    await page.getByRole("button", { name: /^Chart A/ }).click();
+
+    // Must be real keystrokes: `fill()` sets the whole value at once and hid the
+    // bug where the comma was swallowed ("city,status" became "citystatus").
+    const dimensions = page.getByLabel("Dimensions (comma-separated)");
+    await expect(dimensions).toHaveValue("city");
+    await dimensions.press("End");
+    await dimensions.pressSequentially(", status");
+    await expect(dimensions).toHaveValue("city, status");
+
+    // The field follows changes made outside it: discard, and switching charts.
+    await page.getByRole("button", { name: "Discard drafts" }).click();
+    await expect(dimensions).toHaveValue("city");
+    await dimensions.press("End");
+    await dimensions.pressSequentially(",");
+    await expect(page.getByTestId("dirty-badge")).toHaveCount(0);
+    await page.getByRole("button", { name: /^Chart B/ }).click();
+    await expect(dimensions).toHaveValue("");
+    await page.getByRole("button", { name: /^Chart A/ }).click();
+    await expect(dimensions).toHaveValue("city");
+
+    await dimensions.press("End");
+    await dimensions.pressSequentially(",status");
+    await page.getByRole("button", { name: "Commit changes…" }).click();
+    const modal = page.getByRole("dialog");
+    await modal.getByLabel("Commit message").fill("C4: group Chart A by city and status");
+    await modal.getByRole("button", { name: "Commit changes" }).click();
+    await expect(modal).toHaveCount(0);
+
+    const ws = (await (
+      await page.request.get(`${server.baseUrl}/api/v1/workspace?mode=head`)
+    ).json()) as { charts: { id: string; definition: { dimensionColumns: string[] } }[] };
+    expect(ws.charts.find((c) => c.id === "chart-a")?.definition.dimensionColumns).toEqual([
+      "city",
+      "status",
+    ]);
+  });
 });
