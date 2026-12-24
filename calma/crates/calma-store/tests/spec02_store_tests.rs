@@ -116,6 +116,9 @@ async fn dbt_project_crud_duplicate_name_and_connector_reference_guard() {
     assert_eq!(fetched.threads, 2);
 
     assert_eq!(store.list_dbt_projects().await.unwrap().len(), 1);
+    let summaries = store.list_dbt_project_summaries().await.unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].target_connector_type, "clickhouse");
     assert!(store.delete_dbt_project("proj-1").await.unwrap());
     assert!(store.get_dbt_project("proj-1").await.unwrap().is_none());
     assert!(store

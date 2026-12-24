@@ -2709,7 +2709,7 @@ impl DbtRepo for SqliteStore {
         let rows = sqlx::query(
             "SELECT
                 p.*,
-                COALESCE(c.connector_type, 'unknown') AS target_connector_type,
+                COALESCE(c.type, 'unknown') AS target_connector_type,
                 (SELECT COUNT(*) FROM dbt_nodes n WHERE n.project_id = p.id) AS node_count,
                 (SELECT r.status FROM dbt_runs r
                  WHERE r.project_id = p.id
