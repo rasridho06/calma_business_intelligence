@@ -79,6 +79,8 @@ fn sample_pipeline(id: &str, name: &str, source: &str, target: &str) -> SyncPipe
         cursor_lookback_seconds: 300,
         cursor_safety_lag_seconds: 0,
         exclude_columns: vec!["raw_blob".to_string()],
+        description: String::new(),
+        owner_id: "user-1".to_string(),
         created_by: "user-1".to_string(),
         created_at: T0.to_string(),
         updated_at: T0.to_string(),
@@ -170,7 +172,7 @@ async fn pipeline_crud_duplicate_name_conflict_and_connector_refs() {
 
     // Deleting a referenced connector is blocked by FK constraint.
     let fk_err = store
-        .delete_connector("conn-pg")
+        .delete_connector("conn-pg", "user-1")
         .await
         .expect_err("referenced connector delete must fail");
     assert_eq!(fk_err.status, 409);
@@ -182,7 +184,10 @@ async fn pipeline_crud_duplicate_name_conflict_and_connector_refs() {
     pipeline.cursor_column = None;
     pipeline.cursor_type = None;
     pipeline.updated_at = T1.to_string();
-    assert!(store.update_sync_pipeline(&pipeline).await.unwrap());
+    assert!(store
+        .update_sync_pipeline(&pipeline, "user-1")
+        .await
+        .unwrap());
     assert_eq!(
         store
             .get_sync_pipeline("pipe-1")
@@ -194,9 +199,12 @@ async fn pipeline_crud_duplicate_name_conflict_and_connector_refs() {
     );
     let mut missing = pipeline.clone();
     missing.id = "does-not-exist".to_string();
-    assert!(!store.update_sync_pipeline(&missing).await.unwrap());
+    assert!(!store
+        .update_sync_pipeline(&missing, "user-1")
+        .await
+        .unwrap());
 
-    // Deleting a pipeline with terminal runs cascades to its sync_runs.
+    // Deleting a pipeline keeps its finished runs for the history (Spec 01B FR-7).
     let run = store
         .enqueue_sync_run("pipe-1", "user-1", T1)
         .await
@@ -216,9 +224,16 @@ async fn pipeline_crud_duplicate_name_conflict_and_connector_refs() {
         })
         .await
         .unwrap();
-    assert!(store.delete_sync_pipeline("pipe-1").await.unwrap());
-    assert!(!store.delete_sync_pipeline("pipe-1").await.unwrap());
-    assert!(store.get_sync_run(&run.id).await.unwrap().is_none());
+    assert!(store
+        .delete_sync_pipeline("pipe-1", "user-1")
+        .await
+        .unwrap());
+    assert!(!store
+        .delete_sync_pipeline("pipe-1", "user-1")
+        .await
+        .unwrap());
+    assert!(store.get_sync_pipeline("pipe-1").await.unwrap().is_none());
+    assert!(store.get_sync_run(&run.id).await.unwrap().is_some());
 
     store.close().await;
 }
@@ -697,13 +712,13 @@ async fn update_and_delete_reject_active_runs_atomically() {
         .unwrap();
     pipeline.name = "renamed-while-queued".to_string();
     let upd_err = store
-        .update_sync_pipeline(&pipeline)
+        .update_sync_pipeline(&pipeline, "user-1")
         .await
         .expect_err("queued run must block update");
     assert_eq!(upd_err.status, 409);
     assert_eq!(upd_err.code, ErrorCode::SyncAlreadyRunning);
     let del_err = store
-        .delete_sync_pipeline("pipe-guard")
+        .delete_sync_pipeline("pipe-guard", "user-1")
         .await
         .expect_err("queued run must block delete");
     assert_eq!(del_err.status, 409);
@@ -721,12 +736,12 @@ async fn update_and_delete_reject_active_runs_atomically() {
     // Running run also blocks both update and delete.
     store.claim_next_queued_run("worker-1", T2).await.unwrap();
     let upd_err = store
-        .update_sync_pipeline(&pipeline)
+        .update_sync_pipeline(&pipeline, "user-1")
         .await
         .expect_err("running run must block update");
     assert_eq!(upd_err.code, ErrorCode::SyncAlreadyRunning);
     let del_err = store
-        .delete_sync_pipeline("pipe-guard")
+        .delete_sync_pipeline("pipe-guard", "user-1")
         .await
         .expect_err("running run must block delete");
     assert_eq!(del_err.code, ErrorCode::SyncAlreadyRunning);
@@ -747,7 +762,10 @@ async fn update_and_delete_reject_active_runs_atomically() {
         })
         .await
         .unwrap();
-    assert!(store.update_sync_pipeline(&pipeline).await.unwrap());
+    assert!(store
+        .update_sync_pipeline(&pipeline, "user-1")
+        .await
+        .unwrap());
     assert_eq!(
         store
             .get_sync_pipeline("pipe-guard")
@@ -757,7 +775,10 @@ async fn update_and_delete_reject_active_runs_atomically() {
             .name,
         "renamed-while-queued"
     );
-    assert!(store.delete_sync_pipeline("pipe-guard").await.unwrap());
+    assert!(store
+        .delete_sync_pipeline("pipe-guard", "user-1")
+        .await
+        .unwrap());
 
     store.close().await;
 }

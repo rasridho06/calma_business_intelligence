@@ -392,6 +392,8 @@ mod tests {
             cursor_lookback_seconds: 0,
             cursor_safety_lag_seconds: 0,
             exclude_columns: Vec::new(),
+            description: String::new(),
+            owner_id: "u1".to_string(),
             created_by: "u1".to_string(),
             created_at: now.clone(),
             updated_at: now,

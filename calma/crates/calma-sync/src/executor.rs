@@ -164,6 +164,17 @@ where
         }
     }
 
+    async fn record_added_column(
+        &self,
+        run: &SyncRun,
+        column: &MappedColumn,
+    ) -> Result<(), SyncError> {
+        self.store
+            .record_added_column(&run.id, &column.name, &column.clickhouse_type)
+            .await
+            .map_err(|e| SyncError::Store(e.message))
+    }
+
     async fn load_connector(
         &self,
         id: &str,
@@ -312,18 +323,26 @@ where
 
         match pipeline.mode {
             SyncMode::FullSnapshot => {
-                self.execute_full_snapshot(
-                    run,
-                    pipeline,
-                    pg_conn,
-                    pg_secret,
-                    writer,
-                    &mapped_cols,
-                    batch_size,
-                    new_snapshot_json,
-                    progress,
-                )
-                .await
+                let outcome = self
+                    .execute_full_snapshot(
+                        run,
+                        pipeline,
+                        pg_conn,
+                        pg_secret,
+                        writer,
+                        &mapped_cols,
+                        batch_size,
+                        new_snapshot_json,
+                        progress,
+                    )
+                    .await?;
+                // The swap put the new columns into the target.
+                if outcome.is_some() {
+                    for column in pending_add_columns.iter().flatten() {
+                        self.record_added_column(run, column).await?;
+                    }
+                }
+                Ok(outcome)
             }
             SyncMode::Incremental => self
                 .execute_incremental(
@@ -541,9 +560,28 @@ where
                 .table_exists(&pipeline.target_database, &pipeline.target_table)
                 .await?
             {
-                writer
-                    .apply_add_columns(&pipeline.target_database, &pipeline.target_table, added)
-                    .await?;
+                for column in added {
+                    // `IF NOT EXISTS` also succeeds when an earlier, failed run
+                    // added the column; only the run that adds it records it.
+                    if writer
+                        .column_exists(
+                            &pipeline.target_database,
+                            &pipeline.target_table,
+                            &column.name,
+                        )
+                        .await?
+                    {
+                        continue;
+                    }
+                    writer
+                        .apply_add_columns(
+                            &pipeline.target_database,
+                            &pipeline.target_table,
+                            std::slice::from_ref(column),
+                        )
+                        .await?;
+                    self.record_added_column(run, column).await?;
+                }
             }
         }
         writer
@@ -678,10 +716,10 @@ mod tests {
         ) -> Result<Vec<String>, ApiError> {
             unimplemented!()
         }
-        async fn update_sync_pipeline(&self, _: &SyncPipeline) -> Result<bool, ApiError> {
+        async fn update_sync_pipeline(&self, _: &SyncPipeline, _: &str) -> Result<bool, ApiError> {
             unimplemented!()
         }
-        async fn delete_sync_pipeline(&self, _: &str) -> Result<bool, ApiError> {
+        async fn delete_sync_pipeline(&self, _: &str, _: &str) -> Result<bool, ApiError> {
             unimplemented!()
         }
         async fn enqueue_sync_run(&self, _: &str, _: &str, _: &str) -> Result<SyncRun, ApiError> {
@@ -711,6 +749,9 @@ mod tests {
             }
             Ok(())
         }
+        async fn record_added_column(&self, _: &str, _: &str, _: &str) -> Result<(), ApiError> {
+            unimplemented!()
+        }
         async fn get_sync_run(&self, _: &str) -> Result<Option<SyncRun>, ApiError> {
             Ok(self.current_run.lock().unwrap().clone())
         }
@@ -733,10 +774,25 @@ mod tests {
         async fn list_connectors(&self) -> Result<Vec<ConnectorRecord>, ApiError> {
             unimplemented!()
         }
-        async fn update_connector(&self, _: &ConnectorRecord) -> Result<(), ApiError> {
+        async fn update_connector(&self, _: &ConnectorRecord, _: &str) -> Result<(), ApiError> {
             unimplemented!()
         }
-        async fn delete_connector(&self, _: &str) -> Result<bool, ApiError> {
+        async fn set_connector_status(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &str,
+        ) -> Result<(), ApiError> {
+            unimplemented!()
+        }
+        async fn register_uploaded_table(
+            &self,
+            _: &DiscoveredTable,
+            _: &str,
+        ) -> Result<Option<String>, ApiError> {
+            unimplemented!()
+        }
+        async fn delete_connector(&self, _: &str, _: &str) -> Result<bool, ApiError> {
             unimplemented!()
         }
         async fn replace_discovered_tables(
@@ -749,7 +805,13 @@ mod tests {
         async fn list_discovered_tables(&self, _: &str) -> Result<Vec<DiscoveredTable>, ApiError> {
             unimplemented!()
         }
-        async fn set_table_queryable(&self, _: &str, _: bool) -> Result<bool, ApiError> {
+        async fn set_table_queryable(
+            &self,
+            _: &str,
+            _: &str,
+            _: bool,
+            _: &str,
+        ) -> Result<bool, ApiError> {
             unimplemented!()
         }
     }

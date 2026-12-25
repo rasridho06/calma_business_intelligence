@@ -8,12 +8,12 @@ use async_trait::async_trait;
 use calma_core::ApiError;
 
 use crate::models::{
-    AssetBlobRecord, AssetChangeHistoryRow, AssetKind, AuditEvent, ConnectorRecord,
-    ContractCheckRunRecord, ContractTargetType, DbtNodeColumnRecord, DbtNodeRecord,
-    DbtProjectRecord, DbtProjectSummary, DbtRunCompletion, DbtRunNodeResultRecord, DbtRunRecord,
-    DiscoveredTable, MaterializedAssetRow, NewDbtRun, NewWorkspaceCommit,
-    PublishedDashboardSummary, Session, SyncPipeline, SyncRun, SyncRunCompletion, TreeEntry, User,
-    WorkspaceCommitRecord,
+    AssetBlobRecord, AssetChangeHistoryRow, AssetKind, AuditEvent, ChangeFilter, ChangeRow,
+    ConnectorRecord, ContractCheckRunRecord, ContractTargetType, DbtNodeColumnRecord,
+    DbtNodeRecord, DbtProjectRecord, DbtProjectSummary, DbtRunCompletion, DbtRunNodeResultRecord,
+    DbtRunRecord, DiscoveredTable, MaterializedAssetRow, NewDbtRun, NewWorkspaceCommit,
+    PublishedDashboardSummary, RunFilter, RunRow, Session, SyncPipeline, SyncRun,
+    SyncRunCompletion, TreeEntry, User, WorkspaceCommitRecord,
 };
 
 /// CRUD access to the `users` table.
@@ -72,7 +72,22 @@ pub trait AuditRepo {
     async fn list_audit_events(&self, limit: Option<i64>) -> Result<Vec<AuditEvent>, ApiError>;
 }
 
+/// Read access to the change and run history (`Spec 01B FR-11`).
+#[async_trait]
+pub trait ActivityRepo {
+    /// Lists changes of tracked objects, newest first, including deleted ones.
+    async fn list_changes(&self, filter: &ChangeFilter) -> Result<Vec<ChangeRow>, ApiError>;
+
+    /// Lists runs of all processes, newest first, including deleted ones.
+    async fn list_runs(&self, filter: &RunFilter) -> Result<Vec<RunRow>, ApiError>;
+}
+
 /// CRUD access to the `connectors` table.
+///
+/// In this trait, `SyncRepo`, and `DbtRepo`, every method that changes a
+/// tracked object also writes its audit event in the same transaction
+/// (`Spec 01B FR-3`–`FR-5`). The actor of a creation is `created_by`. Deleted
+/// objects stay in the database for the history, but no method returns them.
 #[async_trait]
 pub trait ConnectorRepo {
     /// Inserts a new connector.
@@ -84,12 +99,35 @@ pub trait ConnectorRepo {
     /// Lists all connectors.
     async fn list_connectors(&self) -> Result<Vec<ConnectorRecord>, ApiError>;
 
-    /// Updates an existing connector row.
-    async fn update_connector(&self, connector: &ConnectorRecord) -> Result<(), ApiError>;
+    /// Updates the definition and secret of an existing connector.
+    async fn update_connector(
+        &self,
+        connector: &ConnectorRecord,
+        actor_id: &str,
+    ) -> Result<(), ApiError>;
 
-    /// Deletes a connector; its data source tables cascade away via the
-    /// foreign key. Returns `false` when no such connector exists.
-    async fn delete_connector(&self, id: &str) -> Result<bool, ApiError>;
+    /// Stores the outcome of a connection test. This is not a change of the
+    /// connector, so it writes no audit event.
+    async fn set_connector_status(
+        &self,
+        id: &str,
+        last_error: Option<&str>,
+        tested_at: &str,
+    ) -> Result<(), ApiError>;
+
+    /// Hides a connector and erases its secret and discovered tables
+    /// (`Spec 01B FR-8`). Fails with `ErrorCode::Conflict` (`409`) while a
+    /// pipeline, dataset, or `dbt` project uses it. Returns `false` when no
+    /// such connector exists.
+    async fn delete_connector(&self, id: &str, actor_id: &str) -> Result<bool, ApiError>;
+
+    /// Registers an uploaded table and marks its connector as connected. A
+    /// table with the same name is replaced and its file path returned.
+    async fn register_uploaded_table(
+        &self,
+        table: &DiscoveredTable,
+        actor_id: &str,
+    ) -> Result<Option<String>, ApiError>;
 
     /// Replaces the discovered tables of a connector with the given set.
     ///
@@ -109,11 +147,13 @@ pub trait ConnectorRepo {
 
     /// Sets the `is_queryable` flag of a discovered table (`FR-10`).
     ///
-    /// Returns `false` when no such table exists.
+    /// Returns `false` when the connector has no such table.
     async fn set_table_queryable(
         &self,
+        connector_id: &str,
         table_id: &str,
         is_queryable: bool,
+        actor_id: &str,
     ) -> Result<bool, ApiError>;
 }
 
@@ -153,13 +193,17 @@ pub trait SyncRepo {
     /// Fails with `ErrorCode::SyncAlreadyRunning` (`409`) when an active
     /// (`queued` or `running`) run exists for the pipeline. Returns `false`
     /// when no such pipeline exists.
-    async fn update_sync_pipeline(&self, pipeline: &SyncPipeline) -> Result<bool, ApiError>;
+    async fn update_sync_pipeline(
+        &self,
+        pipeline: &SyncPipeline,
+        actor_id: &str,
+    ) -> Result<bool, ApiError>;
 
-    /// Deletes a sync pipeline inside a write transaction; its runs cascade
-    /// away via the foreign key. Fails with `ErrorCode::SyncAlreadyRunning`
+    /// Hides a sync pipeline inside a write transaction and keeps its runs
+    /// (`Spec 01B FR-7`). Fails with `ErrorCode::SyncAlreadyRunning`
     /// (`409`) when an active (`queued` or `running`) run exists for the
     /// pipeline. Returns `false` when no such pipeline exists.
-    async fn delete_sync_pipeline(&self, id: &str) -> Result<bool, ApiError>;
+    async fn delete_sync_pipeline(&self, id: &str, actor_id: &str) -> Result<bool, ApiError>;
 
     /// Enqueues a new `queued` sync run, snapshotting the pipeline's current
     /// `last_cursor_value` into `cursor_before` and allocating the next
@@ -202,6 +246,15 @@ pub trait SyncRepo {
     /// `sync_pipelines.last_cursor_value` and `target_schema_snapshot_json`
     /// via `COALESCE` ONLY when `completion.status == SyncRunStatus::Success`.
     async fn complete_sync_run(&self, completion: &SyncRunCompletion) -> Result<(), ApiError>;
+
+    /// Adds a column to the list of columns that a run added to its target
+    /// table (`Spec 01B FR-10`).
+    async fn record_added_column(
+        &self,
+        run_id: &str,
+        name: &str,
+        column_type: &str,
+    ) -> Result<(), ApiError>;
 
     /// Looks a sync run up by primary key.
     async fn get_sync_run(&self, run_id: &str) -> Result<Option<SyncRun>, ApiError>;
@@ -316,8 +369,27 @@ pub trait DbtRepo {
     async fn get_dbt_project(&self, id: &str) -> Result<Option<DbtProjectRecord>, ApiError>;
     async fn list_dbt_projects(&self) -> Result<Vec<DbtProjectRecord>, ApiError>;
     async fn list_dbt_project_summaries(&self) -> Result<Vec<DbtProjectSummary>, ApiError>;
-    async fn update_dbt_project(&self, project: &DbtProjectRecord) -> Result<bool, ApiError>;
-    async fn delete_dbt_project(&self, id: &str) -> Result<bool, ApiError>;
+    async fn update_dbt_project(
+        &self,
+        project: &DbtProjectRecord,
+        actor_id: &str,
+    ) -> Result<bool, ApiError>;
+
+    /// Stores what an uploaded bundle contains. `details` is an object with
+    /// further facts for the audit event. Returns `false` when no such project
+    /// exists.
+    async fn record_dbt_bundle_upload(
+        &self,
+        project_id: &str,
+        bundle_hash: &str,
+        dbt_project_name: &str,
+        details: serde_json::Value,
+        actor_id: &str,
+    ) -> Result<bool, ApiError>;
+
+    /// Hides a project, removes its node catalog, and keeps its runs
+    /// (`Spec 01B FR-7`).
+    async fn delete_dbt_project(&self, id: &str, actor_id: &str) -> Result<bool, ApiError>;
     async fn list_dbt_projects_for_connector(
         &self,
         connector_id: &str,
@@ -332,6 +404,7 @@ pub trait DbtRepo {
         &self,
         project_id: &str,
         manifest_hash: &str,
+        schema_version: &str,
         imported_at: &str,
         triggered_by: &str,
         nodes: &[DbtNodeRecord],

@@ -81,6 +81,8 @@ fn sample_project(id: &str, name: &str, conn_id: &str, user_id: &str) -> DbtProj
         allow_network_packages: false,
         last_manifest_hash: None,
         last_manifest_at: None,
+        description: String::new(),
+        owner_id: user_id.to_string(),
         created_by: user_id.to_string(),
         created_at: T0.to_string(),
         updated_at: T0.to_string(),
@@ -109,7 +111,7 @@ async fn dbt_project_crud_duplicate_name_and_connector_reference_guard() {
     updated.target_schema = "marts".to_string();
     updated.threads = 2;
     updated.updated_at = T1.to_string();
-    assert!(store.update_dbt_project(&updated).await.unwrap());
+    assert!(store.update_dbt_project(&updated, &user_id).await.unwrap());
 
     let fetched = store.get_dbt_project("proj-1").await.unwrap().unwrap();
     assert_eq!(fetched.target_schema, "marts");
@@ -119,7 +121,7 @@ async fn dbt_project_crud_duplicate_name_and_connector_reference_guard() {
     let summaries = store.list_dbt_project_summaries().await.unwrap();
     assert_eq!(summaries.len(), 1);
     assert_eq!(summaries[0].target_connector_type, "clickhouse");
-    assert!(store.delete_dbt_project("proj-1").await.unwrap());
+    assert!(store.delete_dbt_project("proj-1", &user_id).await.unwrap());
     assert!(store.get_dbt_project("proj-1").await.unwrap().is_none());
     assert!(store
         .list_dbt_projects_for_connector(&conn_id)
@@ -178,6 +180,7 @@ async fn artifact_import_replaces_catalog_records_run_and_enforces_active_lock()
         .record_artifact_import_snapshot(
             "proj-1",
             "manifest-sha-1",
+            "v12",
             T1,
             &user_id,
             &nodes,
@@ -220,13 +223,25 @@ async fn artifact_import_replaces_catalog_records_run_and_enforces_active_lock()
     .unwrap();
 
     let import_err = store
-        .record_artifact_import_snapshot("proj-1", "manifest-sha-2", T2, &user_id, &[], &[], &[])
+        .record_artifact_import_snapshot(
+            "proj-1",
+            "manifest-sha-2",
+            "v12",
+            T2,
+            &user_id,
+            &[],
+            &[],
+            &[],
+        )
         .await
         .unwrap_err();
     assert_eq!(import_err.status, 409);
     assert_eq!(import_err.code, ErrorCode::DbtAlreadyRunning);
 
-    let del_err = store.delete_dbt_project("proj-1").await.unwrap_err();
+    let del_err = store
+        .delete_dbt_project("proj-1", &user_id)
+        .await
+        .unwrap_err();
     assert_eq!(del_err.status, 409);
     assert_eq!(del_err.code, ErrorCode::DbtAlreadyRunning);
 }
@@ -614,6 +629,7 @@ async fn run_counters_treat_unit_tests_as_tests_and_ignore_operations() {
         .record_artifact_import_snapshot(
             "proj-u",
             "sha",
+            "v12",
             T1,
             &user_id,
             &[],

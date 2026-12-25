@@ -339,6 +339,10 @@ pub struct SyncPipeline {
     pub cursor_lookback_seconds: i64,
     pub cursor_safety_lag_seconds: i64,
     pub exclude_columns: Vec<String>,
+    /// What the process is for (`Spec 01B FR-1`).
+    pub description: String,
+    /// The user responsible for the process (`Spec 01B FR-1`).
+    pub owner_id: String,
     pub created_by: String,
     pub created_at: String,
     pub updated_at: String,
@@ -764,6 +768,10 @@ pub struct DbtProjectRecord {
     pub allow_network_packages: bool,
     pub last_manifest_hash: Option<String>,
     pub last_manifest_at: Option<String>,
+    /// What the process is for (`Spec 01B FR-1`).
+    pub description: String,
+    /// The user responsible for the process (`Spec 01B FR-1`).
+    pub owner_id: String,
     pub created_by: String,
     pub created_at: String,
     pub updated_at: String,
@@ -947,4 +955,91 @@ pub struct ContractCheckRunRecord {
     pub elapsed_ms: i64,
     pub checked_by: String,
     pub checked_at: String,
+}
+
+/// A user as shown in the history (`Spec 01B FR-11`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityUser {
+    pub id: String,
+    pub name: String,
+    pub disabled: bool,
+}
+
+/// Which changes to return, newest first. `before` is the last row of the
+/// previous page.
+#[derive(Debug, Clone, Default)]
+pub struct ChangeFilter {
+    pub target_type: Option<String>,
+    pub target_id: Option<String>,
+    pub user_id: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub before: Option<(String, i64)>,
+    pub limit: i64,
+}
+
+/// One recorded change of a tracked object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeRow {
+    /// Insertion order, which separates events of the same millisecond.
+    pub seq: i64,
+    pub id: String,
+    pub created_at: String,
+    pub user: Option<ActivityUser>,
+    pub action: String,
+    pub target_type: String,
+    pub target_id: String,
+    pub target_name: String,
+    pub target_deleted: bool,
+    pub details_json: Option<String>,
+}
+
+/// The kind of process that a run belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunKind {
+    Sync,
+    Dbt,
+}
+
+/// Which runs to return, newest first. `before` is the last row of the
+/// previous page.
+#[derive(Debug, Clone, Default)]
+pub struct RunFilter {
+    pub kind: Option<RunKind>,
+    pub process_id: Option<String>,
+    pub status: Option<String>,
+    pub user_id: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub before: Option<(String, String)>,
+    pub limit: i64,
+}
+
+/// One run of any process. Fields of the other kind are zero or empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunRow {
+    pub kind: RunKind,
+    pub id: String,
+    pub process_id: String,
+    pub process_name: String,
+    pub process_deleted: bool,
+    pub run_seq: i64,
+    pub status: String,
+    pub started_by: ActivityUser,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub error_summary: Option<String>,
+    pub definition_json: Option<String>,
+    pub rows_read: i64,
+    pub rows_written: i64,
+    pub bytes_written: i64,
+    pub cursor_before: Option<String>,
+    pub cursor_after: Option<String>,
+    pub added_columns_json: String,
+    pub command: String,
+    pub models_succeeded: i64,
+    pub models_failed: i64,
+    pub tests_passed: i64,
+    pub tests_failed: i64,
 }

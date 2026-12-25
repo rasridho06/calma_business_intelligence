@@ -1588,6 +1588,8 @@ async fn ec7_fr6_and_fr11_referential_guards_and_replacing_mergetree_warning() {
             cursor_lookback_seconds: 0,
             cursor_safety_lag_seconds: 0,
             exclude_columns: vec![],
+            description: String::new(),
+            owner_id: ch_conn.created_by.clone(),
             created_by: ch_conn.created_by.clone(),
             created_at: now.to_string(),
             updated_at: now.to_string(),

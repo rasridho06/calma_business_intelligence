@@ -1,5 +1,6 @@
 //! The `/api/v1` routes of the Calma control plane.
 
+pub mod activity;
 pub mod auth;
 pub mod connectors;
 pub mod contracts;

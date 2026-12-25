@@ -591,6 +591,8 @@ mod tests {
             cursor_lookback_seconds: 0,
             cursor_safety_lag_seconds: 0,
             exclude_columns: vec![],
+            description: String::new(),
+            owner_id: "u-1".into(),
             created_by: "u-1".into(),
             created_at: "2026-12-22T00:00:00Z".into(),
             updated_at: "2026-12-22T00:00:00Z".into(),

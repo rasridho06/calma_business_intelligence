@@ -314,6 +314,26 @@ impl ClickHouseWriter {
         }
     }
 
+    /// Whether `table` already has `column`.
+    pub async fn column_exists(
+        &self,
+        database: &str,
+        table: &str,
+        column: &str,
+    ) -> Result<bool, SyncError> {
+        let db = validate_identifier(database, "target database")?;
+        let tbl = validate_identifier(table, "target table")?;
+        let col = validate_identifier(column, "column")?;
+        let bytes = self
+            .execute_sql(&format!(
+                "SELECT count() FROM system.columns \
+                 WHERE database = '{db}' AND table = '{tbl}' AND name = '{col}' \
+                 FORMAT TabSeparatedRaw"
+            ))
+            .await?;
+        Ok(String::from_utf8_lossy(&bytes).trim() != "0")
+    }
+
     /// Auto-create a `ReplacingMergeTree(_calma_version, _calma_is_deleted)`
     /// target or staging table if it does not already exist (`FR-11`).
     pub async fn create_table_if_not_exists(
