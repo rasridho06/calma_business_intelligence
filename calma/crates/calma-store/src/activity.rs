@@ -173,13 +173,13 @@ fn fire_from_row(row: &SqliteRow) -> Result<FireRow, sqlx::Error> {
 const FIRE_RUNS: &str = "
     SELECT 'sync' AS kind, r.schedule_fire_id AS fire_id, r.id, r.pipeline_id AS target_id,
            COALESCE(p.deleted_name, p.name) AS target_name, r.schedule_attempt AS attempt,
-           r.status, r.error_summary, r.created_at AS created_at
+           r.status, r.error_summary, r.error_class, r.created_at AS created_at
     FROM sync_runs r JOIN sync_pipelines p ON p.id = r.pipeline_id
     WHERE r.schedule_fire_id IN (SELECT value FROM json_each(?1))
     UNION ALL
     SELECT 'dbt', r.schedule_fire_id, r.id, r.project_id,
            COALESCE(p.deleted_name, p.name), r.schedule_attempt,
-           r.status, r.error_summary, r.created_at
+           r.status, r.error_summary, NULL, r.created_at
     FROM dbt_runs r JOIN dbt_projects p ON p.id = r.project_id
     WHERE r.schedule_fire_id IN (SELECT value FROM json_each(?1))
     ORDER BY created_at, kind DESC, target_name, attempt";
@@ -239,6 +239,7 @@ fn fire_run_from_row(row: &SqliteRow) -> Result<FireRunRow, sqlx::Error> {
         attempt: row.try_get("attempt")?,
         status: row.try_get("status")?,
         error_summary: row.try_get("error_summary")?,
+        error_class: row.try_get("error_class")?,
     })
 }
 

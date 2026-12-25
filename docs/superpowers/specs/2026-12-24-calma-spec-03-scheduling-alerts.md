@@ -2,7 +2,7 @@
 
 - **Author:** rasridho06 (with Claude)
 - **Date:** 2026-12-24
-- **Status:** Approved (2026-12-25, including decisions D1–D5)
+- **Status:** Approved (2026-12-25, including decisions D1–D5; `FR-14`, `FR-16`, `FR-17`, `NFR-3`, and the alert contracts refined during M2)
 - **Reviewers:** rasridho06
 - **Companion Roadmap:** `docs/superpowers/specs/2026-12-19-calma-architecture-roadmap.md` (this spec narrows its Spec 03 row, see Owner Decisions)
 - **Depends on:** `docs/superpowers/specs/2026-12-24-calma-spec-01b-process-tracking.md` (change history, run definitions, deletion that keeps the record)
@@ -81,10 +81,12 @@ Approval of this spec also approves these choices:
 
 ### Alerts
 - FR-13: `admin` MUST be able to manage up to 10 alert destinations of type `webhook` or `slack`. URLs and signing secrets MUST be encrypted with the existing `SecretCipher` and MUST NOT be returned by the API. A `slack` URL MUST have the host `hooks.slack.com`. Changes MUST write an audit event with the name and host only; like events about users, they are not part of Activity. `POST /api/v1/alert-destinations/{id}/test` MUST send a test message.
-- FR-14: Calma MUST create alerts for a schedule with `alertsEnabled` (default `true`) when: a fire ends as `failed` and the previous finished fire did not, or there is none (`failed`); fires keep failing and 24 hours passed since the last `failed` or `still_failing` alert (`still_failing`); a fire succeeds after a failure (`recovered`); or a fire is open longer than the optional `lateAfterMinutes` (`late`, once per fire). Statuses `missed`, `skipped_overlap`, and `cancelled` MUST NOT create alerts or count as finished.
+- FR-14: Calma MUST create alerts for a schedule with `alertsEnabled` (default `true`) when: a fire ends as `failed` and the previous finished fire did not, or there is none (`failed`); fires keep failing and the fire is planned at least 23 hours after the last one with a `failed` or `still_failing` alert (`still_failing`); a fire succeeds after a failure (`recovered`); or a fire is open longer than the optional `lateAfterMinutes` (`late`, once per fire). Statuses `missed`, `skipped_overlap`, and `cancelled` MUST NOT create alerts or count as finished.
+  The planned times count, not the ends of the runs, so a daily schedule is reported every day, also when clocks change. The 23 hours count per destination, so one that was added during a failure gets its first alert with the next failed fire. "Run now" of a schedule creates a fire and therefore alerts like any other.
 - FR-15: Alert rows MUST be created in the same transaction as the status change that causes them, one per enabled destination, unique on fire, event, and destination.
-- FR-16: Delivery MUST use a 15-second timeout and at most 6 attempts, after 0 s, 5 s, 5 min, 30 min, 2 h, and 5 h. HTTP 2xx is success; every other status, including redirects, is a failure. `Retry-After` MUST be respected up to 1 hour. Webhooks MUST be signed as defined by Standard Webhooks (`webhook-id`, `webhook-timestamp`, `webhook-signature`, HMAC-SHA256), with the same ID on every attempt.
-- FR-17: Before each attempt, Calma MUST resolve the destination host, reject it if any address is not a public one, connect only to the checked addresses, use no proxy, and never follow redirects. Not public are private, loopback, link-local, multicast, unspecified, and reserved addresses, `100.64.0.0/10`, IPv6 unique local addresses, and IPv6 addresses that contain such an IPv4 address (IPv4-mapped and `64:ff9b::/96`). `CALMA_ALERT_HOST_ALLOWLIST` MAY permit named hosts or networks. Destinations MUST use HTTPS unless their host is on that list. Response bodies MUST NOT be stored or shown.
+- FR-16: Delivery MUST use a 15-second timeout and at most 6 attempts, after 0 s, 5 s, 5 min, 30 min, 2 h, and 5 h, each counted from the end of the attempt before it. HTTP 2xx is success; every other status, including redirects, is a failure. `Retry-After` MUST be respected up to 1 hour. Webhooks MUST be signed as defined by Standard Webhooks (`webhook-id`, `webhook-timestamp`, `webhook-signature`, HMAC-SHA256), with the same ID on every attempt.
+  A new `failed`, `still_failing`, or `recovered` alert MUST end the alerts of the same schedule and destination that still wait for an attempt, so that an old failure is not reported after a recovery. A `late` alert ends only waiting `late` alerts. An attempt that is already on its way is not stopped.
+- FR-17: Before each attempt, Calma MUST resolve the destination host, reject it if any address is not a public one, connect only to the checked addresses, use no proxy, and never follow redirects. Not public are private, loopback, link-local, multicast, unspecified, and reserved addresses, `100.64.0.0/10`, IPv6 unique local addresses, and IPv6 addresses that contain such an IPv4 address (IPv4-mapped and `64:ff9b::/96`). `CALMA_ALERT_HOST_ALLOWLIST` MAY permit named hosts or networks. Destinations MUST use HTTPS unless their host, as written in the URL, is on that list. Response bodies MUST NOT be stored or shown.
 
 ### UI
 - FR-18: The SPA MUST provide a Schedules screen for `admin` and `editor`: create, edit, pause, resume, delete, run now, and the next five occurrences in the schedule's time zone and in UTC. Each schedule MUST link to its history in Activity.
@@ -97,7 +99,7 @@ Approval of this spec also approves these choices:
 
 - NFR-1: **Punctuality:** With an idle queue, a run MUST be added within 10 seconds of its scheduled time.
 - NFR-2: **Low idle cost:** One loop over 200 schedules with none due MUST take `< 50 ms` p95 on local storage. Each result MUST be recorded with its date and commit.
-- NFR-3: **Secrecy:** Destination URLs, signing secrets, connector passwords, SQL, and row data MUST NOT appear in alerts, logs, API responses, or `last_error`. Error text MUST pass through `sanitize_error_with_secret`.
+- NFR-3: **Secrecy:** Destination URLs, signing secrets, connector passwords, SQL, and row data MUST NOT appear in alerts, logs, API responses, or `last_error`. Error text MUST pass through `sanitize_error_with_secret`. Because it can still quote SQL and row data, alerts MUST carry only a fixed description of the error and the run ID; the text stays in Activity.
 - NFR-4: **Testable time:** The loop MUST take the current time as a parameter, so tests do not wait for real time.
 - NFR-5: **Retention:** Fires MUST be kept, because they explain why a run started. Alert deliveries MUST be deleted 90 days after they were sent or failed.
 - NFR-6: **Upgrade safety:** The migration MUST be a new numbered file that only adds tables, indexes, and nullable columns. Existing runs MUST stay readable, and manual runs MUST behave as before. The previous release cannot open an upgraded database, so the README MUST tell the user to run `calma backup` first.
@@ -172,7 +174,7 @@ Approval of this spec also approves these choices:
 ### AC-10: Alerts on Changes Only (FR-14, FR-15)
 - **Given** an hourly schedule with one destination
 - **When** its fires end as success, failed, failed, `skipped_overlap`, failed, success
-- **Then** exactly two alerts exist: `failed` and `recovered`. If it fails for 25 hours, one `still_failing` alert is added. With `lateAfterMinutes: 30`, a fire open for 90 minutes creates one `late` alert.
+- **Then** exactly two alerts exist: `failed` and `recovered`. If it fails for 25 hours, one `still_failing` alert is added. A daily schedule that keeps failing creates one alert per day, and a recovery ends a `failed` alert that still waits. With `lateAfterMinutes: 30`, a fire open for 90 minutes creates one `late` alert.
 
 ### AC-11: Signed Delivery and Retries (FR-16)
 - **Given** a test receiver on the allowlist that answers `500`, `302`, `429` with `Retry-After: 120`, then `204`
@@ -187,7 +189,7 @@ Approval of this spec also approves these choices:
 ### AC-13: Secrets Stay Secret (FR-13, NFR-3)
 - **Given** a Slack destination and a sync that fails with an error containing the connector password
 - **When** the alert is sent and the API, the SQLite file, and the logs are inspected
-- **Then** none contains the Slack URL, the signing secret, or the password in plain text. An `editor` receives HTTP `403` on alert-destination routes.
+- **Then** none contains the Slack URL, the signing secret, or the password in plain text, and no alert contains the error text. An `editor` receives HTTP `403` on alert-destination routes.
 
 ### AC-14: Schedules UI (FR-18, FR-19)
 - **Given** an `editor` in the SPA
@@ -262,8 +264,8 @@ interface ScheduleInput {
     select?: string;
     exclude?: string;
   } | null;
-  alertsEnabled?: boolean; // default true; from M2
-  lateAfterMinutes?: number | null; // 1–1440; from M2
+  alertsEnabled?: boolean; // default true
+  lateAfterMinutes?: number | null; // 1–1440
   paused?: boolean; // default false
   ownerId?: string; // default: the creator
 }
@@ -294,7 +296,7 @@ interface AlertDestinationInput {
   name: string;
   type: "webhook" | "slack";
   url?: string; // write-only; required on create
-  signingSecret?: string; // write-only; required on create for webhook, 24–64 random bytes, base64
+  signingSecret?: string; // write-only; required on create for webhook, 24–64 random bytes, base64, also with the prefix "whsec_"
   enabled?: boolean;
 }
 
@@ -310,6 +312,7 @@ interface AlertDeliveryDto {
   id: string;
   destinationId: string;
   fireId: string;
+  scheduleName: string;
   event: AlertEvent;
   status: "pending" | "sent" | "failed";
   attempts: number;
@@ -323,13 +326,15 @@ type AlertEvent = "failed" | "still_failing" | "recovered" | "late";
 interface AlertPayload {
   type: `schedule.${AlertEvent}` | "test";
   timestamp: string;
+  // Empty for a test message.
   data: {
     scheduleId: string;
     scheduleName: string;
     fireId: string;
     scheduledFor: string;
     status: string;
-    failedRuns: { kind: string; runId: string; targetName: string; error: string }[];
+    errorCode: "RUN_FAILED" | "TARGET_BUSY" | null;
+    failedRuns: { kind: string; runId: string; targetName: string; error: string }[]; // error: a fixed description, never the database text
   };
 }
 ```
@@ -415,6 +420,7 @@ Times are RFC 3339 UTC text, as in the existing tables.
 | `attempts`, `next_attempt_at` | INTEGER, TEXT | Used by the delivery loop |
 | `last_error` | TEXT | Null; no URL, address, or response body |
 | `created_at` | TEXT | Not null |
+| `finished_at` | TEXT | Null while pending; start of the 90 days of `NFR-5` |
 
 ---
 
@@ -424,7 +430,7 @@ Times are RFC 3339 UTC text, as in the existing tables.
 - OS-2: Backfill over a date range. Pipelines have no date window; `full_snapshot` and `dbt` full refresh exist.
 - OS-3: Configurable retry counts, catch-up rules, and concurrency. Fixed values come first; add an option when a user needs it.
 - OS-4: Email, Microsoft Teams, PagerDuty, and alert routing per schedule. The generic webhook can feed such tools.
-- OS-5: Alerts for manual runs and for contract checks. The person who started a manual run sees its result.
+- OS-5: Alerts for manual runs outside a schedule and for contract checks. The person who started a manual run sees its result.
 - OS-6: Table freshness checks against source data. `lateAfterMinutes` covers late runs, not stale content.
 - OS-7: Running several syncs in parallel, and merging the two worker implementations. Neither is needed for correct scheduling.
 - OS-8: Dashboard refresh and report delivery. Dashboards query live data today.

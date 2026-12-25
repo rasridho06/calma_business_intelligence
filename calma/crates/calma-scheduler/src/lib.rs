@@ -4,6 +4,7 @@
 //! existing workers execute the runs, and the store keeps every step in one
 //! transaction, so several schedulers can share one database file.
 
+mod alerts;
 mod timing;
 
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use calma_store::{Schedule, ScheduleRepo};
 use jiff::Timestamp;
 use tokio::sync::watch;
 
+pub use alerts::{AlertSender, AlertWorker, SendError};
 pub use timing::{format_time, Timing};
 
 /// `FR-5` asks for at most 5 seconds.

@@ -21,6 +21,7 @@ use crate::{ApiFailure, ApiResult};
 
 const WRITE_ROLES: [UserRole; 2] = [UserRole::Admin, UserRole::Editor];
 const MAX_SYNCS: usize = 50;
+const MAX_LATE_MINUTES: i64 = 1440;
 const PREVIEW_COUNT: usize = 5;
 
 /// Request body of `POST` and `PATCH`. An absent field keeps its value or gets
@@ -37,6 +38,10 @@ pub struct ScheduleInput {
     #[serde(default, deserialize_with = "present")]
     dbt: Option<Option<DbtTargetInput>>,
     paused: Option<bool>,
+    alerts_enabled: Option<bool>,
+    /// `Some(None)` is an explicit `null`, which removes the limit.
+    #[serde(default, deserialize_with = "present")]
+    late_after_minutes: Option<Option<i64>>,
     owner_id: Option<String>,
 }
 
@@ -79,6 +84,8 @@ pub struct ScheduleDto {
     sync_pipeline_ids: Vec<String>,
     dbt: Option<ScheduleDbtTarget>,
     paused: bool,
+    alerts_enabled: bool,
+    late_after_minutes: Option<i64>,
     owner: UserRef,
     next_fire_at: Option<String>,
     last_fire: Option<FireDto>,
@@ -97,6 +104,8 @@ impl ScheduleDto {
             sync_pipeline_ids: s.targets.sync_pipeline_ids,
             dbt: s.targets.dbt,
             paused: s.paused,
+            alerts_enabled: s.alerts_enabled,
+            late_after_minutes: s.late_after_minutes,
             owner,
             next_fire_at: s.next_fire_at,
             last_fire,
@@ -200,6 +209,17 @@ async fn apply(
     if let Some(paused) = input.paused {
         schedule.paused = paused;
     }
+    if let Some(alerts_enabled) = input.alerts_enabled {
+        schedule.alerts_enabled = alerts_enabled;
+    }
+    if let Some(minutes) = input.late_after_minutes {
+        if minutes.is_some_and(|m| !(1..=MAX_LATE_MINUTES).contains(&m)) {
+            return Err(validation(format!(
+                "lateAfterMinutes must be between 1 and {MAX_LATE_MINUTES}"
+            )));
+        }
+        schedule.late_after_minutes = minutes;
+    }
 
     let next = Timing::parse(&schedule.cron, &schedule.timezone)
         .and_then(|timing| timing.upcoming(Timestamp::now(), 1))
@@ -260,6 +280,8 @@ pub async fn create_schedule(
             dbt: None,
         },
         paused: false,
+        alerts_enabled: true,
+        late_after_minutes: None,
         next_fire_at: None,
         owner_id: auth.user.id.clone(),
         created_at: now.clone(),

@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -66,6 +67,27 @@ async function allocateFreePort(): Promise<number> {
   });
 }
 
+/** A listener that rejects every password, with the message of PostgreSQL. */
+async function rejectingPostgres(): Promise<net.Server> {
+  const postgres = net.createServer((socket) => {
+    socket.on("error", () => {});
+    socket.on("data", (data) => {
+      if (data.length === 8 && data.readUInt32BE(4) === 80877103) {
+        socket.write("N"); // no TLS
+        return;
+      }
+      const fields = Buffer.from(
+        'SFATAL\0VFATAL\0C28P01\0Mpassword authentication failed for user "calma"\0\0',
+      );
+      const head = Buffer.from("E\0\0\0\0");
+      head.writeUInt32BE(fields.length + 4, 1);
+      socket.end(Buffer.concat([head, fields]));
+    });
+  });
+  await new Promise<void>((resolve) => postgres.listen(0, "127.0.0.1", resolve));
+  return postgres;
+}
+
 async function startCalmaServer(): Promise<RunningServer> {
   const calmaBin = process.env.CALMA_BIN ?? DEFAULT_CALMA_BIN;
   if (!fs.existsSync(calmaBin)) {
@@ -91,6 +113,7 @@ async function startCalmaServer(): Promise<RunningServer> {
       CALMA_DATA_DIR: dataDir,
       CALMA_ENV: "development",
       CALMA_LOG: "info",
+      CALMA_ALERT_HOST_ALLOWLIST: "127.0.0.1",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -683,23 +706,7 @@ test.describe.serial("Calma Spec 01B process tracking", () => {
       return res.json();
     };
 
-    // A listener that rejects every password, with the message of PostgreSQL.
-    const postgres = net.createServer((socket) => {
-      socket.on("error", () => {});
-      socket.on("data", (data) => {
-        if (data.length === 8 && data.readUInt32BE(4) === 80877103) {
-          socket.write("N"); // no TLS
-          return;
-        }
-        const fields = Buffer.from(
-          'SFATAL\0VFATAL\0C28P01\0Mpassword authentication failed for user "calma"\0\0',
-        );
-        const head = Buffer.from("E\0\0\0\0");
-        head.writeUInt32BE(fields.length + 4, 1);
-        socket.end(Buffer.concat([head, fields]));
-      });
-    });
-    await new Promise<void>((resolve) => postgres.listen(0, "127.0.0.1", resolve));
+    const postgres = await rejectingPostgres();
 
     try {
       const email = "track-editor@calma.local";
@@ -820,6 +827,124 @@ test.describe.serial("Calma Spec 01B process tracking", () => {
       await expect(page.getByText("No schedules yet.")).toBeVisible();
       expect(pageErrors).toEqual([]);
     } finally {
+      postgres.close();
+    }
+  });
+
+  test("Spec 03 AC-16: an alert destination from its test to a real alert", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    const api = `${server.baseUrl}/api/v1`;
+    const headers = { Origin: server.baseUrl };
+    const post = async (route: string, data: unknown) => {
+      const res = await page.request.post(`${api}${route}`, { headers, data });
+      expect(res.ok(), await res.text()).toBe(true);
+      return res.json();
+    };
+
+    const received: { type: string; data: { scheduleName?: string } }[] = [];
+    const receiver = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk: Buffer) => (body += chunk.toString()));
+      req.on("end", () => {
+        received.push(JSON.parse(body));
+        res.writeHead(204).end();
+      });
+    });
+    await new Promise<void>((resolve) => receiver.listen(0, "127.0.0.1", resolve));
+    const receiverPort = (receiver.address() as net.AddressInfo).port;
+    const postgres = await rejectingPostgres();
+
+    try {
+      await post("/auth/login", { email: "track-admin@calma.local", password: "TrackPass!2026" });
+      await page.goto(server.baseUrl);
+      await page.getByRole("button", { name: "Alerts", exact: true }).click();
+      await page.getByLabel("Destination name").fill("ops hook");
+      await page.getByLabel("URL").fill("https://169.254.169.254/latest");
+      await page.getByLabel("Signing secret").fill(Buffer.alloc(32, 7).toString("base64"));
+      await page.getByRole("button", { name: "Add destination" }).click();
+      await expect(page.getByRole("alert")).toContainText("destination not allowed");
+      await page.getByLabel("URL").fill(`http://127.0.0.1:${receiverPort}/hidden-path`);
+      await page.getByRole("button", { name: "Add destination" }).click();
+      await expect(page.getByText('Added destination "ops hook".')).toBeVisible();
+
+      const card = page.getByRole("listitem", { name: "ops hook" });
+      await expect(card).toContainText("Webhook at 127.0.0.1");
+      await card.getByRole("button", { name: "Send test" }).click();
+      await expect(page.getByText('Sent a test message to "ops hook".')).toBeVisible();
+      expect(received.map((message) => message.type)).toEqual(["test"]);
+
+      // Without a URL, an edit keeps the stored one.
+      await card.getByRole("button", { name: "Edit" }).click();
+      await expect(page.getByLabel("URL")).toHaveValue("");
+      await page.getByLabel("Destination name").fill("ops");
+      await page.getByRole("button", { name: "Save changes" }).click();
+      await expect(page.getByText('Saved destination "ops".')).toBeVisible();
+
+      const connector = { host: "127.0.0.1", database: "appdb", username: "calma" };
+      const source = await post("/connectors", {
+        ...connector,
+        name: "alert source",
+        type: "postgres",
+        port: (postgres.address() as net.AddressInfo).port,
+        password: "not-the-password",
+      });
+      const target = await post("/connectors", {
+        ...connector,
+        name: "alert target",
+        type: "clickhouse",
+        port: 1,
+        password: "not-used",
+      });
+      await post("/sync-pipelines", {
+        name: "refunds",
+        sourceConnectorId: source.id,
+        sourceSchema: "public",
+        sourceTable: "refunds",
+        targetConnectorId: target.id,
+        targetDatabase: "analytics",
+        targetTable: "refunds",
+        primaryKey: ["id"],
+        mode: "full_snapshot",
+        schemaPolicy: "pause_and_warn",
+      });
+
+      await page.getByRole("button", { name: "Schedules", exact: true }).click();
+      await page.getByLabel("Schedule name").fill("refunds nightly");
+      await page.getByLabel("refunds", { exact: true }).check();
+      await expect(page.getByLabel("Send alerts")).toBeChecked();
+      await page.getByLabel(/Also when still running after/).fill("30");
+      await page.getByRole("button", { name: "Create schedule" }).click();
+      const schedule = page.getByRole("listitem", { name: "refunds nightly" });
+      await schedule.getByRole("button", { name: "Edit" }).click();
+      await expect(page.getByLabel(/Also when still running after/)).toHaveValue("30");
+      await schedule.getByRole("button", { name: "Run now" }).click();
+      await expect.poll(() => received.length, { timeout: 20_000 }).toBe(2);
+      expect(received[1]).toMatchObject({
+        type: "schedule.failed",
+        data: { scheduleName: "refunds nightly" },
+      });
+
+      await page.getByRole("button", { name: "Alerts", exact: true }).click();
+      const deliveries = page.getByRole("table", { name: "Recent deliveries" });
+      await expect(async () => {
+        await page.getByRole("button", { name: "Refresh" }).click();
+        await expect(deliveries.getByRole("row").nth(1)).toContainText(
+          /refunds nightly.*Failed.*ops.*sent/,
+          { timeout: 500 },
+        );
+      }).toPass();
+      await expect(deliveries.getByRole("row")).toHaveCount(2);
+      expect(await page.content()).not.toContain("hidden-path");
+      await assertNoHorizontalOverflow(page);
+
+      await page.getByRole("listitem", { name: "ops" }).getByRole("button", { name: "Delete" }).click();
+      await page.getByRole("button", { name: "Confirm delete" }).click();
+      await expect(page.getByText('Deleted destination "ops".')).toBeVisible();
+      await expect(page.getByText("No destinations yet.")).toBeVisible();
+      expect(pageErrors).toEqual([]);
+    } finally {
+      receiver.close();
       postgres.close();
     }
   });

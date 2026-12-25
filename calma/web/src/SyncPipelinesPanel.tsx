@@ -17,6 +17,7 @@ import type {
   ConnectorDto,
   CreateSyncPipelinePayload,
   CursorType,
+  AlertDeliveryDto,
   ScheduleFireDto,
   SchemaPolicy,
   SyncMode,
@@ -72,7 +73,10 @@ export function ErrorAlert({ error }: { error: StructuredError }): React.JSX.Ele
   );
 }
 
-type RunStatus = ActivityRunDto["status"] | ScheduleFireDto["status"];
+type RunStatus =
+  | ActivityRunDto["status"]
+  | ScheduleFireDto["status"]
+  | AlertDeliveryDto["status"];
 
 export function RunStatusBadge({ status }: { status: RunStatus }): React.JSX.Element {
   const palette: Record<RunStatus, string> = {
@@ -85,6 +89,8 @@ export function RunStatusBadge({ status }: { status: RunStatus }): React.JSX.Ele
     open: "bg-indigo-100 text-indigo-800 ring-indigo-300",
     missed: "bg-amber-100 text-amber-800 ring-amber-300",
     skipped_overlap: "bg-amber-100 text-amber-800 ring-amber-300",
+    pending: "bg-indigo-100 text-indigo-800 ring-indigo-300",
+    sent: "bg-emerald-100 text-emerald-800 ring-emerald-300",
   };
   return (
     <span

@@ -8,12 +8,13 @@ use async_trait::async_trait;
 use calma_core::ApiError;
 
 use crate::models::{
-    AssetBlobRecord, AssetChangeHistoryRow, AssetKind, AuditEvent, ChangeFilter, ChangeRow,
-    ConnectorRecord, ContractCheckRunRecord, ContractTargetType, DbtNodeColumnRecord,
-    DbtNodeRecord, DbtProjectRecord, DbtProjectSummary, DbtRunCompletion, DbtRunNodeResultRecord,
-    DbtRunRecord, DiscoveredTable, FireFilter, FireRow, MaterializedAssetRow, NewDbtRun,
-    NewWorkspaceCommit, PublishedDashboardSummary, RunFilter, RunRow, Schedule, Session,
-    SyncPipeline, SyncRun, SyncRunCompletion, TreeEntry, User, WorkspaceCommitRecord,
+    AlertDelivery, AlertDestination, AlertResult, AssetBlobRecord, AssetChangeHistoryRow,
+    AssetKind, AuditEvent, ChangeFilter, ChangeRow, ConnectorRecord, ContractCheckRunRecord,
+    ContractTargetType, DbtNodeColumnRecord, DbtNodeRecord, DbtProjectRecord, DbtProjectSummary,
+    DbtRunCompletion, DbtRunNodeResultRecord, DbtRunRecord, DiscoveredTable, DueAlert, FireFilter,
+    FireRow, MaterializedAssetRow, NewDbtRun, NewWorkspaceCommit, PublishedDashboardSummary,
+    RunFilter, RunRow, Schedule, Session, SyncPipeline, SyncRun, SyncRunCompletion, TreeEntry,
+    User, WorkspaceCommitRecord,
 };
 
 /// CRUD access to the `users` table.
@@ -552,4 +553,49 @@ pub trait ContractRepo {
         target_id: &str,
         limit: i64,
     ) -> Result<Vec<ContractCheckRunRecord>, ApiError>;
+}
+
+/// Access to `alert_destinations` and `alert_deliveries` (`Spec 03 M2`).
+///
+/// Alerts themselves are created by `ScheduleRepo::advance_fire`.
+#[async_trait]
+pub trait AlertRepo {
+    async fn list_alert_destinations(&self) -> Result<Vec<AlertDestination>, ApiError>;
+
+    async fn get_alert_destination(&self, id: &str) -> Result<Option<AlertDestination>, ApiError>;
+
+    /// Fails with `ErrorCode::Conflict` when there are already 10.
+    async fn create_alert_destination(
+        &self,
+        destination: &AlertDestination,
+        actor_id: &str,
+    ) -> Result<(), ApiError>;
+
+    /// Saves everything except the type. Returns `false` when it does not exist.
+    async fn update_alert_destination(
+        &self,
+        destination: &AlertDestination,
+        actor_id: &str,
+    ) -> Result<bool, ApiError>;
+
+    /// Also deletes its deliveries.
+    async fn delete_alert_destination(&self, id: &str, actor_id: &str) -> Result<bool, ApiError>;
+
+    /// Newest first.
+    async fn list_alert_deliveries(&self, limit: i64) -> Result<Vec<AlertDelivery>, ApiError>;
+
+    /// Starts one attempt of every due alert. No other process gets the same
+    /// alert until the attempt had time to end.
+    async fn claim_due_alerts(&self, now: &str) -> Result<Vec<DueAlert>, ApiError>;
+
+    async fn finish_alert_attempt(
+        &self,
+        id: &str,
+        attempt: i64,
+        result: &AlertResult,
+        now: &str,
+    ) -> Result<(), ApiError>;
+
+    /// Deletes deliveries that ended more than 90 days ago (`NFR-5`).
+    async fn delete_old_alerts(&self, now: &str) -> Result<(), ApiError>;
 }

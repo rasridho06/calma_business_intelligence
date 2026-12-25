@@ -674,6 +674,9 @@ export interface ScheduleInput {
     exclude: string | null;
   } | null;
   ownerId: string;
+  alertsEnabled: boolean;
+  /** 1–1440. */
+  lateAfterMinutes: number | null;
 }
 
 /** One time a schedule was due or was started by hand. */
@@ -1097,4 +1100,81 @@ export function rollbackCommit(
     method: "POST",
     body: JSON.stringify(payload),
   });
+}
+
+// ---------------------------------------------------------------------------
+// Spec 03: alerts (administrators only)
+// ---------------------------------------------------------------------------
+
+/** The server never returns `url` and `signingSecret`. */
+export interface AlertDestinationInput {
+  name: string;
+  type: "webhook" | "slack";
+  url?: string | undefined;
+  signingSecret?: string | undefined;
+  enabled?: boolean;
+}
+
+export interface AlertDestinationDto {
+  id: string;
+  name: string;
+  type: "webhook" | "slack";
+  urlHost: string;
+  enabled: boolean;
+}
+
+export interface AlertDeliveryDto {
+  id: string;
+  destinationId: string;
+  fireId: string;
+  scheduleName: string;
+  event: "failed" | "still_failing" | "recovered" | "late";
+  status: "pending" | "sent" | "failed";
+  attempts: number;
+  lastError: string | null;
+  createdAt: string;
+}
+
+/** `GET /api/v1/alert-destinations` */
+export function listAlertDestinations(): Promise<AlertDestinationDto[]> {
+  return request<AlertDestinationDto[]>("/alert-destinations", { method: "GET" });
+}
+
+/** `POST /api/v1/alert-destinations` */
+export function createAlertDestination(input: AlertDestinationInput): Promise<AlertDestinationDto> {
+  return request<AlertDestinationDto>("/alert-destinations", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+/** `PATCH /api/v1/alert-destinations/:id` */
+export function updateAlertDestination(
+  id: string,
+  input: Partial<AlertDestinationInput>,
+): Promise<AlertDestinationDto> {
+  return request<AlertDestinationDto>(`/alert-destinations/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(input),
+  });
+}
+
+/** `DELETE /api/v1/alert-destinations/:id`, with its deliveries. */
+export function deleteAlertDestination(id: string): Promise<void> {
+  return request<void>(`/alert-destinations/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+/** `POST /api/v1/alert-destinations/:id/test` → one attempt, at once. */
+export function testAlertDestination(
+  id: string,
+): Promise<{ delivered: boolean; error: string | null }> {
+  return request<{ delivered: boolean; error: string | null }>(
+    `/alert-destinations/${encodeURIComponent(id)}/test`,
+    { method: "POST" },
+  );
+}
+
+/** `GET /api/v1/alert-deliveries` → the newest 50. */
+export function listAlertDeliveries(): Promise<AlertDeliveryDto[]> {
+  return request<AlertDeliveryDto[]>("/alert-deliveries", { method: "GET" });
 }

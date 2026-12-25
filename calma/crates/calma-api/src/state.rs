@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use calma_auth::LoginRateLimiter;
 use calma_core::{AppConfig, SecretCipher};
+use calma_scheduler::AlertSender;
 use calma_store::SqliteStore;
 use sha2::{Digest, Sha256};
 
@@ -23,6 +24,7 @@ pub struct AppState {
     config: Arc<AppConfig>,
     store: Arc<SqliteStore>,
     cipher: Arc<SecretCipher>,
+    alerts: AlertSender,
     rate_limiter: Arc<LoginRateLimiter>,
     /// SHA-256 hex digest of the one-time bootstrap token (`FR-5`).
     ///
@@ -42,10 +44,12 @@ impl AppState {
         rate_limiter: LoginRateLimiter,
         bootstrap_token_hash: Option<String>,
     ) -> Self {
+        let cipher = Arc::new(cipher);
         Self {
+            alerts: AlertSender::new(cipher.clone(), config.alert_host_allowlist.clone()),
             config: Arc::new(config),
             store: Arc::new(store),
-            cipher: Arc::new(cipher),
+            cipher,
             rate_limiter: Arc::new(rate_limiter),
             bootstrap_token_hash,
             workspace_write_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -65,6 +69,11 @@ impl AppState {
     /// The `AES-256-GCM` cipher for connector secrets.
     pub fn cipher(&self) -> &SecretCipher {
         &self.cipher
+    }
+
+    /// Encrypts alert destinations and sends their test message.
+    pub fn alerts(&self) -> &AlertSender {
+        &self.alerts
     }
 
     /// The login rate limiter.

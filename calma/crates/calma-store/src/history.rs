@@ -105,6 +105,8 @@ pub(crate) async fn schedule_definition(
         "syncPipelineIds": s.targets.sync_pipeline_ids,
         "dbt": s.targets.dbt,
         "paused": s.paused,
+        "alertsEnabled": s.alerts_enabled,
+        "lateAfterMinutes": s.late_after_minutes,
     })))
 }
 

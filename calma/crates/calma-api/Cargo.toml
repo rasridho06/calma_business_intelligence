@@ -26,6 +26,7 @@ calma-scheduler = { workspace = true }
 jiff = { workspace = true }
 
 [dev-dependencies]
+tracing-subscriber = { workspace = true }
 futures-util = { workspace = true }
 tokio = { workspace = true }
 tower = { workspace = true }

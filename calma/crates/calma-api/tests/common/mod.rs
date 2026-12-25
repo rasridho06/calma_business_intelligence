@@ -83,12 +83,16 @@ impl Event {
 
 impl TestApp {
     pub async fn new() -> Self {
+        Self::with_env(&[]).await
+    }
+
+    pub async fn with_env(extra: &[(&str, &str)]) -> Self {
         let dir = TempDir::new().unwrap();
         let store = SqliteStore::connect(&dir.path().join("calma.db"))
             .await
             .unwrap();
         let pool = store.pool().clone();
-        let env = HashMap::from([
+        let mut env = HashMap::from([
             ("CALMA_ENV".to_string(), "development".to_string()),
             (
                 "CALMA_DATA_DIR".to_string(),
@@ -101,6 +105,7 @@ impl TestApp {
                 BOOTSTRAP_TOKEN.to_string(),
             ),
         ]);
+        env.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         let config = AppConfig::from_env_map(&env).unwrap();
         let cipher = SecretCipher::from_key_bytes(config.master_key);
         let state = AppState::new(

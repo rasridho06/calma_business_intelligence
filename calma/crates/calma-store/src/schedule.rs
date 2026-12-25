@@ -10,6 +10,7 @@ use sqlx::sqlite::SqliteRow;
 use sqlx::{QueryBuilder, Row, Sqlite};
 
 use crate::activity::fetch_fires;
+use crate::alerts::create_alerts;
 use crate::history::{self, Tx};
 use crate::models::{
     DbtCommand, FireRow, NewDbtRun, RunKind, Schedule, ScheduleDbtTarget, ScheduleTargets,
@@ -61,6 +62,8 @@ fn schedule_from_row(row: &SqliteRow) -> Result<Schedule, ApiError> {
             dbt,
         },
         paused: row.try_get("paused").map_err(db_error)?,
+        alerts_enabled: row.try_get("alerts_enabled").map_err(db_error)?,
+        late_after_minutes: row.try_get("late_after_minutes").map_err(db_error)?,
         next_fire_at: optional("next_fire_at")?,
         owner_id: text("owner_id")?,
         created_at: text("created_at")?,
@@ -401,8 +404,9 @@ impl ScheduleRepo for SqliteStore {
         sqlx::query(
             "INSERT INTO schedules
                  (id, name, description, cron, timezone, dbt_project_id, dbt_command, dbt_select,
-                  dbt_exclude, paused, next_fire_at, owner_id, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                  dbt_exclude, paused, alerts_enabled, late_after_minutes, next_fire_at, owner_id,
+                  created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&schedule.id)
         .bind(&schedule.name)
@@ -414,6 +418,8 @@ impl ScheduleRepo for SqliteStore {
         .bind(dbt.and_then(|d| d.select.as_ref()))
         .bind(dbt.and_then(|d| d.exclude.as_ref()))
         .bind(schedule.paused)
+        .bind(schedule.alerts_enabled)
+        .bind(schedule.late_after_minutes)
         .bind(&schedule.next_fire_at)
         .bind(&schedule.owner_id)
         .bind(&schedule.created_at)
@@ -468,8 +474,8 @@ impl ScheduleRepo for SqliteStore {
         sqlx::query(
             "UPDATE schedules
              SET name = ?, description = ?, cron = ?, timezone = ?, dbt_project_id = ?,
-                 dbt_command = ?, dbt_select = ?, dbt_exclude = ?, paused = ?, next_fire_at = ?,
-                 owner_id = ?, updated_at = ?
+                 dbt_command = ?, dbt_select = ?, dbt_exclude = ?, paused = ?, alerts_enabled = ?,
+                 late_after_minutes = ?, next_fire_at = ?, owner_id = ?, updated_at = ?
              WHERE id = ?",
         )
         .bind(&schedule.name)
@@ -481,6 +487,8 @@ impl ScheduleRepo for SqliteStore {
         .bind(dbt.and_then(|d| d.select.as_ref()))
         .bind(dbt.and_then(|d| d.exclude.as_ref()))
         .bind(schedule.paused)
+        .bind(schedule.alerts_enabled)
+        .bind(schedule.late_after_minutes)
         .bind(next_fire_at)
         .bind(&schedule.owner_id)
         .bind(&schedule.updated_at)
@@ -664,7 +672,8 @@ impl ScheduleRepo for SqliteStore {
             targets: serde_json::from_str(&targets).map_err(json_error)?,
             overdue,
         };
-        if let Some((status, error_code)) = advance_targets(&mut tx, &fire, now).await? {
+        let end = advance_targets(&mut tx, &fire, now).await?;
+        if let Some((status, error_code)) = end {
             sqlx::query(
                 "UPDATE schedule_fires SET status = ?, error_code = ?, finished_at = ?
                  WHERE id = ?",
@@ -677,6 +686,8 @@ impl ScheduleRepo for SqliteStore {
             .await
             .map_err(db_error)?;
         }
+        let status = end.map_or("open", |(status, _)| status);
+        create_alerts(&mut tx, fire_id, status, now).await?;
         tx.commit().await.map_err(db_error)
     }
 
