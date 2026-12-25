@@ -77,6 +77,18 @@ In this spec a **process** is a sync pipeline or a `dbt` project. A **tracked ob
 - NFR-6: **Accessibility:** The Activity screen MUST be usable with the keyboard alone, and status and change type MUST be text, not only colour.
 - NFR-7: **Dependencies:** This spec MUST NOT add a crate or an npm package.
 
+### Measured
+
+2026-12-25, commit `ebc1349`, release build, AMD Ryzen 5 5600U with a local NVMe disk, 100,000 runs and 100,000 events, three rounds of `ac_11_speed` in `calma-api/tests/spec01b_api_tests.rs`:
+
+| Requirement | Limit | Result (p95) |
+|---|---|---|
+| NFR-2, 23 filters and pages, 100 reads each | 200 ms | Slowest: 144 ms (changes of one object that has few events). Without a filter: 3 ms |
+| NFR-3, editing a pipeline, 500 with and 500 without the event | 5 ms more | 0.0 to 3.7 ms more; median 0.1 to 0.2 ms more |
+| NFR-3, starting a run, 500 against the statements used before this spec | 5 ms more | -2.3 to 3.1 ms more; median 1.1 to 1.4 ms more |
+
+The spread comes with the disk: both sides of each comparison vary between rounds.
+
 ---
 
 ## Acceptance Criteria
