@@ -28,6 +28,7 @@ import type {
   TimeGrain,
   WorkspaceResponse,
 } from "./api";
+import { CommaListInput } from "./CommaListInput";
 import { EChartCard } from "./EChartCard";
 import {
   applyDraftMutation,
@@ -1599,21 +1600,17 @@ export function BiStudioPanel({
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                       <label className="flex flex-col gap-1 text-xs font-medium text-slate-700">
                         Dimensions (comma-separated)
-                        <input
-                          type="text"
+                        <CommaListInput
+                          key={activeChart.id}
                           placeholder="city"
-                          value={activeChart.definition.dimensionColumns.join(", ")}
-                          onChange={(e) => {
-                            const dims = e.target.value
-                              .split(",")
-                              .map((s) => s.trim())
-                              .filter((s) => s.length > 0);
+                          value={activeChart.definition.dimensionColumns}
+                          onChange={(dims) =>
                             updateChart(
                               activeChart.id,
                               { dimensionColumns: dims },
                               `chart:${activeChart.id}:dims`,
-                            );
-                          }}
+                            )
+                          }
                           className={`${fieldClass} font-mono`}
                         />
                       </label>

@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Calma: how it works and what changes in 2027</title>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Serif:ital@0;1&display=swap" rel="stylesheet">
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{--paper:#f5f5f5;--ink:#2d3142;--muted:#4f5d75;--accent:#bf4520;--link:#2e5aa8;--sans:'Geist',system-ui,sans-serif;--serif:'Instrument Serif','Noto Serif',serif;--mono:'Geist Mono',ui-monospace,monospace}
+body{font-family:var(--sans);background:var(--paper);color:var(--ink);padding:3rem 2rem;line-height:1.5}
+.frame{max-width:1280px;margin:0 auto}
+.eyebrow{font-family:var(--mono);font-size:.7rem;font-weight:500;letter-spacing:.18em;text-transform:uppercase;color:var(--muted);margin-bottom:.5rem}
+h1{font-family:var(--serif);font-size:2.5rem;font-weight:400;letter-spacing:-.02em;line-height:1.15;margin-bottom:.75rem}
+h2{font-family:var(--serif);font-size:1.75rem;font-weight:400;letter-spacing:-.01em;line-height:1.2;margin-bottom:.5rem}
+p{max-width:70ch}a{color:var(--link)}nav{margin:1.25rem 0 0;display:flex;flex-wrap:wrap;gap:.5rem 1.5rem;font-size:.9rem}
+section{border-top:1px solid rgba(45,49,66,.12);margin-top:3rem;padding-top:2rem}.src{font-size:.8rem;color:var(--muted);margin-top:.75rem}
+.diagram-container{width:100%;overflow-x:auto;margin-top:1.25rem}
+svg{width:100%;display:block}
+@media print{.diagram-container{overflow-x:visible}svg{min-width:0!important}section{break-inside:avoid}}
+</style>
+</head>
+<body>
+<div class="frame">
+<header>
+<p class="eyebrow">Calma · technical version · 2026-12-24</p>
+<h1>Calma: how it works and what changes in 2027</h1>
+<p>Diagram 1 shows the code as it is. Diagrams 2 to 5 show drafts and plans that are not built.</p>
+<nav aria-label="Diagrams"><a href="#tech-arch">1. One process, one metadata file</a><a href="#tech-preview">2. Preview runs the draft, stores nothing</a><a href="#tech-fire">3. Life of one scheduled run</a><a href="#tech-roadmap">4. 2027 work items and outside deadlines</a><a href="#tech-demand">5. Demand against strength of evidence</a></nav>
+<p class="src"><a href="calma-non-technical.html">Open the non-technical version</a></p>
+</header>
+<section id="tech-arch">
+<p class="eyebrow">1 · Built today</p>
+<h2>One process, one metadata file</h2>
+<p>Queries and dbt can also target PostgreSQL, and queries can read uploaded files. By default the API and both workers run in one process. They meet only in the SQLite file, which also holds the run queues.</p>
+<div class="diagram-container"><svg viewBox="0 48 1280 592" style="min-width:1280px" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="tech-arch-title tech-arch-desc">
+<title id="tech-arch-title">One process, one metadata file</title>
+<desc id="tech-arch-desc">Calma architecture: a browser app calls the API; the API and two workers share one SQLite file; workers move data from PostgreSQL to ClickHouse and run dbt.</desc>
+<defs><marker id="tech-arch-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker><marker id="tech-arch-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker><marker id="tech-arch-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker></defs>
+<rect x="0" y="48" width="1280" height="592" fill="#f5f5f5"/>
+<rect x="264" y="80" width="640" height="472" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.1)" stroke-width="0.8"/>
+<text x="280" y="98" fill="#5a6580" font-size="8" font-weight="500" font-family="'Geist Mono', monospace" text-anchor="start" letter-spacing="0.14em">SINGLE RUST BINARY</text>
+<path d="M200,320 H296" fill="none" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#tech-arch-arrow-link)"/>
+<path d="M456,320 H712" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#tech-arch-arrow)"/>
+<path d="M376,352 V448" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#tech-arch-arrow)"/>
+<path d="M456,464 H552 Q560,464 560,456 V328 a8,8 0 0,1 0,-16 V168 Q560,160 568,160 H712" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#tech-arch-arrow)"/>
+<path d="M456,496 H712" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#tech-arch-arrow)"/>
+<path d="M1080,160 H872" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#tech-arch-arrow)"/>
+<path d="M872,320 H1080" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#tech-arch-arrow)"/>
+<path d="M792,192 V232 Q792,240 800,240 H1112 Q1120,240 1120,248 V288" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#tech-arch-arrow)"/>
+<path d="M872,480 H1080" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#tech-arch-arrow)"/>
+<path d="M1160,448 V352" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#tech-arch-arrow)"/>
+<rect x="216" y="300" width="32" height="12" rx="2" fill="#f5f5f5"/>
+<text x="232" y="308.88" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">HTTP</text>
+<rect x="622" y="300" width="28" height="12" rx="2" fill="#f5f5f5"/>
+<text x="636" y="308.88" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">SQL</text>
+<rect x="388" y="394" width="80" height="12" rx="2" fill="#f5f5f5"/>
+<text x="428" y="402.88" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">COMMITS, RUNS</text>
+<rect x="608" y="140" width="64" height="12" rx="2" fill="#f5f5f5"/>
+<text x="640" y="148.88" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">CLAIM SYNC</text>
+<rect x="600" y="476" width="80" height="12" rx="2" fill="#f5f5f5"/>
+<text x="640" y="484.88" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">CLAIM DBT RUN</text>
+<rect x="954" y="140" width="76" height="12" rx="2" fill="#f5f5f5"/>
+<text x="992" y="148.88" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">READ BATCHES</text>
+<rect x="960" y="220" width="64" height="12" rx="2" fill="#f5f5f5"/>
+<text x="992" y="228.88" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">WRITE ROWS</text>
+<rect x="962" y="300" width="60" height="12" rx="2" fill="#f5f5f5"/>
+<text x="992" y="308.88" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">READ ONLY</text>
+<rect x="960" y="460" width="64" height="12" rx="2" fill="#f5f5f5"/>
+<text x="992" y="468.88" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">SUBPROCESS</text>
+<rect x="1174" y="394" width="76" height="12" rx="2" fill="#f5f5f5"/>
+<text x="1212" y="402.88" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">BUILD MODELS</text>
+<rect x="40" y="288" width="160" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="40" y="288" width="160" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="120" y="318" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Browser app</text>
+<text x="120" y="333" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">React SPA, embedded</text>
+<rect x="296" y="288" width="160" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="296" y="288" width="160" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="376" y="318" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">API</text>
+<text x="376" y="333" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">calma-api</text>
+<rect x="296" y="448" width="160" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="296" y="448" width="160" height="64" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
+<text x="376" y="478" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Metadata and queues</text>
+<text x="376" y="493" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">SQLite, WAL</text>
+<rect x="712" y="128" width="160" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="712" y="128" width="160" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="792" y="158" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Sync worker</text>
+<text x="792" y="173" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">calma-sync</text>
+<rect x="712" y="288" width="160" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="712" y="288" width="160" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="792" y="318" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">SQL guard, engines</text>
+<text x="792" y="333" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">calma-connector</text>
+<rect x="712" y="448" width="160" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="712" y="448" width="160" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="792" y="478" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">dbt worker</text>
+<text x="792" y="493" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">calma-dbt</text>
+<rect x="1080" y="128" width="160" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="1080" y="128" width="160" height="64" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.55)" stroke-width="1"/>
+<text x="1160" y="158" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">PostgreSQL</text>
+<text x="1160" y="173" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">source</text>
+<rect x="1080" y="288" width="160" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="1080" y="288" width="160" height="64" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.55)" stroke-width="1"/>
+<text x="1160" y="318" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">ClickHouse</text>
+<text x="1160" y="333" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">warehouse</text>
+<rect x="1080" y="448" width="160" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="1080" y="448" width="160" height="64" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.55)" stroke-width="1"/>
+<text x="1160" y="478" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">dbt-core</text>
+<text x="1160" y="493" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">Python, via uv</text>
+<line x1="40" y1="576" x2="1240" y2="576" stroke="rgba(45,49,66,0.1)" stroke-width="0.8"/>
+<text x="40" y="596" fill="#4f5d75" font-size="8" font-weight="500" font-family="'Geist Mono', monospace" text-anchor="start" letter-spacing="0.18em">LEGEND</text>
+<rect x="40" y="610" width="20" height="12" rx="3" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="68" y="619" fill="#4f5d75" font-size="10" font-family="'Geist', sans-serif" text-anchor="start">Part of Calma</text>
+<rect x="176" y="610" width="20" height="12" rx="3" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
+<text x="204" y="619" fill="#4f5d75" font-size="10" font-family="'Geist', sans-serif" text-anchor="start">Shared by every part</text>
+<rect x="348" y="610" width="20" height="12" rx="3" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.55)" stroke-width="1"/>
+<text x="376" y="619" fill="#4f5d75" font-size="10" font-family="'Geist', sans-serif" text-anchor="start">Outside the binary</text>
+<text x="1240" y="596" fill="#4f5d75" font-size="10" font-family="'Geist', sans-serif" text-anchor="end" font-style="italic">Sync runs only in this direction today. The goal is any direction between databases.</text>
+</svg></div>
+<p class="src">Source: <a href="../../CLAUDE.md">CLAUDE.md</a> and the code in calma/crates.</p>
+</section>
+<section id="tech-preview">
+<p class="eyebrow">2 · Draft Spec 01A</p>
+<h2>Preview runs the draft, stores nothing</h2>
+<p>The browser sends the whole draft. The server applies the commit checks to what was sent, never to an earlier approval.</p>
+<div class="diagram-container"><svg viewBox="0 0 1080 648" style="min-width:1080px" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="tech-preview-title tech-preview-desc">
+<title id="tech-preview-title">Preview runs the draft, stores nothing</title>
+<desc id="tech-preview-desc">Sequence for POST /api/v1/preview: the submitted draft is checked and compiled; a rejected draft returns an error and a valid one runs read-only and returns rows.</desc>
+<defs><marker id="tech-preview-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker><marker id="tech-preview-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker><marker id="tech-preview-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker></defs>
+<rect x="0" y="0" width="1080" height="648" fill="#f5f5f5"/>
+<line x1="140" y1="104" x2="140" y2="560" stroke="rgba(45,49,66,0.2)" stroke-width="1" stroke-dasharray="3,3"/>
+<line x1="400" y1="104" x2="400" y2="560" stroke="rgba(45,49,66,0.2)" stroke-width="1" stroke-dasharray="3,3"/>
+<line x1="660" y1="104" x2="660" y2="560" stroke="rgba(45,49,66,0.2)" stroke-width="1" stroke-dasharray="3,3"/>
+<line x1="920" y1="104" x2="920" y2="560" stroke="rgba(45,49,66,0.2)" stroke-width="1" stroke-dasharray="3,3"/>
+<rect x="80" y="232" width="900" height="312" rx="4" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.22)" stroke-width="1"/>
+<rect x="80" y="232" width="40" height="16" rx="2" fill="#f5f5f5" stroke="rgba(45,49,66,0.22)" stroke-width="1"/>
+<text x="100" y="243" fill="#4f5d75" font-size="8" font-weight="500" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.12em">ALT</text>
+<text x="156" y="252" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="start">[draft rejected]</text>
+<line x1="88" y1="344" x2="972" y2="344" stroke="rgba(45,49,66,0.2)" stroke-width="1" stroke-dasharray="4,3"/>
+<text x="156" y="364" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="start">[draft valid]</text>
+<rect x="396" y="144" width="8" height="384" fill="#f5f5f5"/>
+<rect x="396" y="144" width="8" height="384" fill="rgba(45,49,66,0.06)" stroke="#4f5d75" stroke-width="0.8"/>
+<rect x="656" y="184" width="8" height="216" fill="#f5f5f5"/>
+<rect x="656" y="184" width="8" height="216" fill="rgba(45,49,66,0.06)" stroke="#4f5d75" stroke-width="0.8"/>
+<rect x="916" y="440" width="8" height="48" fill="#f5f5f5"/>
+<rect x="916" y="440" width="8" height="48" fill="rgba(45,49,66,0.06)" stroke="#4f5d75" stroke-width="0.8"/>
+<path d="M140,152 H396" fill="none" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#tech-preview-arrow-link)"/>
+<rect x="236" y="132" width="64" height="12" rx="2" fill="#f5f5f5"/>
+<text x="268.0" y="140.88" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">SEND DRAFT</text>
+<path d="M404,200 H656" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#tech-preview-arrow)"/>
+<rect x="496" y="180" width="68" height="12" rx="2" fill="#f5f5f5"/>
+<text x="530.0" y="188.88" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">CHECK DRAFT</text>
+<path d="M656,288 H404" fill="none" stroke="#4f5d75" stroke-width="1.2" stroke-dasharray="5,4" marker-end="url(#tech-preview-arrow)"/>
+<rect x="508" y="268" width="44" height="12" rx="2" fill="#f5f5f5"/>
+<text x="530.0" y="276.88" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">REASON</text>
+<path d="M396,320 H140" fill="none" stroke="#4f5d75" stroke-width="1.2" stroke-dasharray="5,4" marker-end="url(#tech-preview-arrow)"/>
+<rect x="236" y="300" width="64" height="12" rx="2" fill="#f5f5f5"/>
+<text x="268.0" y="308.88" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">400 OR 403</text>
+<path d="M656,392 H404" fill="none" stroke="#4f5d75" stroke-width="1.2" stroke-dasharray="5,4" marker-end="url(#tech-preview-arrow)"/>
+<rect x="500" y="372" width="60" height="12" rx="2" fill="#f5f5f5"/>
+<text x="530.0" y="380.88" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">BOUND SQL</text>
+<path d="M404,448 H916" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#tech-preview-arrow)"/>
+<rect x="514" y="428" width="36" height="12" rx="2" fill="#f5f5f5"/>
+<text x="532" y="436.88" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">QUERY</text>
+<path d="M916,480 H404" fill="none" stroke="#4f5d75" stroke-width="1.2" stroke-dasharray="5,4" marker-end="url(#tech-preview-arrow)"/>
+<rect x="516" y="460" width="32" height="12" rx="2" fill="#f5f5f5"/>
+<text x="532" y="468.88" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">ROWS</text>
+<path d="M396,520 H140" fill="none" stroke="#bf4520" stroke-width="1.2" marker-end="url(#tech-preview-arrow-accent)"/>
+<rect x="238" y="500" width="60" height="12" rx="2" fill="#f5f5f5"/>
+<text x="268.0" y="508.88" fill="#bf4520" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">200, ROWS</text>
+<rect x="60" y="40" width="160" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="60" y="40" width="160" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="140" y="70" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">BI Studio</text>
+<text x="140" y="85" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">browser draft</text>
+<rect x="320" y="40" width="160" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="320" y="40" width="160" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="400" y="70" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Preview endpoint</text>
+<text x="400" y="85" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">POST /api/v1/preview</text>
+<rect x="580" y="40" width="160" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="580" y="40" width="160" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="660" y="70" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Checks, compiler</text>
+<text x="660" y="85" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">commit rules + guard</text>
+<rect x="840" y="40" width="160" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="840" y="40" width="160" height="64" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.55)" stroke-width="1"/>
+<text x="920" y="70" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Source database</text>
+<text x="920" y="85" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">read-only</text>
+<line x1="40" y1="584" x2="1040" y2="584" stroke="rgba(45,49,66,0.1)" stroke-width="0.8"/>
+<text x="40" y="604" fill="#4f5d75" font-size="8" font-weight="500" font-family="'Geist Mono', monospace" text-anchor="start" letter-spacing="0.18em">LEGEND</text>
+<line x1="40" y1="624" x2="60" y2="624" stroke="#2e5aa8" stroke-width="1.2"/>
+<text x="68" y="627" fill="#4f5d75" font-size="10" font-family="'Geist', sans-serif" text-anchor="start">HTTP request</text>
+<line x1="168" y1="624" x2="188" y2="624" stroke="#4f5d75" stroke-width="1.2"/>
+<text x="196" y="627" fill="#4f5d75" font-size="10" font-family="'Geist', sans-serif" text-anchor="start">Call</text>
+<line x1="252" y1="624" x2="272" y2="624" stroke="#4f5d75" stroke-width="1.2" stroke-dasharray="5,4"/>
+<text x="280" y="627" fill="#4f5d75" font-size="10" font-family="'Geist', sans-serif" text-anchor="start">Return</text>
+<line x1="348" y1="624" x2="368" y2="624" stroke="#bf4520" stroke-width="1.2"/>
+<text x="376" y="627" fill="#4f5d75" font-size="10" font-family="'Geist', sans-serif" text-anchor="start">Result on screen</text>
+<text x="1040" y="604" fill="#4f5d75" font-size="10" font-family="'Geist', sans-serif" text-anchor="end" font-style="italic">The query stops after 10 s by default. A newer preview aborts the older one.</text>
+</svg></div>
+<p class="src">Source: <a href="../superpowers/specs/2026-12-24-calma-spec-01a-draft-preview.md">Spec 01A</a></p>
+</section>
+<section id="tech-fire">
+<p class="eyebrow">3 · Draft Spec 03</p>
+<h2>Life of one scheduled run</h2>
+<p>A schedule adds runs to the existing queues and derives its state from them, so a restart continues an open run.</p>
+<div class="diagram-container"><svg viewBox="0 64 1280 576" style="min-width:1280px" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="tech-fire-title tech-fire-desc">
+<title id="tech-fire-title">Life of one scheduled run</title>
+<desc id="tech-fire-desc">State machine of a schedule fire: due, skipped, missed, syncing, retry decision, dbt, then success or failed.</desc>
+<defs><marker id="tech-fire-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker><marker id="tech-fire-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker><marker id="tech-fire-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker></defs>
+<rect x="0" y="64" width="1280" height="576" fill="#f5f5f5"/>
+<rect x="312" y="240" width="568" height="304" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.1)" stroke-width="0.8"/>
+<text x="328" y="258" fill="#5a6580" font-size="8" font-weight="500" font-family="'Geist Mono', monospace" text-anchor="start" letter-spacing="0.14em">STATUS: OPEN</text>
+<circle cx="32" cy="320" r="6" fill="#2d3142"/>
+<path d="M38,320 H72" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#tech-fire-arrow)"/>
+<path d="M152,288 V160" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#tech-fire-arrow)"/>
+<path d="M152,352 V448" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#tech-fire-arrow)"/>
+<path d="M232,320 H344" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#tech-fire-arrow)"/>
+<path d="M504,320 H688" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#tech-fire-arrow)"/>
+<path d="M848,320 H1080" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#tech-fire-arrow)"/>
+<path d="M396,352 V448" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#tech-fire-arrow)"/>
+<path d="M452,448 V352" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#tech-fire-arrow)"/>
+<path d="M504,480 H1080" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#tech-fire-arrow)"/>
+<path d="M768,352 V392 Q768,400 776,400 H1152 Q1160,400 1160,408 V448" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#tech-fire-arrow)"/>
+<rect x="172" y="218" width="80" height="12" rx="2" fill="#f5f5f5"/>
+<text x="212" y="226.88" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">LAST ONE OPEN</text>
+<rect x="172" y="394" width="80" height="12" rx="2" fill="#f5f5f5"/>
+<text x="212" y="402.88" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">OVER 24 H OLD</text>
+<rect x="242" y="300" width="68" height="12" rx="2" fill="#f5f5f5"/>
+<text x="276" y="308.88" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">WITHIN 24 H</text>
+<rect x="556" y="300" width="80" height="12" rx="2" fill="#f5f5f5"/>
+<text x="596" y="308.88" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">ALL SUCCEEDED</text>
+<rect x="944" y="300" width="64" height="12" rx="2" fill="#f5f5f5"/>
+<text x="976" y="308.88" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">DBT PASSED</text>
+<rect x="336" y="394" width="44" height="12" rx="2" fill="#f5f5f5"/>
+<text x="358" y="402.88" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">FAILED</text>
+<rect x="466" y="394" width="60" height="12" rx="2" fill="#f5f5f5"/>
+<text x="496" y="402.88" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">CAN RETRY</text>
+<rect x="936" y="460" width="80" height="12" rx="2" fill="#f5f5f5"/>
+<text x="976" y="468.88" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">NO RETRY LEFT</text>
+<rect x="944" y="380" width="64" height="12" rx="2" fill="#f5f5f5"/>
+<text x="976" y="388.88" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">DBT FAILED</text>
+<rect x="72" y="288" width="160" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="72" y="288" width="160" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="152" y="318" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Due</text>
+<text x="152" y="333" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">cron + time zone</text>
+<rect x="72" y="96" width="160" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="72" y="96" width="160" height="64" rx="6" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.55)" stroke-width="1" stroke-dasharray="4,3"/>
+<text x="152" y="126" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Skipped overlap</text>
+<text x="152" y="141" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">recorded, no runs</text>
+<rect x="72" y="448" width="160" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="72" y="448" width="160" height="64" rx="6" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.55)" stroke-width="1" stroke-dasharray="4,3"/>
+<text x="152" y="478" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Missed</text>
+<text x="152" y="493" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">recorded, no runs</text>
+<rect x="344" y="288" width="160" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="344" y="288" width="160" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="424" y="318" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Syncing</text>
+<text x="424" y="333" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">0 to 50 pipelines</text>
+<rect x="344" y="448" width="160" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="344" y="448" width="160" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="424" y="478" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Retry decision</text>
+<text x="424" y="493" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">2 tries: 1, 5 min</text>
+<rect x="688" y="288" width="160" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="688" y="288" width="160" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="768" y="318" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Running dbt</text>
+<text x="768" y="333" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">at most one command</text>
+<rect x="1080" y="288" width="160" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="1080" y="288" width="160" height="64" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+<text x="1160" y="318" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Success</text>
+<text x="1160" y="333" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">alert if recovered</text>
+<rect x="1080" y="448" width="160" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="1080" y="448" width="160" height="64" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
+<text x="1160" y="478" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Failed</text>
+<text x="1160" y="493" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">alert, then daily</text>
+<line x1="40" y1="576" x2="1240" y2="576" stroke="rgba(45,49,66,0.1)" stroke-width="0.8"/>
+<text x="40" y="596" fill="#4f5d75" font-size="8" font-weight="500" font-family="'Geist Mono', monospace" text-anchor="start" letter-spacing="0.18em">LEGEND</text>
+<rect x="40" y="610" width="20" height="12" rx="3" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+<text x="68" y="619" fill="#4f5d75" font-size="10" font-family="'Geist', sans-serif" text-anchor="start">Working</text>
+<rect x="140" y="610" width="20" height="12" rx="3" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.55)" stroke-width="1" stroke-dasharray="4,3"/>
+<text x="168" y="619" fill="#4f5d75" font-size="10" font-family="'Geist', sans-serif" text-anchor="start">Ends without running</text>
+<rect x="312" y="610" width="20" height="12" rx="3" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+<text x="340" y="619" fill="#4f5d75" font-size="10" font-family="'Geist', sans-serif" text-anchor="start">Good end</text>
+<rect x="420" y="610" width="20" height="12" rx="3" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
+<text x="448" y="619" fill="#4f5d75" font-size="10" font-family="'Geist', sans-serif" text-anchor="start">Needs attention</text>
+<text x="1240" y="596" fill="#4f5d75" font-size="10" font-family="'Geist', sans-serif" text-anchor="end" font-style="italic">Only lost connections and lost workers are retried. A user can cancel at any point.</text>
+</svg></div>
+<p class="src">Source: <a href="../superpowers/specs/2026-12-24-calma-spec-03-scheduling-alerts.md">Spec 03</a></p>
+</section>
+<section id="tech-roadmap">
+<p class="eyebrow">4 · Agreed order</p>
+<h2>2027 work items and outside deadlines</h2>
+<p>The record comes first, then unattended runs and lineage, then directions and databases. Two outside dates force a further upgrade decision.</p>
+<div class="diagram-container"><svg viewBox="0 0 1000 684" style="min-width:1000px" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="tech-roadmap-title tech-roadmap-desc">
+<title id="tech-roadmap-title">2027 work items and outside deadlines</title>
+<desc id="tech-roadmap-desc">Gantt of eleven work items by quarter in 2027 with three outside deadlines: dbt-core 1.12 support, ClickHouse 26.8 support, and the EU Cyber Resilience Act.</desc>
+<defs><marker id="tech-roadmap-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker><marker id="tech-roadmap-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker><marker id="tech-roadmap-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker></defs>
+<rect x="0" y="0" width="1000" height="684" fill="#f5f5f5"/>
+<rect x="12" y="100" width="976" height="168" rx="6" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.1)" stroke-width="0.8"/>
+<text x="293.7" y="84" fill="#2d3142" font-size="10" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Q1</text>
+<rect x="12" y="276" width="976" height="168" rx="6" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.1)" stroke-width="0.8"/>
+<text x="482.15" y="84" fill="#2d3142" font-size="10" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Q2</text>
+<line x1="387.4" y1="72" x2="387.4" y2="596" stroke="rgba(45,49,66,0.1)" stroke-width="0.8"/>
+<rect x="12" y="452" width="976" height="88" rx="6" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.1)" stroke-width="0.8"/>
+<text x="672.65" y="84" fill="#2d3142" font-size="10" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Q3</text>
+<line x1="576.9" y1="72" x2="576.9" y2="596" stroke="rgba(45,49,66,0.1)" stroke-width="0.8"/>
+<rect x="12" y="548" width="976" height="48" rx="6" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.1)" stroke-width="0.8"/>
+<text x="864.2" y="84" fill="#2d3142" font-size="10" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Q4</text>
+<line x1="768.4" y1="72" x2="768.4" y2="596" stroke="rgba(45,49,66,0.1)" stroke-width="0.8"/>
+<line x1="200" y1="92" x2="960" y2="92" stroke="rgba(45,49,66,0.2)" stroke-width="0.8"/>
+<line x1="606.0" y1="64" x2="606.0" y2="596" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3"/>
+<text x="610.0" y="40" fill="#4f5d75" font-size="8" font-weight="500" font-family="'Geist Mono', monospace" text-anchor="end" letter-spacing="0.06em">JUL 15</text>
+<text x="610.0" y="54" fill="#4f5d75" font-size="9" font-family="'Geist', sans-serif" text-anchor="end">dbt 1.12 ends</text>
+<line x1="695.6" y1="64" x2="695.6" y2="596" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3"/>
+<text x="691.6" y="40" fill="#4f5d75" font-size="8" font-weight="500" font-family="'Geist Mono', monospace" text-anchor="start" letter-spacing="0.06em">AUG 27</text>
+<text x="691.6" y="54" fill="#4f5d75" font-size="9" font-family="'Geist', sans-serif" text-anchor="start">ClickHouse 26.8 ends</text>
+<line x1="916.3" y1="64" x2="916.3" y2="596" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3"/>
+<text x="908.3" y="40" fill="#4f5d75" font-size="8" font-weight="500" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">DEC 11</text>
+<text x="908.3" y="54" fill="#4f5d75" font-size="9" font-family="'Geist', sans-serif" text-anchor="middle">EU CRA applies</text>
+<text x="20" y="128" fill="#2d3142" font-size="10" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">R1  dbt 1.12, ClickHouse 26.8</text>
+<rect x="204" y="112" width="179.4" height="24" rx="4" fill="#f5f5f5"/>
+<rect x="204" y="112" width="179.4" height="24" rx="4" fill="rgba(79,93,117,0.15)" stroke="#4f5d75" stroke-width="1"/>
+<text x="20" y="168" fill="#2d3142" font-size="10" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">R2  Lock down CI</text>
+<rect x="204" y="152" width="179.4" height="24" rx="4" fill="#f5f5f5"/>
+<rect x="204" y="152" width="179.4" height="24" rx="4" fill="rgba(79,93,117,0.15)" stroke="#4f5d75" stroke-width="1"/>
+<text x="20" y="208" fill="#2d3142" font-size="10" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">R3  Draft preview</text>
+<rect x="204" y="192" width="179.4" height="24" rx="4" fill="#f5f5f5"/>
+<rect x="204" y="192" width="179.4" height="24" rx="4" fill="rgba(79,93,117,0.15)" stroke="#4f5d75" stroke-width="1"/>
+<text x="20" y="248" fill="#bf4520" font-size="10" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">R9  Process tracking</text>
+<rect x="204" y="232" width="179.4" height="24" rx="4" fill="#f5f5f5"/>
+<rect x="204" y="232" width="179.4" height="24" rx="4" fill="rgba(191,69,32,0.12)" stroke="#bf4520" stroke-width="1"/>
+<text x="20" y="304" fill="#2d3142" font-size="10" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">R4  Scheduler</text>
+<rect x="391.4" y="288" width="181.5" height="24" rx="4" fill="#f5f5f5"/>
+<rect x="391.4" y="288" width="181.5" height="24" rx="4" fill="rgba(79,93,117,0.15)" stroke="#4f5d75" stroke-width="1"/>
+<text x="20" y="344" fill="#2d3142" font-size="10" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">R5  Failure alerts</text>
+<rect x="391.4" y="328" width="181.5" height="24" rx="4" fill="#f5f5f5"/>
+<rect x="391.4" y="328" width="181.5" height="24" rx="4" fill="rgba(79,93,117,0.15)" stroke="#4f5d75" stroke-width="1"/>
+<text x="20" y="384" fill="#2d3142" font-size="10" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">R7  Lineage, impact</text>
+<rect x="391.4" y="368" width="181.5" height="24" rx="4" fill="#f5f5f5"/>
+<rect x="391.4" y="368" width="181.5" height="24" rx="4" fill="rgba(79,93,117,0.15)" stroke="#4f5d75" stroke-width="1"/>
+<text x="20" y="424" fill="#2d3142" font-size="10" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">Interviews, catalog check</text>
+<rect x="391.4" y="408" width="181.5" height="24" rx="4" fill="#f5f5f5"/>
+<rect x="391.4" y="408" width="181.5" height="24" rx="4" fill="rgba(79,93,117,0.15)" stroke="#4f5d75" stroke-width="1"/>
+<text x="20" y="480" fill="#2d3142" font-size="10" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">R10  Sync in any direction</text>
+<rect x="580.9" y="464" width="183.5" height="24" rx="4" fill="#f5f5f5"/>
+<rect x="580.9" y="464" width="183.5" height="24" rx="4" fill="rgba(79,93,117,0.15)" stroke="#4f5d75" stroke-width="1"/>
+<text x="20" y="520" fill="#2d3142" font-size="10" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">R6  dbt, contract screens</text>
+<rect x="580.9" y="504" width="183.5" height="24" rx="4" fill="#f5f5f5"/>
+<rect x="580.9" y="504" width="183.5" height="24" rx="4" fill="rgba(79,93,117,0.15)" stroke="#4f5d75" stroke-width="1"/>
+<text x="20" y="576" fill="#2d3142" font-size="10" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">R11  More databases</text>
+<rect x="772.4" y="560" width="183.6" height="24" rx="4" fill="#f5f5f5"/>
+<rect x="772.4" y="560" width="183.6" height="24" rx="4" fill="rgba(79,93,117,0.15)" stroke="#4f5d75" stroke-width="1"/>
+<line x1="40" y1="616" x2="960" y2="616" stroke="rgba(45,49,66,0.1)" stroke-width="0.8"/>
+<text x="40" y="636" fill="#4f5d75" font-size="8" font-weight="500" font-family="'Geist Mono', monospace" text-anchor="start" letter-spacing="0.18em">LEGEND</text>
+<rect x="40" y="650" width="20" height="12" rx="3" fill="rgba(79,93,117,0.15)" stroke="#4f5d75" stroke-width="1"/>
+<text x="68" y="659" fill="#4f5d75" font-size="10" font-family="'Geist', sans-serif" text-anchor="start">Work item</text>
+<rect x="152" y="650" width="20" height="12" rx="3" fill="rgba(191,69,32,0.12)" stroke="#bf4520" stroke-width="1"/>
+<text x="180" y="659" fill="#4f5d75" font-size="10" font-family="'Geist', sans-serif" text-anchor="start">Foundation for the rest</text>
+<line x1="344" y1="656" x2="364" y2="656" stroke="#4f5d75" stroke-width="1.2" stroke-dasharray="4,3"/>
+<text x="372" y="659" fill="#4f5d75" font-size="10" font-family="'Geist', sans-serif" text-anchor="start">Outside deadline</text>
+<text x="960" y="636" fill="#4f5d75" font-size="10" font-family="'Geist', sans-serif" text-anchor="end" font-style="italic">Bars show order by quarter, not effort. No work was estimated.</text>
+</svg></div>
+<p class="src">Source: <a href="../research/reports/Calma%20product%20direction%202027.md">Research report</a></p>
+</section>
+<section id="tech-demand">
+<p class="eyebrow">5 · Research</p>
+<h2>Demand against strength of evidence</h2>
+<p>Scheduling and alerts lead on both demand and evidence. Lineage has medium demand but belongs to the record. Process tracking (Q1) is not shown: it is the owner’s focus and was not studied.</p>
+<div class="diagram-container"><svg viewBox="0 0 1080 680" style="min-width:1080px" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="tech-demand-title tech-demand-desc">
+<title id="tech-demand-title">Demand against strength of evidence</title>
+<desc id="tech-demand-desc">Quadrant of twelve candidate features by demand from small teams and strength of evidence; scheduling and failure alerts lead on both. Process tracking was not studied.</desc>
+<defs><marker id="tech-demand-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker><marker id="tech-demand-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker><marker id="tech-demand-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker></defs>
+<rect x="0" y="0" width="1080" height="680" fill="#f5f5f5"/>
+<line x1="140" y1="312.0" x2="940" y2="312.0" stroke="#2d3142" stroke-width="1" marker-end="url(#tech-demand-arrow)"/>
+<line x1="540.0" y1="560" x2="540.0" y2="64" stroke="#2d3142" stroke-width="1" marker-end="url(#tech-demand-arrow)"/>
+<text x="540.0" y="52" fill="#2d3142" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.18em">DEMAND</text>
+<text x="952" y="315.0" fill="#2d3142" font-size="9" font-family="'Geist Mono', monospace" text-anchor="start" letter-spacing="0.18em">EVIDENCE</text>
+<circle cx="880" cy="96" r="4" fill="#bf4520"/>
+<text x="868" y="100" fill="#bf4520" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="end">Scheduling</text>
+<circle cx="760" cy="128" r="4" fill="#bf4520"/>
+<text x="772" y="132" fill="#bf4520" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">Failure and freshness alerts</text>
+<circle cx="620" cy="96" r="4" fill="#2d3142"/>
+<text x="632" y="100" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">Data quality tests</text>
+<circle cx="620" cy="184" r="4" fill="#2d3142"/>
+<text x="632" y="188" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">More sources: MySQL first</text>
+<circle cx="620" cy="212" r="4" fill="#2d3142"/>
+<text x="632" y="216" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">Read-only MCP server</text>
+<circle cx="620" cy="264" r="4" fill="#2d3142"/>
+<text x="632" y="268" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">Scheduled reports</text>
+<circle cx="620" cy="352" r="4" fill="#bf4520"/>
+<text x="632" y="356" fill="#bf4520" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">Table lineage, impact</text>
+<circle cx="620" cy="384" r="4" fill="#2d3142"/>
+<text x="632" y="388" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">Single sign-on</text>
+<circle cx="620" cy="452" r="4" fill="#2d3142"/>
+<text x="632" y="456" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">Streaming CDC</text>
+<circle cx="260" cy="440" r="4" fill="#2d3142"/>
+<text x="272" y="444" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">Branching for BI assets</text>
+<circle cx="260" cy="468" r="4" fill="#2d3142"/>
+<text x="272" y="472" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">Column lineage</text>
+<circle cx="260" cy="528" r="4" fill="#2d3142"/>
+<text x="272" y="532" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="start">Notebooks, model registry</text>
+<text x="260" y="588" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">WEAK</text>
+<text x="620" y="588" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">MEDIUM</text>
+<text x="760" y="588" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">MED-STRONG</text>
+<text x="880" y="588" fill="#5a6580" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">STRONG</text>
+<line x1="40" y1="612" x2="1040" y2="612" stroke="rgba(45,49,66,0.1)" stroke-width="0.8"/>
+<text x="40" y="632" fill="#4f5d75" font-size="8" font-weight="500" font-family="'Geist Mono', monospace" text-anchor="start" letter-spacing="0.18em">LEGEND</text>
+<circle cx="50" cy="652" r="4" fill="#bf4520"/>
+<text x="68" y="655" fill="#4f5d75" font-size="10" font-family="'Geist', sans-serif" text-anchor="start">Planned for Q2</text>
+<circle cx="190" cy="652" r="4" fill="#2d3142"/>
+<text x="208" y="655" fill="#4f5d75" font-size="10" font-family="'Geist', sans-serif" text-anchor="start">Candidate</text>
+<text x="1040" y="632" fill="#4f5d75" font-size="10" font-family="'Geist', sans-serif" text-anchor="end" font-style="italic">Levels are judgements from surveys and forums. Distance within a level has no meaning.</text>
+</svg></div>
+<p class="src">Source: <a href="../research/reports/Calma%20product%20direction%202027.md">Research report</a> and its notes.</p>
+</section>
+</div>
+</body>
+</html>
