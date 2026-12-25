@@ -386,6 +386,34 @@ drains within `CALMA_SHUTDOWN_TIMEOUT_SECS`.
   `calma/crates/calma-sync/tests/m3_sync_tests.rs` (marked `#[ignore]` for
   hosts without Docker and run in CI `container-tests`).
 
+### Descriptions, owners, change history & runs (Spec 01B)
+
+Pipelines and dbt projects have a `description` and an owner (`ownerId`,
+default: the creator; must be an enabled `admin` or `editor`).
+
+Every create, update, delete, and upload of a pipeline, dbt project, or
+connector writes one event to `audit_events` in the same transaction, with each
+changed field before and after. Passwords are never recorded, only that one
+changed. Each run stores the definition it was queued with and the columns it
+added to the target.
+
+**Deleting hides; it does not erase.** The row of a deleted pipeline, project,
+or connector stays with `deleted_at` set, so its runs and events remain, and its
+name can be used again. A deleted connector loses its stored password, its
+uploaded files, and its discovered tables. There is no restore and no automatic
+clean-up of old history.
+
+| Endpoint (`/api/v1`, `admin` and `editor`) | Purpose |
+|---|---|
+| `GET /activity/runs` | Sync and dbt runs, newest first. Filters: `kind`, `processId`, `status`, `userId`, `from`, `to`. |
+| `GET /activity/changes` | Changes, newest first. Filters: `targetType`, `targetId`, `userId`, `from`, `to`. |
+| `GET /owners` | ID and name of the users who may own a process. |
+
+Both lists return `{ items, nextCursor }`; pass `cursor` for the next page and
+`limit` (default 50, at most 200). The **Activity** tab shows both. Events and
+runs from before this version show "Details not recorded" or "Definition not
+recorded".
+
 ---
 
 ## 8c. BI Authoring, Immutable VCS & Published Viewer (Milestone M4)

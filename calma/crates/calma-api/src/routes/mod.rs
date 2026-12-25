@@ -98,6 +98,9 @@ pub fn build_api_router(state: AppState) -> Router {
         )
         .route("/v1/connectors/{id}/test", post(connectors::test_connector))
         .route("/v1/query/execute", post(query::execute_query))
+        .route("/v1/owners", get(activity::list_owners))
+        .route("/v1/activity/changes", get(activity::list_changes))
+        .route("/v1/activity/runs", get(activity::list_runs))
         .route(
             "/v1/sync-pipelines",
             get(sync_pipelines::list_sync_pipelines).post(sync_pipelines::create_sync_pipeline),

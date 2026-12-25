@@ -23,7 +23,7 @@ const ORIGIN: &str = "http://localhost:8080";
 const PASSWORD: &str = "StrongPass!2026";
 
 struct TestApp {
-    dir: TempDir,
+    _dir: TempDir,
     pool: SqlitePool,
     router: Router,
 }
@@ -110,7 +110,7 @@ impl TestApp {
             Some(hash_bootstrap_token(BOOTSTRAP_TOKEN)),
         );
         Self {
-            dir,
+            _dir: dir,
             pool,
             router: build_api_router(state),
         }
@@ -800,6 +800,34 @@ async fn ac_05_history_without_secrets() {
         .await
         .expect(StatusCode::NO_CONTENT);
 
+    let shown = app
+        .call(
+            "GET",
+            &format!("/api/v1/activity/changes?targetType=connector&targetId={pg}"),
+            &admin.cookie,
+            Value::Null,
+        )
+        .await;
+    for secret in ["first-secret", "second-secret", "password_ciphertext"] {
+        assert!(!shown.text().contains(secret), "{}", shown.text());
+    }
+    let shown = shown.expect(StatusCode::OK);
+    let flags: Vec<_> = shown["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["action"].as_str().unwrap(), c["passwordChanged"] == true))
+        .collect();
+    assert_eq!(
+        flags,
+        [
+            ("connector.delete", false),
+            ("connector.update", false),
+            ("connector.update", true),
+            ("connector.create", false),
+        ]
+    );
+
     let updates = app.events_named(&pg, "connector.update").await;
     assert_eq!(updates.len(), 2);
     assert_eq!(updates[0].details["passwordChanged"], true);
@@ -993,5 +1021,547 @@ async fn ac_06_runs_survive_deletion() {
         .call("POST", "/api/v1/sync-pipelines", cookie, pipeline_again)
         .await;
     assert!(blocked.status.is_client_error(), "{}", blocked.text());
-    assert!(app.dir.path().exists());
+
+    // Everything is still shown, with the original names.
+    let runs = app
+        .call("GET", "/api/v1/activity/runs", cookie, Value::Null)
+        .await
+        .expect(StatusCode::OK);
+    let mut shown: Vec<_> = runs["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            assert_eq!(r["process"]["deleted"], true);
+            (
+                r["process"]["id"].as_str().unwrap(),
+                r["process"]["name"].as_str().unwrap(),
+                r["definition"]["target"]["connectorName"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    shown.sort();
+    let mut expected = vec![(pipeline.as_str(), "orders", "ch"); 3];
+    expected.push((project.as_str(), "shop", "ch"));
+    expected.sort();
+    assert_eq!(shown, expected);
+    for (id, name) in [(&pipeline, "orders"), (&project, "shop"), (&pg, "pg")] {
+        let changes = app
+            .call(
+                "GET",
+                &format!("/api/v1/activity/changes?targetId={id}"),
+                cookie,
+                Value::Null,
+            )
+            .await
+            .expect(StatusCode::OK);
+        let changes = changes["items"].as_array().unwrap();
+        assert!(changes[0]["action"].as_str().unwrap().ends_with(".delete"));
+        assert!(changes
+            .iter()
+            .all(|c| c["target"]["name"] == name && c["target"]["deleted"] == true));
+    }
+}
+
+/// Every key of a JSON document, at any depth.
+fn all_keys(value: &Value, out: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                out.insert(key.to_lowercase());
+                all_keys(value, out);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| all_keys(item, out)),
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn ac_09_activity_pages_and_filters() {
+    let app = TestApp::new().await;
+    let admin = app.admin().await;
+    let editor = app.user(&admin, "erin", "editor").await;
+    let viewer = app.user(&admin, "vic", "viewer").await;
+    let cookie = &admin.cookie;
+    let pg = app.connector(&admin, "pg", "postgres").await;
+    let ch = app.connector(&admin, "ch", "clickhouse").await;
+    let first = app.pipeline(&admin, "first", &pg, &ch).await;
+    let second = app.pipeline(&admin, "second", &pg, &ch).await;
+    let project = app.dbt_project(&admin, "shop", &ch).await;
+
+    // 120 runs, four of them in each millisecond.
+    for i in 0..120 {
+        let at = format!("2026-01-01T00:00:00.{:03}Z", i / 4);
+        let by = if i % 5 == 0 { &editor.id } else { &admin.id };
+        let status = if i % 10 == 0 { "failed" } else { "success" };
+        let (sql, process) = match i % 3 {
+            0 => (
+                "INSERT INTO sync_runs (id, pipeline_id, run_seq, status, triggered_by, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+                &first,
+            ),
+            1 => (
+                "INSERT INTO sync_runs (id, pipeline_id, run_seq, status, triggered_by, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+                &second,
+            ),
+            _ => (
+                "INSERT INTO dbt_runs
+                     (id, project_id, run_seq, status, triggered_by, created_at, command)
+                 VALUES (?, ?, ?, ?, ?, ?, 'run')",
+                &project,
+            ),
+        };
+        sqlx::query(sql)
+            .bind(format!("run-{i:03}"))
+            .bind(process)
+            .bind(i + 1)
+            .bind(status)
+            .bind(by)
+            .bind(at)
+            .execute(&app.pool)
+            .await
+            .unwrap();
+    }
+    app.call(
+        "DELETE",
+        &format!("/api/v1/sync-pipelines/{second}"),
+        cookie,
+        Value::Null,
+    )
+    .await
+    .expect(StatusCode::NO_CONTENT);
+
+    // New runs arrive while the pages are read.
+    let mut seen = Vec::new();
+    let mut next = String::new();
+    loop {
+        let page = app
+            .call(
+                "GET",
+                &format!("/api/v1/activity/runs?limit=50&cursor={next}"),
+                cookie,
+                Value::Null,
+            )
+            .await
+            .expect(StatusCode::OK);
+        for run in page["items"].as_array().unwrap() {
+            seen.push(run["id"].as_str().unwrap().to_string());
+        }
+        app.finished_run(&admin, &first).await;
+        match page["nextCursor"].as_str() {
+            Some(cursor) => next = cursor.to_string(),
+            None => break,
+        }
+    }
+    let expected: Vec<String> = (0..120).rev().map(|i| format!("run-{i:03}")).collect();
+    assert_eq!(seen, expected);
+
+    let runs = |query: String| {
+        let app = &app;
+        async move {
+            app.call(
+                "GET",
+                &format!("/api/v1/activity/runs?limit=200&{query}"),
+                cookie,
+                Value::Null,
+            )
+            .await
+            .expect(StatusCode::OK)["items"]
+                .as_array()
+                .unwrap()
+                .clone()
+        }
+    };
+    let until = "to=2026-06-01T00:00:00Z";
+    let of_second = runs(format!("processId={second}")).await;
+    assert_eq!(of_second.len(), 40);
+    assert!(of_second.iter().all(|r| r["process"]["deleted"] == true
+        && r["process"]["name"] == "second"
+        && r["definition"].is_null()));
+    let failed = runs(format!("status=failed&{until}")).await;
+    assert_eq!(failed.len(), 12);
+    assert!(failed.iter().all(|r| r["status"] == "failed"));
+    let by_editor = runs(format!("userId={}", editor.id)).await;
+    assert_eq!(by_editor.len(), 24);
+    assert!(by_editor.iter().all(|r| r["startedBy"]["name"] == "erin"));
+    let dbt = runs("kind=dbt".to_string()).await;
+    assert_eq!(dbt.len(), 40);
+    assert!(dbt
+        .iter()
+        .all(|r| r["dbt"]["command"] == "run" && r["sync"].is_null()));
+    // `from` is included, `to` is not; another time zone means the same moment.
+    let slice =
+        runs("from=2026-01-01T01:00:00.010%2B01:00&to=2026-01-01T00:00:00.012Z".to_string()).await;
+    assert_eq!(slice.len(), 8);
+
+    // Changes page the same way, and hold nothing about users or sign-ins.
+    let mut changes = Vec::new();
+    let mut next = String::new();
+    loop {
+        let page = app
+            .call(
+                "GET",
+                &format!("/api/v1/activity/changes?limit=2&cursor={next}"),
+                cookie,
+                Value::Null,
+            )
+            .await
+            .expect(StatusCode::OK);
+        changes.extend(page["items"].as_array().unwrap().clone());
+        match page["nextCursor"].as_str() {
+            Some(cursor) => next = cursor.to_string(),
+            None => break,
+        }
+    }
+    let actions: Vec<_> = changes
+        .iter()
+        .map(|c| c["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            "sync_pipeline.delete",
+            "dbt_project.create",
+            "sync_pipeline.create",
+            "sync_pipeline.create",
+            "connector.create",
+            "connector.create",
+        ]
+    );
+
+    // NFR-5: field names do not name a database.
+    let mut names = BTreeSet::new();
+    all_keys(&json!([changes, runs(String::new()).await]), &mut names);
+    for name in names {
+        for product in ["postgres", "pg", "clickhouse"] {
+            assert!(!name.contains(product), "{name}");
+        }
+    }
+
+    for bad in [
+        "runs?status=done",
+        "runs?kind=spark",
+        "runs?from=yesterday",
+        "runs?cursor=nonsense",
+        "changes?targetType=user",
+        "changes?cursor=2026%7Cx",
+    ] {
+        app.call(
+            "GET",
+            &format!("/api/v1/activity/{bad}"),
+            cookie,
+            Value::Null,
+        )
+        .await
+        .expect(StatusCode::BAD_REQUEST);
+    }
+    for (caller, status) in [
+        (viewer.cookie.as_str(), StatusCode::FORBIDDEN),
+        ("", StatusCode::UNAUTHORIZED),
+        (editor.cookie.as_str(), StatusCode::OK),
+    ] {
+        for uri in ["activity/runs", "activity/changes"] {
+            app.call("GET", &format!("/api/v1/{uri}"), caller, Value::Null)
+                .await
+                .expect(status);
+        }
+    }
+}
+
+/// A table switch belongs to its connector, also when it was recorded before
+/// Spec 01B; such old events have no details.
+#[tokio::test]
+async fn events_from_before_this_spec_are_shown_without_details() {
+    let app = TestApp::new().await;
+    let admin = app.admin().await;
+    let pg = app.connector(&admin, "pg", "postgres").await;
+    sqlx::query(
+        "INSERT INTO audit_events VALUES
+             ('old-1', ?1, 'connector.table.toggle', 'data_source_table', 't1',
+              json_object('connectorId', ?2, 'isQueryable', json('true')), '2025-01-01T00:00:00Z'),
+             ('old-2', ?1, 'connector.delete', 'connector', 'gone', NULL, '2025-01-01T00:00:00Z')",
+    )
+    .bind(&admin.id)
+    .bind(&pg)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    let of_pg = app
+        .call(
+            "GET",
+            &format!("/api/v1/activity/changes?targetType=connector&targetId={pg}"),
+            &admin.cookie,
+            Value::Null,
+        )
+        .await
+        .expect(StatusCode::OK);
+    let toggle = &of_pg["items"][1];
+    assert_eq!(toggle["action"], "connector.table.toggle");
+    assert_eq!(
+        toggle["target"],
+        json!({ "type": "connector", "id": pg, "name": "pg", "deleted": false })
+    );
+    assert_eq!(toggle["changes"], json!([]));
+    assert_eq!(toggle["definition"], Value::Null);
+
+    let gone = app
+        .call(
+            "GET",
+            "/api/v1/activity/changes?targetId=gone",
+            &admin.cookie,
+            Value::Null,
+        )
+        .await
+        .expect(StatusCode::OK);
+    assert_eq!(
+        gone["items"][0]["target"],
+        json!({ "type": "connector", "id": "gone", "name": "gone", "deleted": true })
+    );
+}
+
+#[tokio::test]
+async fn ac_12_owners() {
+    let app = TestApp::new().await;
+    let admin = app.admin().await;
+    let editor = app.user(&admin, "erin", "editor").await;
+    let disabled = app.user(&admin, "dan", "editor").await;
+    let viewer = app.user(&admin, "vic", "viewer").await;
+    app.call(
+        "PATCH",
+        &format!("/api/v1/users/{}", disabled.id),
+        &admin.cookie,
+        json!({ "disabled": true }),
+    )
+    .await
+    .expect(StatusCode::OK);
+    for caller in [&admin, &editor] {
+        let owners = app
+            .call("GET", "/api/v1/owners", &caller.cookie, Value::Null)
+            .await
+            .expect(StatusCode::OK);
+        assert_eq!(
+            owners,
+            json!([
+                { "id": admin.id, "name": "Ada Admin", "disabled": false },
+                { "id": editor.id, "name": "erin", "disabled": false },
+            ])
+        );
+    }
+    app.call("GET", "/api/v1/owners", &viewer.cookie, Value::Null)
+        .await
+        .expect(StatusCode::FORBIDDEN);
+}
+
+/// The median and the 95th percentile in milliseconds.
+fn p50_p95(mut times: Vec<std::time::Duration>) -> (f64, f64) {
+    times.sort();
+    let at = |percent: usize| times[times.len() * percent / 100].as_secs_f64() * 1000.0;
+    (at(50), at(95))
+}
+
+/// NFR-2 and NFR-3 with 100,000 runs and 100,000 events. The filters that match
+/// few rows are the hardest, because they read the most to fill a page.
+#[tokio::test]
+#[ignore = "speed: cargo test --release -p calma-api --test spec01b_api_tests -- --ignored --nocapture"]
+async fn ac_11_speed() {
+    let app = TestApp::new().await;
+    let admin = app.admin().await;
+    let rare = app.user(&admin, "rare", "editor").await;
+    let pg = app.connector(&admin, "pg", "postgres").await;
+    let ch = app.connector(&admin, "ch", "clickhouse").await;
+    let mut pipelines = Vec::new();
+    for i in 0..10 {
+        pipelines.push(app.pipeline(&admin, &format!("p{i}"), &pg, &ch).await);
+    }
+    let project = app.dbt_project(&admin, "shop", &ch).await;
+    // A pipeline with only a few old runs and events.
+    let quiet = app.pipeline(&admin, "quiet", &pg, &ch).await;
+
+    app.finished_run(&admin, &pipelines[0]).await;
+    let seed = "
+        CREATE TEMP TABLE n AS
+            WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 100000)
+            SELECT i, strftime('%Y-%m-%dT%H:%M:%fZ', '2024-01-01', '+' || (i * 10) || ' minutes')
+                AS at FROM c;
+        CREATE TEMP TABLE p AS
+            SELECT id, row_number() OVER (ORDER BY name) - 1 AS k FROM sync_pipelines
+            WHERE name <> 'quiet';
+        CREATE TEMP TABLE def AS SELECT definition_json AS d FROM sync_runs LIMIT 1;
+        CREATE TEMP TABLE ev AS
+            SELECT details_json AS d FROM audit_events WHERE action = 'sync_pipeline.create' LIMIT 1;
+        INSERT INTO sync_runs (id, pipeline_id, run_seq, status, triggered_by, created_at,
+                               started_at, finished_at, definition_json)
+            SELECT 's' || i, CASE WHEN i <= 10 THEN $quiet ELSE p.id END, i + 1,
+                   CASE WHEN i <= 10 THEN 'paused_schema_drift' ELSE 'success' END,
+                   CASE WHEN i <= 10 THEN $rare ELSE $admin END, at, at, at, def.d
+            FROM n JOIN p ON p.k = (i / 2) % 10 JOIN def WHERE i % 2 = 0;
+        INSERT INTO dbt_runs (id, project_id, run_seq, command, status, triggered_by, created_at,
+                              definition_json)
+            SELECT 'd' || i, $project, i + 1, 'run', 'success', $admin, at, def.d
+            FROM n JOIN def WHERE i % 2 = 1;
+        INSERT INTO audit_events
+            SELECT 'e' || i, CASE WHEN i <= 10 THEN $rare ELSE $admin END, 'sync_pipeline.update',
+                   'sync_pipeline', CASE WHEN i <= 10 THEN $quiet ELSE p.id END, ev.d, at
+            FROM n JOIN p ON p.k = i % 10 JOIN ev;";
+    // One connection, because temporary tables belong to it.
+    let mut conn = app.pool.acquire().await.unwrap();
+    for statement in seed.split(';').filter(|s| !s.trim().is_empty()) {
+        let sql = statement
+            .replace("$quiet", &format!("'{quiet}'"))
+            .replace("$rare", &format!("'{}'", rare.id))
+            .replace("$admin", &format!("'{}'", admin.id))
+            .replace("$project", &format!("'{project}'"));
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+    }
+    drop(conn);
+    let runs: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM sync_runs) + (SELECT COUNT(*) FROM dbt_runs)",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert!(runs >= 100_000, "{runs}");
+
+    let mut slow = Vec::new();
+    for filter in [
+        "runs?".to_string(),
+        "runs?kind=sync".to_string(),
+        "runs?kind=dbt".to_string(),
+        format!("runs?processId={}", pipelines[3]),
+        format!("runs?processId={quiet}"),
+        "runs?status=success".to_string(),
+        "runs?status=paused_schema_drift".to_string(),
+        "runs?status=cancelled".to_string(),
+        format!("runs?userId={}", rare.id),
+        "runs?from=2025-01-01T00:00:00Z".to_string(),
+        "runs?to=2024-02-01T00:00:00Z".to_string(),
+        "runs?cursor=2024-06-01T00:00:00.000Z%7Cs1".to_string(),
+        "changes?".to_string(),
+        "changes?targetType=sync_pipeline".to_string(),
+        "changes?targetType=dbt_project".to_string(),
+        "changes?targetType=connector".to_string(),
+        format!("changes?targetId={}", pipelines[3]),
+        format!("changes?targetId={quiet}"),
+        format!("changes?targetId={pg}"),
+        format!("changes?userId={}", rare.id),
+        "changes?from=2025-01-01T00:00:00Z".to_string(),
+        "changes?to=2024-02-01T00:00:00Z".to_string(),
+        "changes?cursor=2024-06-01T00:00:00.000Z%7C5".to_string(),
+    ] {
+        let uri = format!("/api/v1/activity/{filter}");
+        let mut times = Vec::new();
+        for _ in 0..100 {
+            let start = std::time::Instant::now();
+            let resp = app.call("GET", &uri, &admin.cookie, Value::Null).await;
+            times.push(start.elapsed());
+            assert_eq!(resp.status, StatusCode::OK);
+        }
+        let (p50, p95) = p50_p95(times);
+        let name: String = filter.chars().take(40).collect();
+        println!("read  p50 {p50:6.2}  p95 {p95:6.2} ms  {name}");
+        if p95 >= 200.0 {
+            slow.push(filter);
+        }
+    }
+
+    // The same edit with and without its event. The order alternates, because
+    // the disk is slower for whichever request triggers a checkpoint.
+    for statement in [
+        "CREATE TABLE recording (off INTEGER NOT NULL)",
+        "INSERT INTO recording VALUES (0)",
+        "CREATE TRIGGER no_event BEFORE INSERT ON audit_events
+         WHEN NEW.action = 'sync_pipeline.update' AND (SELECT off FROM recording)
+         BEGIN SELECT RAISE(IGNORE); END",
+    ] {
+        sqlx::query(statement).execute(&app.pool).await.unwrap();
+    }
+    let uri = format!("/api/v1/sync-pipelines/{}", pipelines[0]);
+    let events = "SELECT COUNT(*) FROM audit_events WHERE action = 'sync_pipeline.update'";
+    let before: i64 = sqlx::query_scalar(events)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    let mut edits = [Vec::new(), Vec::new()];
+    for i in 0..1_000_i64 {
+        let off = (i / 2 + i) % 2;
+        sqlx::query("UPDATE recording SET off = ?")
+            .bind(off)
+            .execute(&app.pool)
+            .await
+            .unwrap();
+        let start = std::time::Instant::now();
+        app.call(
+            "PATCH",
+            &uri,
+            &admin.cookie,
+            json!({ "batchSize": 1_000 + i }),
+        )
+        .await
+        .expect(StatusCode::OK);
+        edits[off as usize].push(start.elapsed());
+    }
+    let after: i64 = sqlx::query_scalar(events)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(after - before, 500);
+    let [with, without] = edits;
+
+    // Starting a run against the two statements that it needed before this spec:
+    // the run and its own event, each saved separately.
+    let (mut run_with, mut run_without) = (Vec::new(), Vec::new());
+    for i in 0..500_i64 {
+        let start = std::time::Instant::now();
+        app.call("POST", &format!("{uri}/run"), &admin.cookie, Value::Null)
+            .await
+            .expect(StatusCode::ACCEPTED);
+        run_with.push(start.elapsed());
+        sqlx::query("UPDATE sync_runs SET status = 'success' WHERE status = 'queued'")
+            .execute(&app.pool)
+            .await
+            .unwrap();
+
+        let start = std::time::Instant::now();
+        sqlx::query(
+            "INSERT INTO sync_runs (id, pipeline_id, run_seq, status, triggered_by, created_at)
+             VALUES (?, ?, ?, 'success', ?, '2026-01-01T00:00:00.000Z')",
+        )
+        .bind(format!("bare-{i}"))
+        .bind(&quiet)
+        .bind(1_000_000 + i)
+        .bind(&admin.id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO audit_events
+             VALUES (?, ?, 'sync_pipeline.run', 'sync_pipeline', ?, '{}', '2026-01-01T00:00:00Z')",
+        )
+        .bind(format!("bare-{i}"))
+        .bind(&admin.id)
+        .bind(&quiet)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+        run_without.push(start.elapsed());
+    }
+    for (name, with, without) in [
+        ("update pipeline", p50_p95(with), p50_p95(without)),
+        ("start run", p50_p95(run_with), p50_p95(run_without)),
+    ] {
+        println!(
+            "write p50 {:5.2} -> {:5.2}  p95 {:5.2} -> {:5.2} ms  {name}",
+            without.0, with.0, without.1, with.1
+        );
+        if with.1 - without.1 >= 5.0 {
+            slow.push(name.to_string());
+        }
+    }
+    assert!(slow.is_empty(), "too slow: {slow:?}");
 }

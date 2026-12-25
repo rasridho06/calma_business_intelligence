@@ -522,3 +522,153 @@ test.describe.serial("Calma Spec 01 M1–M2 Browser E2E QA", () => {
     expect(unexpectedConsoleErrors).toEqual([]);
   });
 });
+
+test.describe.serial("Calma Spec 01B process tracking", () => {
+  let server: RunningServer;
+
+  test.beforeAll(async () => {
+    server = await startCalmaServer();
+  });
+
+  test.afterAll(async () => {
+    if (server) {
+      await server.stop();
+    }
+  });
+
+  test("AC-10: activity of a pipeline by keyboard, also after its deletion", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    const api = `${server.baseUrl}/api/v1`;
+    const headers = { Origin: server.baseUrl };
+    const post = async (route: string, data: unknown) => {
+      const res = await page.request.post(`${api}${route}`, { headers, data });
+      expect(res.ok(), await res.text()).toBe(true);
+      return res.json();
+    };
+
+    // An editor has two connectors to a port where nothing listens.
+    const password = "TrackPass!2026";
+    await post("/auth/bootstrap", {
+      bootstrapToken: server.bootstrapToken,
+      name: "Track Admin",
+      email: "track-admin@calma.local",
+      password,
+    });
+    await post("/auth/login", { email: "track-admin@calma.local", password });
+    const email = "track-editor@calma.local";
+    await post("/users", { email, name: "Track Editor", password, role: "editor" });
+    await post("/auth/login", { email, password });
+    for (const [name, type] of [
+      ["shop", "postgres"],
+      ["warehouse", "clickhouse"],
+    ]) {
+      await post("/connectors", {
+        name,
+        type,
+        host: "127.0.0.1",
+        port: 1,
+        database: "appdb",
+        username: "calma",
+        password: "not-used",
+      });
+    }
+
+    // FR-13: the form offers a description and an owner.
+    await page.goto(server.baseUrl);
+    await page.getByRole("button", { name: "Sync Pipelines" }).click();
+    await page.getByLabel("Pipeline name").fill("orders");
+    await page.getByLabel("Source table").fill("orders");
+    await page.getByLabel("Target table").fill("orders");
+    await page.getByLabel("Description").fill("<b>Orders</b> for finance");
+    await page.getByLabel("Owner").selectOption({ label: "Track Admin" });
+    await page.getByRole("button", { name: "Create pipeline" }).click();
+    await expect(page.getByText("Owner: Track Admin")).toBeVisible();
+    // EC-7: text is never read as HTML.
+    await expect(page.getByText("<b>Orders</b> for finance")).toBeVisible();
+
+    const [pipeline] = await (await page.request.get(`${api}/sync-pipelines`)).json();
+    const edit = await page.request.patch(`${api}/sync-pipelines/${pipeline.id}`, {
+      headers,
+      data: { batchSize: 5000 },
+    });
+    expect(edit.ok(), await edit.text()).toBe(true);
+    await page.request.post(`${api}/sync-pipelines/${pipeline.id}/run`, { headers });
+    await expect
+      .poll(
+        async () => {
+          const runs = await page.request.get(`${api}/activity/runs?status=failed`);
+          return (await runs.json()).items.length;
+        },
+        { timeout: 20_000 },
+      )
+      .toBe(1);
+
+    const tabTo = async (target: ReturnType<Page["locator"]>) => {
+      for (let i = 0; i < 80; i++) {
+        if (await target.evaluate((el) => el === document.activeElement)) {
+          return;
+        }
+        await page.keyboard.press("Tab");
+      }
+      throw new Error("the keyboard does not reach this control");
+    };
+
+    // From here on only the keyboard is used.
+    const card = page.locator("section", { hasText: "Sync pipelines (1)" });
+    await tabTo(card.getByRole("button", { name: "Activity" }));
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("heading", { name: "Activity of orders" })).toBeVisible();
+    const activity = page.getByRole("region", { name: "Activity of orders" });
+    const run = activity.getByRole("listitem");
+    await expect(run).toHaveCount(1);
+    await expect(run).toContainText("failed");
+    await expect(run).toContainText("by Track Editor");
+    await tabTo(run.locator("summary"));
+    await page.keyboard.press("Enter");
+    await expect(run.getByRole("heading", { name: "Error" })).toBeVisible();
+    await expect(run.getByText("shop (postgres)")).toBeVisible();
+    await expect(run.getByText("warehouse (clickhouse)")).toBeVisible();
+    await expect(run.getByText("5000", { exact: true })).toBeVisible();
+    await assertNoHorizontalOverflow(page);
+
+    // The filter buttons come before the list, so go backwards.
+    const changesButton = activity.getByRole("button", { name: "Changes" });
+    for (let i = 0; i < 10; i++) {
+      if (await changesButton.evaluate((el) => el === document.activeElement)) {
+        break;
+      }
+      await page.keyboard.press("Shift+Tab");
+    }
+    await page.keyboard.press("Enter");
+    const change = activity.getByRole("listitem").filter({ hasText: "Changed" });
+    await expect(change).toHaveCount(1);
+    await tabTo(change.locator("summary"));
+    await page.keyboard.press("Enter");
+    await expect(change.getByRole("row", { name: "Batch size 10000 5000" })).toBeVisible();
+    await assertNoHorizontalOverflow(page);
+
+    // After the deletion both the changes and the run remain.
+    await tabTo(page.getByRole("button", { name: "Sync Pipelines" }));
+    await page.keyboard.press("Enter");
+    await tabTo(card.getByRole("button", { name: "Delete" }));
+    await page.keyboard.press("Enter");
+    await tabTo(card.getByRole("button", { name: "Confirm delete" }));
+    await page.keyboard.press("Enter");
+    await expect(page.getByText('Deleted sync pipeline "orders".')).toBeVisible();
+    await tabTo(page.getByRole("button", { name: "Activity", exact: true }));
+    await page.keyboard.press("Enter");
+    const all = page.getByRole("region", { name: "Activity" });
+    await expect(all.getByRole("listitem")).toHaveCount(1);
+    await expect(all.getByRole("listitem")).toContainText("ordersDeletedfailed");
+    await tabTo(all.getByRole("button", { name: "Changes" }));
+    await page.keyboard.press("Enter");
+    const ofPipeline = all.getByRole("listitem").filter({ hasText: "Sync pipeline" });
+    await expect(ofPipeline).toHaveCount(3);
+    for (const text of await ofPipeline.locator("summary").allTextContents()) {
+      expect(text).toMatch(/^ordersDeleted/);
+    }
+
+    expect(pageErrors).toEqual([]);
+  });
+});

@@ -6,11 +6,14 @@ import {
   createSyncPipeline,
   deleteSyncPipeline,
   getSyncPipeline,
+  listOwners,
   listSyncPipelines,
   listSyncRuns,
   triggerSyncRun,
 } from "./api";
 import type {
+  ActivityRunDto,
+  ActivityTarget,
   ConnectorDto,
   CreateSyncPipelinePayload,
   CursorType,
@@ -19,17 +22,18 @@ import type {
   SyncPipelineDetailDto,
   SyncPipelineDto,
   SyncRunDto,
-  SyncRunStatus,
+  UserDto,
+  UserRefDto,
 } from "./api";
 import { parseCommaList } from "./CommaListInput";
 
-interface StructuredError {
+export interface StructuredError {
   code: string;
   message: string;
   details?: unknown;
 }
 
-function toStructuredError(error: unknown): StructuredError {
+export function toStructuredError(error: unknown): StructuredError {
   if (error instanceof ApiError) {
     return {
       code: error.code,
@@ -43,7 +47,7 @@ function toStructuredError(error: unknown): StructuredError {
   return { code: "ERROR", message: "an unexpected error occurred" };
 }
 
-function ErrorAlert({ error }: { error: StructuredError }): React.JSX.Element {
+export function ErrorAlert({ error }: { error: StructuredError }): React.JSX.Element {
   return (
     <div
       role="alert"
@@ -67,12 +71,15 @@ function ErrorAlert({ error }: { error: StructuredError }): React.JSX.Element {
   );
 }
 
-function RunStatusBadge({ status }: { status: SyncRunStatus }): React.JSX.Element {
-  const palette: Record<SyncRunStatus, string> = {
+type RunStatus = ActivityRunDto["status"];
+
+export function RunStatusBadge({ status }: { status: RunStatus }): React.JSX.Element {
+  const palette: Record<RunStatus, string> = {
     queued: "bg-slate-100 text-slate-700 ring-slate-300",
     running: "bg-indigo-100 text-indigo-800 ring-indigo-300",
     success: "bg-emerald-100 text-emerald-800 ring-emerald-300",
     failed: "bg-red-100 text-red-800 ring-red-300",
+    cancelled: "bg-slate-100 text-slate-700 ring-slate-300",
     paused_schema_drift: "bg-amber-100 text-amber-800 ring-amber-300",
   };
   return (
@@ -110,9 +117,13 @@ function parseOptionalInt(raw: string, fieldLabel: string): ParsedOptionalInt {
 }
 
 export function SyncPipelinesPanel({
+  user,
   connectors,
+  onShowActivity,
 }: {
+  user: UserDto;
   connectors: ConnectorDto[];
+  onShowActivity: (target: ActivityTarget) => void;
 }): React.JSX.Element {
   const pgConnectors = connectors.filter((c) => c.type === "postgres");
   const chConnectors = connectors.filter((c) => c.type === "clickhouse");
@@ -147,6 +158,9 @@ export function SyncPipelinesPanel({
   const [batchSize, setBatchSize] = useState("10000");
   const [schemaPolicy, setSchemaPolicy] = useState<SchemaPolicy>("auto_add_nullable");
   const [excludeColumns, setExcludeColumns] = useState("");
+  const [description, setDescription] = useState("");
+  const [ownerId, setOwnerId] = useState(user.id);
+  const [owners, setOwners] = useState<UserRefDto[]>([]);
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<StructuredError | null>(null);
 
@@ -197,6 +211,10 @@ export function SyncPipelinesPanel({
   useEffect(() => {
     void refreshPipelines();
   }, [refreshPipelines]);
+
+  useEffect(() => {
+    listOwners().then(setOwners, (cause: unknown) => setCreateError(toStructuredError(cause)));
+  }, []);
 
   const loadPipelineHistory = useCallback(async (pipelineId: string) => {
     setRunsBusyId(pipelineId);
@@ -299,6 +317,8 @@ export function SyncPipelinesPanel({
       cursorLookbackSeconds: lookbackValue,
       cursorSafetyLagSeconds: safetyLagValue,
       excludeColumns: parsedExclude.length > 0 ? parsedExclude : undefined,
+      description,
+      ownerId,
     };
 
     try {
@@ -307,6 +327,8 @@ export function SyncPipelinesPanel({
       setSourceTable("");
       setTargetTable("");
       setExcludeColumns("");
+      setDescription("");
+      setOwnerId(user.id);
       setActionNotice(`Created sync pipeline "${created.name}".`);
       await refreshPipelines();
     } catch (cause) {
@@ -437,6 +459,41 @@ export function SyncPipelinesPanel({
               >
                 <option value="auto_add_nullable">auto_add_nullable</option>
                 <option value="pause_and_warn">pause_and_warn</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+            <div className="flex flex-col gap-1 md:col-span-2">
+              <label htmlFor="sync-description" className="text-xs font-medium text-slate-700">
+                Description
+              </label>
+              <textarea
+                id="sync-description"
+                rows={2}
+                maxLength={2000}
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                placeholder="What this pipeline is for and who uses the result"
+                className={fieldClass}
+              />
+            </div>
+
+            <div className="flex flex-col gap-1">
+              <label htmlFor="sync-owner" className="text-xs font-medium text-slate-700">
+                Owner
+              </label>
+              <select
+                id="sync-owner"
+                value={ownerId}
+                onChange={(e) => setOwnerId(e.target.value)}
+                className={fieldClass}
+              >
+                {(owners.length > 0 ? owners : [user]).map((o) => (
+                  <option key={o.id} value={o.id}>
+                    {o.name}
+                  </option>
+                ))}
               </select>
             </div>
           </div>
@@ -752,7 +809,20 @@ export function SyncPipelinesPanel({
                         {connectorLabel(p.targetConnectorId)}.{p.targetDatabase}.{p.targetTable}
                       </div>
 
+                      {p.description !== "" && (
+                        <p className="whitespace-pre-wrap break-words text-xs text-slate-700">
+                          {p.description}
+                        </p>
+                      )}
+
                       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500">
+                        <span>
+                          Owner:{" "}
+                          <span className="text-slate-700">
+                            {p.owner.name}
+                            {p.owner.disabled && " (Disabled)"}
+                          </span>
+                        </span>
                         <span>
                           PK: <span className="font-mono text-slate-700">{p.primaryKey.join(", ")}</span>
                         </span>
@@ -796,6 +866,13 @@ export function SyncPipelinesPanel({
                         className="rounded-md border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
                       >
                         {isExpanded ? "Hide history" : "Run history"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onShowActivity({ id: p.id, name: p.name })}
+                        className="rounded-md border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        Activity
                       </button>
                       {confirmDeleteId === p.id ? (
                         <>

@@ -156,6 +156,13 @@ export type SyncRunStatus =
   | "failed"
   | "paused_schema_drift";
 
+/** A user as an owner or in the history (`Spec 01B`). */
+export interface UserRefDto {
+  id: string;
+  name: string;
+  disabled: boolean;
+}
+
 /** Public representation of a sync pipeline (`SyncPipelineDto` in `sync_pipelines.rs`). */
 export interface SyncPipelineDto {
   id: string;
@@ -176,6 +183,8 @@ export interface SyncPipelineDto {
   cursorLookbackSeconds: number;
   cursorSafetyLagSeconds: number;
   excludeColumns: string[];
+  description: string;
+  owner: UserRefDto;
   deletesPropagated: boolean;
   createdBy: string;
   createdAt: string;
@@ -215,6 +224,8 @@ export interface CreateSyncPipelinePayload {
   cursorLookbackSeconds?: number | undefined;
   cursorSafetyLagSeconds?: number | undefined;
   excludeColumns?: string[] | undefined;
+  description?: string | undefined;
+  ownerId?: string | undefined;
 }
 
 /** Public representation of a sync run (`SyncRunDto` in `sync_pipelines.rs`). */
@@ -534,6 +545,106 @@ export function listSyncRuns(id: string, limit?: number): Promise<SyncRunDto[]> 
     limit !== undefined ? `?limit=${encodeURIComponent(String(limit))}` : "";
   return request<SyncRunDto[]>(
     `/sync-pipelines/${encodeURIComponent(id)}/runs${qs}`,
+    { method: "GET" },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Spec 01B: change and run history
+// ---------------------------------------------------------------------------
+
+export type ActivityTargetType = "sync_pipeline" | "dbt_project" | "connector";
+
+/** The object whose activity is shown. */
+export interface ActivityTarget {
+  id: string;
+  name: string;
+}
+
+export interface ActivityPageDto<T> {
+  items: T[];
+  nextCursor: string | null;
+}
+
+export interface ActivityChangeDto {
+  id: string;
+  at: string;
+  user: UserRefDto | null;
+  action: string;
+  target: { type: ActivityTargetType; id: string; name: string; deleted: boolean };
+  /** Empty for events that were recorded before Spec 01B. */
+  changes: { field: string; before: unknown; after: unknown }[];
+  definition: Record<string, unknown> | null;
+  passwordChanged: boolean;
+}
+
+interface ConnectorSnapshotDto {
+  connectorId: string;
+  connectorName: string;
+  connectorType: string;
+}
+
+export interface RunDefinitionDto {
+  source: ConnectorSnapshotDto | null;
+  target: ConnectorSnapshotDto;
+  settings: Record<string, unknown>;
+}
+
+export interface ActivityRunDto {
+  id: string;
+  kind: "sync" | "dbt";
+  process: { id: string; name: string; deleted: boolean };
+  runSeq: number;
+  status: SyncRunStatus | "cancelled";
+  startedBy: UserRefDto;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  error: string | null;
+  /** `null` for runs from before Spec 01B. */
+  definition: RunDefinitionDto | null;
+  sync: {
+    rowsRead: number;
+    rowsWritten: number;
+    bytesWritten: number;
+    cursorBefore: string | null;
+    cursorAfter: string | null;
+    addedColumns: { name: string; type: string }[];
+  } | null;
+  dbt: {
+    command: string;
+    modelsSucceeded: number;
+    modelsFailed: number;
+    testsPassed: number;
+    testsFailed: number;
+  } | null;
+}
+
+/** `GET /api/v1/owners` → the users who may own a process. */
+export function listOwners(): Promise<UserRefDto[]> {
+  return request<UserRefDto[]>("/owners", { method: "GET" });
+}
+
+/** `GET /api/v1/activity/runs` → runs, newest first. An empty filter matches all. */
+export function listRuns(filter: {
+  processId: string;
+  status: string;
+  cursor: string;
+}): Promise<ActivityPageDto<ActivityRunDto>> {
+  return request<ActivityPageDto<ActivityRunDto>>(
+    `/activity/runs?${new URLSearchParams(filter).toString()}`,
+    { method: "GET" },
+  );
+}
+
+/** `GET /api/v1/activity/changes` → changes, newest first. An empty filter matches all. */
+export function listChanges(filter: {
+  targetId: string;
+  targetType: string;
+  cursor: string;
+}): Promise<ActivityPageDto<ActivityChangeDto>> {
+  return request<ActivityPageDto<ActivityChangeDto>>(
+    `/activity/changes?${new URLSearchParams(filter).toString()}`,
     { method: "GET" },
   );
 }

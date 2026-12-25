@@ -169,7 +169,15 @@ impl ActivityRepo for SqliteStore {
         };
         query.push(" AND (FALSE");
         for kind in kinds {
-            query.push(" OR (target_type = ").push_bind(*kind);
+            // A type alone matches too many rows to use its index: the unary plus
+            // keeps SQLite on the index of `created_at`, which needs no sorting.
+            query
+                .push(if filter.target_id.is_some() {
+                    " OR (target_type = "
+                } else {
+                    " OR (+target_type = "
+                })
+                .push_bind(*kind);
             if let Some(id) = &filter.target_id {
                 query
                     .push(if *kind == "data_source_table" {
