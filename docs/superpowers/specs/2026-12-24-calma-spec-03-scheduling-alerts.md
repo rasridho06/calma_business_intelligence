@@ -254,8 +254,8 @@ interface ScheduleInput {
     select?: string;
     exclude?: string;
   } | null;
-  alertsEnabled?: boolean; // default true
-  lateAfterMinutes?: number | null; // 1–1440
+  alertsEnabled?: boolean; // default true; from M2
+  lateAfterMinutes?: number | null; // 1–1440; from M2
   paused?: boolean; // default false
   ownerId?: string; // default: the creator
 }
@@ -277,7 +277,7 @@ interface ScheduleFireDto {
   startedBy: UserRef;
   status: "open" | "success" | "failed" | "cancelled" | "missed" | "skipped_overlap";
   errorCode: "RUN_FAILED" | "TARGET_BUSY" | null;
-  runs: { kind: "sync" | "dbt"; runId: string; targetId: string; attempt: number; status: string; errorSummary: string | null }[];
+  runs: { kind: "sync" | "dbt"; runId: string; targetId: string; targetName: string; attempt: number; status: string; errorSummary: string | null }[];
   createdAt: string;
   finishedAt: string | null;
 }
@@ -347,7 +347,7 @@ Times are RFC 3339 UTC text, as in the existing tables.
 | `alerts_enabled` | INTEGER | Not null, default 1 |
 | `late_after_minutes` | INTEGER | Null, 1–1440 |
 | `paused` | INTEGER | Not null, default 0 |
-| `next_fire_at` | TEXT | Null while paused; indexed |
+| `next_fire_at` | TEXT | Null while paused; not indexed, because each loop reads every schedule (`EC-2`) |
 | `owner_id` | TEXT | Not null, references `users` |
 | `created_at`, `updated_at` | TEXT | Not null |
 
@@ -380,7 +380,7 @@ Times are RFC 3339 UTC text, as in the existing tables.
 | `sync_runs`, `dbt_runs` | `schedule_attempt` INTEGER | Null; unique with `schedule_fire_id` and the pipeline or project |
 | `sync_runs` | `error_class` TEXT | Null; `transient`, `authentication`, `validation`, `schema_drift`, `upstream`, `store`, or `worker_lost` |
 
-`transient` covers failed and lost connections, timeouts, the PostgreSQL codes `57P01`, `57P02`, `57P03`, `53300`, and class `08`, and from ClickHouse HTTP `502`, `503`, `504`, and `TOO_MANY_SIMULTANEOUS_QUERIES`. A sync may repeat all of these safely, because the cursor advances only on success and a full snapshot is swapped in at the end. `dbt_runs` needs no such column: `WORKER_LOST` and `SERVER_SHUTDOWN` are already stored as exact values of `error_summary`.
+`transient` covers failed and lost connections, host names that cannot be resolved, timeouts, the PostgreSQL codes `57P01`, `57P02`, `57P03`, `53300`, and class `08`, and from ClickHouse HTTP `502`, `503`, `504`, and `TOO_MANY_SIMULTANEOUS_QUERIES`. A sync may repeat all of these safely, because the cursor advances only on success and a full snapshot is swapped in at the end. `dbt_runs` needs no such column: `WORKER_LOST` and `SERVER_SHUTDOWN` are already stored as exact values of `error_summary`.
 
 ### `alert_destinations`
 

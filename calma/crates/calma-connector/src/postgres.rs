@@ -183,6 +183,12 @@ pub fn map_pg_error(err: sqlx::Error, secret: &str) -> EngineError {
         if code == "28P01" || code == "28000" {
             return EngineError::Authentication(sanitized);
         }
+        // The server is restarting or has no free connection: the same request
+        // can succeed later (`Spec 03 FR-11`).
+        if matches!(code.as_str(), "57P01" | "57P02" | "57P03" | "53300") || code.starts_with("08")
+        {
+            return EngineError::Connection(sanitized);
+        }
         return EngineError::Upstream(sanitized);
     }
 

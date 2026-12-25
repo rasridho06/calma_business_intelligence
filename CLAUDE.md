@@ -31,13 +31,14 @@ cd web && npx playwright test -g "AC-10"                                # specs 
 
 ## Architecture
 
-Crates depend downward: `calma-cli` → `calma-api` → {`calma-sync`, `calma-dbt`, `calma-bi`, `calma-auth`} → `calma-connector` → `calma-store` → `calma-core`. (`calma-dbt` also uses `calma-bi`; `calma-auth` skips `calma-connector`.)
+Crates depend downward: `calma-cli` → `calma-api` → {`calma-sync`, `calma-dbt`, `calma-scheduler`, `calma-bi`, `calma-auth`} → `calma-connector` → `calma-store` → `calma-core`. (`calma-dbt` also uses `calma-bi`; `calma-auth` and `calma-scheduler` skip `calma-connector`.)
 
 - **Metadata store.** Everything lives in one SQLite file. `calma-store/src/traits.rs` defines one repository trait per domain, and `sqlite.rs` implements all of them. Migrations are embedded with `sqlx::migrate!`: add a new numbered file, and leave existing ones untouched because applied checksums are verified.
 - **BI assets are only written through commits.** Datasets, metrics, charts, and dashboards have no CRUD write endpoints; every change goes through `POST /api/v1/commits` or a rollback. `routes/vcs.rs` validates the whole candidate tree under `lock_workspace_write()`, then `append_workspace_commit` stores content-addressed blobs and refreshes the HEAD tables. Any new write that could break an asset reference must hold the same lock.
 - **HEAD versus published.** Editors read HEAD. Viewers read only the commit pinned by `dashboards.published_commit_id`. Anything that answers "what is affected?" must consider both.
 - **Query plane.** User SQL passes `calma-connector/src/sqlguard.rs`, a fail-closed AST guard that also enforces each table's `is_queryable`, before it reaches a `ConnectorEngine`. Charts are compiled in `calma-bi/src/compiler.rs` and guarded again. Bind runtime values as engine parameters.
 - **Workers.** `SyncWorker` and `DbtWorker` each poll their own SQLite queue (`sync_runs`, `dbt_runs`) with claim, heartbeat, and stale-run reaping. The two implementations are parallel copies, so a lease fix in one usually belongs in the other. Each worker runs one job at a time.
+- **Scheduler.** `calma-scheduler` calculates when a schedule is due and only adds runs to the two queues. What happens next (order, retries, waiting) is decided by `advance_fire` in `calma-store/src/schedule.rs`, one transaction per step, so several processes can share one database. Retries depend on `sync_runs.error_class`: a new sync error needs the right `SyncError` variant. Tests pass the time to `tick(now)`.
 - **SPA.** There is no router or state library: `App.tsx` switches tabs, and `api.ts` is the only HTTP client and holds the DTO types. BI Studio edits a local draft with undo/redo (`undoRedo.ts`) and sends the difference from HEAD as one commit.
 
 ## Conventions

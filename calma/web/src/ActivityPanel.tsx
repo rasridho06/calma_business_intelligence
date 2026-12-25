@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { listChanges, listRuns } from "./api";
+import { listChanges, listFires, listRuns } from "./api";
 import type {
   ActivityChangeDto,
   ActivityRunDto,
   ActivityTarget,
   ActivityTargetType,
   RunDefinitionDto,
+  ScheduleFireDto,
 } from "./api";
 import { ErrorAlert, RunStatusBadge, toStructuredError } from "./SyncPipelinesPanel";
 import type { StructuredError } from "./SyncPipelinesPanel";
@@ -14,6 +15,7 @@ import type { StructuredError } from "./SyncPipelinesPanel";
 const TARGET_LABELS: Record<ActivityTargetType, string> = {
   sync_pipeline: "Sync pipeline",
   dbt_project: "dbt project",
+  schedule: "Schedule",
   connector: "Connector",
 };
 
@@ -112,7 +114,17 @@ const summaryClass =
   "flex cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 rounded-md px-3 py-2 text-sm text-slate-700 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-indigo-600";
 const headingClass = "text-xs font-semibold uppercase tracking-wide text-slate-600";
 
-function RunItem({ run }: { run: ActivityRunDto }): React.JSX.Element {
+const linkClass =
+  "text-indigo-700 underline underline-offset-2 hover:text-indigo-900 focus-visible:outline-2 focus-visible:outline-indigo-600";
+
+function RunItem({
+  run,
+  onTarget,
+}: {
+  run: ActivityRunDto;
+  onTarget: (target: ActivityTarget) => void;
+}): React.JSX.Element {
+  const { schedule } = run;
   return (
     <details className="rounded-md border border-slate-200">
       <summary className={summaryClass}>
@@ -131,8 +143,24 @@ function RunItem({ run }: { run: ActivityRunDto }): React.JSX.Element {
           </span>
         )}
         <span>by {run.startedBy.name}</span>
+        {schedule !== null && <span>Schedule {schedule.name}</span>}
       </summary>
       <div className="flex flex-col gap-3 border-t border-slate-200 px-3 py-3">
+        {schedule !== null && (
+          <p className="text-xs text-slate-700">
+            Started by schedule{" "}
+            <button
+              type="button"
+              onClick={() =>
+                onTarget({ id: schedule.id, name: schedule.name, kind: "schedule" })
+              }
+              className={linkClass}
+            >
+              {schedule.name}
+            </button>
+            {schedule.deleted && " (deleted)"}, attempt {schedule.attempt}
+          </p>
+        )}
         {run.error !== null && (
           <div>
             <h3 className={headingClass}>Error</h3>
@@ -163,6 +191,71 @@ function RunItem({ run }: { run: ActivityRunDto }): React.JSX.Element {
           <h3 className={headingClass}>Definition used</h3>
           <Definition definition={run.definition} />
         </div>
+      </div>
+    </details>
+  );
+}
+
+const FIRE_ERRORS: Record<NonNullable<ScheduleFireDto["errorCode"]>, string> = {
+  RUN_FAILED: "A run failed.",
+  TARGET_BUSY: "Another run kept a pipeline or project busy for 24 hours.",
+};
+
+function FireItem({
+  fire,
+  onTarget,
+}: {
+  fire: ScheduleFireDto;
+  onTarget: (target: ActivityTarget) => void;
+}): React.JSX.Element {
+  return (
+    <details className="rounded-md border border-slate-200">
+      <summary className={summaryClass}>
+        <span className="font-semibold text-slate-900">{fire.schedule.name}</span>
+        {fire.schedule.deleted && <DeletedBadge />}
+        <RunStatusBadge status={fire.status} />
+        <span>
+          {fire.trigger === "cron" ? "Due" : "Started by hand"} {formatTime(fire.scheduledFor)}
+        </span>
+        <span>
+          {fire.runs.length} {fire.runs.length === 1 ? "run" : "runs"}
+        </span>
+        <span>by {fire.startedBy.name}</span>
+      </summary>
+      <div className="flex flex-col gap-3 border-t border-slate-200 px-3 py-3 text-xs">
+        {fire.errorCode !== null && (
+          <p className="text-red-700">{FIRE_ERRORS[fire.errorCode]}</p>
+        )}
+        {fire.runs.length === 0 ? (
+          <p className="text-slate-500">No run was started.</p>
+        ) : (
+          <ul aria-label="Runs of this schedule run" className="flex flex-col gap-2">
+            {fire.runs.map((run) => (
+              <li key={run.runId} className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onTarget({
+                      id: run.targetId,
+                      name: run.targetName,
+                      kind: "process",
+                      during: fire,
+                    })
+                  }
+                  className={linkClass}
+                >
+                  {run.kind === "sync" ? "Sync" : "dbt"} {run.targetName}, attempt {run.attempt}
+                </button>
+                <RunStatusBadge status={run.status} />
+                {run.errorSummary !== null && (
+                  <span className="w-full whitespace-pre-wrap break-words font-mono text-red-700">
+                    {run.errorSummary}
+                  </span>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
       </div>
     </details>
   );
@@ -222,20 +315,34 @@ function ChangeItem({ change }: { change: ActivityChangeDto }): React.JSX.Elemen
   );
 }
 
-type View = "runs" | "changes";
+const VIEW_LABELS = { runs: "Runs", fires: "Schedule runs", changes: "Changes" };
+type View = keyof typeof VIEW_LABELS;
+
+const STATUSES: Record<Exclude<View, "changes">, string[]> = {
+  runs: ["queued", "running", "success", "failed", "cancelled", "paused_schema_drift"],
+  fires: ["open", "success", "failed", "cancelled", "missed", "skipped_overlap"],
+};
+
+function viewsOf(target: ActivityTarget | null): View[] {
+  if (target === null) return ["runs", "fires", "changes"];
+  return target.kind === "schedule" ? ["fires", "changes"] : ["runs", "changes"];
+}
 
 /** Everything that ran and everything that was changed (`Spec 01B FR-12`). */
 export function ActivityPanel({
   target,
-  onClearTarget,
+  onTarget,
 }: {
   target: ActivityTarget | null;
-  onClearTarget: () => void;
+  onTarget: (target: ActivityTarget | null) => void;
 }): React.JSX.Element {
-  const [view, setView] = useState<View>("runs");
+  const [chosenView, setChosenView] = useState<View>("runs");
+  const views = viewsOf(target);
+  const view = views.includes(chosenView) ? chosenView : views[0];
   const [status, setStatus] = useState("");
   const [targetType, setTargetType] = useState("");
   const [runs, setRuns] = useState<ActivityRunDto[]>([]);
+  const [fires, setFires] = useState<ScheduleFireDto[]>([]);
   const [changes, setChanges] = useState<ActivityChangeDto[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -243,7 +350,14 @@ export function ActivityPanel({
   // Only the newest request may fill the list.
   const latest = useRef(0);
 
+  const show = (next: ActivityTarget | null) => {
+    setStatus("");
+    onTarget(next);
+  };
+
   const targetId = target?.id ?? "";
+  const from = target?.during?.createdAt ?? "";
+  const to = target?.during?.finishedAt ?? "";
   const load = useCallback(
     async (cursor: string) => {
       const request = ++latest.current;
@@ -252,9 +366,14 @@ export function ActivityPanel({
       const append = <T,>(items: T[]) => (old: T[]) => (cursor === "" ? items : [...old, ...items]);
       try {
         if (view === "runs") {
-          const page = await listRuns({ processId: targetId, status, cursor });
+          const page = await listRuns({ processId: targetId, status, from, to, cursor });
           if (request !== latest.current) return;
           setRuns(append(page.items));
+          setNextCursor(page.nextCursor);
+        } else if (view === "fires") {
+          const page = await listFires({ scheduleId: targetId, status, cursor });
+          if (request !== latest.current) return;
+          setFires(append(page.items));
           setNextCursor(page.nextCursor);
         } else {
           const page = await listChanges({ targetId, targetType, cursor });
@@ -268,11 +387,12 @@ export function ActivityPanel({
         if (request === latest.current) setLoading(false);
       }
     },
-    [view, targetId, status, targetType],
+    [view, targetId, from, to, status, targetType],
   );
 
   useEffect(() => {
     setRuns([]);
+    setFires([]);
     setChanges([]);
     setNextCursor(null);
     void load("");
@@ -281,7 +401,7 @@ export function ActivityPanel({
     };
   }, [load]);
 
-  const count = view === "runs" ? runs.length : changes.length;
+  const count = { runs, fires, changes }[view].length;
   const selectClass =
     "rounded-md border border-slate-300 bg-white px-2 py-1.5 text-sm text-slate-900 shadow-sm";
   const buttonClass =
@@ -295,29 +415,35 @@ export function ActivityPanel({
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <h2 id="activity-heading" className="text-base font-semibold text-slate-900">
           {target === null ? "Activity" : `Activity of ${target.name}`}
+          {target?.during !== undefined &&
+            view === "runs" &&
+            ` while schedule ${target.during.schedule.name} ran`}
         </h2>
         <div className="flex flex-wrap items-center gap-2">
           {target !== null && (
-            <button type="button" onClick={onClearTarget} className={buttonClass}>
+            <button type="button" onClick={() => show(null)} className={buttonClass}>
               Show all activity
             </button>
           )}
-          {(["runs", "changes"] as const).map((v) => (
+          {views.map((v) => (
             <button
               key={v}
               type="button"
               aria-pressed={view === v}
-              onClick={() => setView(v)}
+              onClick={() => {
+                setStatus("");
+                setChosenView(v);
+              }}
               className={
                 view === v
                   ? "rounded-md bg-indigo-600 px-3 py-1.5 text-sm font-medium text-white"
                   : buttonClass
               }
             >
-              {v === "runs" ? "Runs" : "Changes"}
+              {VIEW_LABELS[v]}
             </button>
           ))}
-          {view === "runs" ? (
+          {view !== "changes" ? (
             <select
               aria-label="Run status"
               value={status}
@@ -325,12 +451,11 @@ export function ActivityPanel({
               className={selectClass}
             >
               <option value="">All statuses</option>
-              <option value="queued">queued</option>
-              <option value="running">running</option>
-              <option value="success">success</option>
-              <option value="failed">failed</option>
-              <option value="cancelled">cancelled</option>
-              <option value="paused_schema_drift">paused_schema_drift</option>
+              {STATUSES[view].map((value) => (
+                <option key={value} value={value}>
+                  {value}
+                </option>
+              ))}
             </select>
           ) : (
             target === null && (
@@ -371,23 +496,28 @@ export function ActivityPanel({
         {loading
           ? "Loading…"
           : error === null && count === 0
-            ? view === "runs"
-              ? "No runs found."
-              : "No changes found."
+            ? `No ${VIEW_LABELS[view].toLowerCase()} found.`
             : `${count} shown`}
       </p>
       <ul className="flex flex-col gap-2">
-        {view === "runs"
-          ? runs.map((run) => (
-              <li key={run.id}>
-                <RunItem run={run} />
-              </li>
-            ))
-          : changes.map((change) => (
-              <li key={change.id}>
-                <ChangeItem change={change} />
-              </li>
-            ))}
+        {view === "runs" &&
+          runs.map((run) => (
+            <li key={run.id}>
+              <RunItem run={run} onTarget={show} />
+            </li>
+          ))}
+        {view === "fires" &&
+          fires.map((fire) => (
+            <li key={fire.id}>
+              <FireItem fire={fire} onTarget={show} />
+            </li>
+          ))}
+        {view === "changes" &&
+          changes.map((change) => (
+            <li key={change.id}>
+              <ChangeItem change={change} />
+            </li>
+          ))}
       </ul>
       {nextCursor !== null && (
         <button

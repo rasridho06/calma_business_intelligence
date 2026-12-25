@@ -102,7 +102,7 @@ fn map_engine_error(err: EngineError) -> SyncError {
         EngineError::Authentication(msg) => SyncError::Authentication(msg),
         EngineError::NotReadOnly(msg) => SyncError::Validation(msg),
         EngineError::TableNotQueryable(msg) => SyncError::Validation(msg),
-        EngineError::Timeout => SyncError::Upstream("ClickHouse request timed out".to_string()),
+        EngineError::Timeout => SyncError::Connection("ClickHouse request timed out".to_string()),
         EngineError::ByteLimitExceeded => {
             SyncError::Upstream("ClickHouse response exceeded byte limit".to_string())
         }
@@ -117,13 +117,13 @@ fn build_auth_headers(username: Option<&str>, secret: &str) -> Result<HeaderMap,
     let mut headers = HeaderMap::new();
     if let Some(user) = username.filter(|u| !u.is_empty()) {
         let value = HeaderValue::from_str(user).map_err(|_| {
-            SyncError::Connection("invalid characters in ClickHouse username".to_string())
+            SyncError::Validation("invalid characters in ClickHouse username".to_string())
         })?;
         headers.insert("X-ClickHouse-User", value);
     }
     if !secret.is_empty() {
         let value = HeaderValue::from_str(secret).map_err(|_| {
-            SyncError::Connection("invalid characters in ClickHouse password".to_string())
+            SyncError::Validation("invalid characters in ClickHouse password".to_string())
         })?;
         headers.insert("X-ClickHouse-Key", value);
     }

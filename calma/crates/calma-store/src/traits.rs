@@ -11,9 +11,9 @@ use crate::models::{
     AssetBlobRecord, AssetChangeHistoryRow, AssetKind, AuditEvent, ChangeFilter, ChangeRow,
     ConnectorRecord, ContractCheckRunRecord, ContractTargetType, DbtNodeColumnRecord,
     DbtNodeRecord, DbtProjectRecord, DbtProjectSummary, DbtRunCompletion, DbtRunNodeResultRecord,
-    DbtRunRecord, DiscoveredTable, MaterializedAssetRow, NewDbtRun, NewWorkspaceCommit,
-    PublishedDashboardSummary, RunFilter, RunRow, Session, SyncPipeline, SyncRun,
-    SyncRunCompletion, TreeEntry, User, WorkspaceCommitRecord,
+    DbtRunRecord, DiscoveredTable, FireFilter, FireRow, MaterializedAssetRow, NewDbtRun,
+    NewWorkspaceCommit, PublishedDashboardSummary, RunFilter, RunRow, Schedule, Session,
+    SyncPipeline, SyncRun, SyncRunCompletion, TreeEntry, User, WorkspaceCommitRecord,
 };
 
 /// CRUD access to the `users` table.
@@ -80,6 +80,9 @@ pub trait ActivityRepo {
 
     /// Lists runs of all processes, newest first, including deleted ones.
     async fn list_runs(&self, filter: &RunFilter) -> Result<Vec<RunRow>, ApiError>;
+
+    /// Lists fires of all schedules, newest first, including deleted ones.
+    async fn list_fires(&self, filter: &FireFilter) -> Result<Vec<FireRow>, ApiError>;
 }
 
 /// CRUD access to the `connectors` table.
@@ -376,7 +379,9 @@ pub trait DbtRepo {
     ) -> Result<bool, ApiError>;
 
     /// Stores what an uploaded bundle contains. `details` is an object with
-    /// further facts for the audit event. Returns `false` when no such project
+    /// further facts for the audit event. `replace_files` moves the unpacked
+    /// files into place while no run can be added, so a run sees either the old
+    /// or the new files (`Spec 03 FR-12`). Returns `false` when no such project
     /// exists.
     async fn record_dbt_bundle_upload(
         &self,
@@ -385,6 +390,7 @@ pub trait DbtRepo {
         dbt_project_name: &str,
         details: serde_json::Value,
         actor_id: &str,
+        replace_files: Box<dyn FnOnce() -> Result<(), ApiError> + Send>,
     ) -> Result<bool, ApiError>;
 
     /// Hides a project, removes its node catalog, and keeps its runs
@@ -471,6 +477,67 @@ pub trait DbtRepo {
         stale_before: &str,
         now: &str,
     ) -> Result<Vec<String>, ApiError>;
+}
+
+/// Access to `schedules` and `schedule_fires` (`Spec 03 M1`).
+///
+/// Every change of a schedule also writes its audit event, as for the other
+/// tracked objects. All times are RFC 3339 UTC with milliseconds.
+#[async_trait]
+pub trait ScheduleRepo {
+    /// Fails with `ErrorCode::Conflict` when a target does not exist.
+    async fn create_schedule(&self, schedule: &Schedule, actor_id: &str) -> Result<(), ApiError>;
+
+    async fn get_schedule(&self, id: &str) -> Result<Option<Schedule>, ApiError>;
+
+    async fn list_schedules(&self) -> Result<Vec<Schedule>, ApiError>;
+
+    /// Saves a schedule. The stored `next_fire_at` is kept unless the timing or
+    /// `paused` changes (`FR-7`). Returns `false` when no such schedule exists.
+    async fn update_schedule(&self, schedule: &Schedule, actor_id: &str) -> Result<bool, ApiError>;
+
+    /// Hides a schedule and keeps its fires. Fails with `ErrorCode::Conflict`
+    /// while a fire is open (`EC-6`).
+    async fn delete_schedule(&self, id: &str, actor_id: &str) -> Result<bool, ApiError>;
+
+    /// Starts a fire by hand (`FR-7`). Returns `None` when no such schedule
+    /// exists and fails with `ErrorCode::Conflict` while a fire is open.
+    async fn start_manual_fire(
+        &self,
+        id: &str,
+        actor_id: &str,
+        now: &str,
+    ) -> Result<Option<FireRow>, ApiError>;
+
+    /// Records the fire for `scheduled_for` and moves the schedule on to
+    /// `next_fire_at` (`FR-5`, `FR-6`). `schedule` is the row the decision was
+    /// based on: nothing happens when it changed since. `missed` records a time
+    /// that is too old to run. Returns the fire if it is open.
+    async fn record_due_fire(
+        &self,
+        schedule: &Schedule,
+        scheduled_for: &str,
+        missed: bool,
+        next_fire_at: Option<&str>,
+        now: &str,
+    ) -> Result<Option<String>, ApiError>;
+
+    /// Corrects a time that is too late after a clock change (`EC-2`), unless
+    /// the schedule changed since it was read.
+    async fn correct_next_fire(
+        &self,
+        schedule: &Schedule,
+        next_fire_at: &str,
+    ) -> Result<(), ApiError>;
+
+    async fn list_open_fires(&self) -> Result<Vec<String>, ApiError>;
+
+    /// Starts the runs of an open fire that are due and finishes the fire when
+    /// nothing is left to do (`FR-9`–`FR-12`).
+    async fn advance_fire(&self, fire_id: &str, now: &str) -> Result<(), ApiError>;
+
+    /// The newest fire of every schedule that is not deleted.
+    async fn latest_fires(&self) -> Result<Vec<FireRow>, ApiError>;
 }
 
 /// Access to `contract_check_runs` (`Spec 02 FR-13`).

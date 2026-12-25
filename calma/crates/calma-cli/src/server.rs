@@ -14,6 +14,7 @@ use calma_api::{build_api_router, hash_bootstrap_token, AppState};
 use calma_auth::{hash_password, normalize_email, LoginRateLimiter};
 use calma_core::{AppConfig, SecretCipher};
 use calma_dbt::{DbtWorker, DbtWorkerConfig};
+use calma_scheduler::Scheduler;
 use calma_store::{SqliteStore, User, UserRepo, UserRole};
 use calma_sync::{SyncWorker, WorkerConfig};
 use rand::{rngs::OsRng, RngCore};
@@ -101,6 +102,8 @@ type WorkerTask = (
 fn spawn_workers(config: &AppConfig, store: &SqliteStore) -> WorkerTask {
     let (worker_tx, sync_rx) = tokio::sync::watch::channel(false);
     let dbt_rx = worker_tx.subscribe();
+    let scheduler_rx = worker_tx.subscribe();
+    let scheduler = Scheduler::new(Arc::new(store.clone()));
     let cipher = Arc::new(SecretCipher::from_key_bytes(config.master_key));
     let sync_worker = SyncWorker::new(
         Arc::new(store.clone()),
@@ -127,7 +130,11 @@ fn spawn_workers(config: &AppConfig, store: &SqliteStore) -> WorkerTask {
                 .await
                 .map_err(|e| format!("the dbt worker failed: {e}"))
         };
-        tokio::try_join!(sync_fut, dbt_fut)?;
+        let scheduler_fut = async {
+            scheduler.run(scheduler_rx).await;
+            Ok(())
+        };
+        tokio::try_join!(sync_fut, dbt_fut, scheduler_fut)?;
         Ok(())
     });
     (worker_tx, handle)
@@ -177,8 +184,8 @@ pub async fn serve(role: Role, port: Option<u16>, shutdown: ShutdownSignal) -> R
 
     match role {
         Role::Worker => {
-            // The worker role initializes the metadata store and runs the sync
-            // and dbt worker loops without binding an HTTP port (`FR-1`, `FR-19`, `Spec 02 FR-9`).
+            // The worker role initializes the metadata store and runs the sync,
+            // dbt, and scheduler loops without binding an HTTP port (`FR-1`, `FR-19`, `Spec 02 FR-9`).
             let (worker_tx, mut worker_handle) = spawn_workers(&config, &store);
 
             tracing::info!(

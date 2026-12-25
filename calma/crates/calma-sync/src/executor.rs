@@ -5,8 +5,8 @@ use std::sync::Arc;
 use calma_connector::{decrypt_secret, sanitize_error_with_secret};
 use calma_core::{HostAllowlist, SecretCipher, SecretString};
 use calma_store::{
-    ConnectorRecord, ConnectorRepo, SyncMode, SyncPipeline, SyncRepo, SyncRun, SyncRunCompletion,
-    SyncRunStatus,
+    ConnectorRecord, ConnectorRepo, SyncErrorClass, SyncMode, SyncPipeline, SyncRepo, SyncRun,
+    SyncRunCompletion, SyncRunStatus,
 };
 use chrono::{SecondsFormat, Utc};
 use futures_util::TryStreamExt;
@@ -130,6 +130,8 @@ where
                     rows_skipped_null_cursor: progress.rows_skipped_null_cursor,
                     cursor_after: outcome.cursor_after,
                     error_summary: outcome.error_summary,
+                    error_class: (outcome.status == SyncRunStatus::PausedSchemaDrift)
+                        .then_some(SyncErrorClass::SchemaDrift),
                     target_schema_snapshot_json: outcome.target_schema_snapshot_json,
                     finished_at: now_rfc3339_millis(),
                 };
@@ -147,6 +149,7 @@ where
                     rows_skipped_null_cursor: progress.rows_skipped_null_cursor,
                     cursor_after: None,
                     error_summary: Some(sanitized.clone()),
+                    error_class: Some(err.class()),
                     target_schema_snapshot_json: None,
                     finished_at: now_rfc3339_millis(),
                 };
@@ -891,6 +894,7 @@ mod tests {
             rows_skipped_null_cursor: 0,
             cursor_after: None,
             error_summary: None,
+            error_class: None,
             target_schema_snapshot_json: None,
             finished_at: now_rfc3339_millis(),
         };

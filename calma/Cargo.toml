@@ -10,6 +10,7 @@ members = [
   "crates/calma-sync",
   "crates/calma-bi",
   "crates/calma-dbt",
+  "crates/calma-scheduler",
 ]
 
 [workspace.package]
@@ -26,6 +27,7 @@ calma-connector = { path = "crates/calma-connector" }
 calma-sync = { path = "crates/calma-sync" }
 calma-bi = { path = "crates/calma-bi" }
 calma-dbt = { path = "crates/calma-dbt" }
+calma-scheduler = { path = "crates/calma-scheduler" }
 
 axum = { version = "0.8", features = ["multipart"] }
 tokio = { version = "1", features = ["full"] }
@@ -71,6 +73,10 @@ tar = "0.4"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 serde_norway = "0.9"
 libc = "0.2"
+
+# Spec 03 — cron times with an embedded time-zone database (NFR-7).
+croner = { version = "=5.1.2", default-features = false, features = ["std", "jiff"] }
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 
 # No DWARF debuginfo (DataFusion / Arrow are huge) so local `target/` stays
 # compact and linking uses far less RAM. For backtrace line numbers, run with

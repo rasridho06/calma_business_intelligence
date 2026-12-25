@@ -269,11 +269,17 @@ pub fn map_http_error(status: reqwest::StatusCode, raw_body: &str, secret: &str)
             sanitized
         });
     }
-    EngineError::Upstream(if sanitized.is_empty() {
+    let message = if sanitized.is_empty() {
         format!("ClickHouse returned HTTP {}", status.as_u16())
     } else {
         sanitized
-    })
+    };
+    // A proxy without a server behind it, or an overloaded server: the same
+    // request can succeed later (`Spec 03 FR-11`).
+    if matches!(status.as_u16(), 502..=504) || upper.contains("TOO_MANY_SIMULTANEOUS_QUERIES") {
+        return EngineError::Connection(message);
+    }
+    EngineError::Upstream(message)
 }
 
 /// Decode an `ArrowStream` buffer into a [`QueryOutcome`] enforcing `caps`.
@@ -752,6 +758,21 @@ mod tests {
             "hunter2",
         );
         assert!(matches!(ro_err, EngineError::Upstream(_)));
+
+        for (status, body) in [
+            (503, ""),
+            (502, "bad gateway"),
+            (
+                500,
+                "Code: 202. DB::Exception: (TOO_MANY_SIMULTANEOUS_QUERIES)",
+            ),
+        ] {
+            let status = reqwest::StatusCode::from_u16(status).unwrap();
+            assert!(matches!(
+                map_http_error(status, body, ""),
+                EngineError::Connection(_)
+            ));
+        }
     }
 
     #[test]

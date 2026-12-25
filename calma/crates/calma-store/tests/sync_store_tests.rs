@@ -219,6 +219,7 @@ async fn pipeline_crud_duplicate_name_conflict_and_connector_refs() {
             rows_skipped_null_cursor: 0,
             cursor_after: None,
             error_summary: Some("terminal".to_string()),
+            error_class: None,
             target_schema_snapshot_json: None,
             finished_at: T2.to_string(),
         })
@@ -289,6 +290,7 @@ async fn enqueue_snapshots_cursor_allocates_run_seq_and_enforces_single_active_r
             rows_skipped_null_cursor: 0,
             cursor_after: Some(T1.to_string()),
             error_summary: None,
+            error_class: None,
             target_schema_snapshot_json: None,
             finished_at: T2.to_string(),
         })
@@ -433,6 +435,7 @@ async fn reap_stale_runs_marks_worker_lost_preserves_cursor_and_releases_active_
             rows_skipped_null_cursor: 0,
             cursor_after: Some(T4.to_string()),
             error_summary: None,
+            error_class: None,
             target_schema_snapshot_json: Some("{\"stale\":true}".to_string()),
             finished_at: T4.to_string(),
         })
@@ -582,6 +585,7 @@ async fn complete_sync_run_cursor_and_snapshot_semantics() {
             rows_skipped_null_cursor: 0,
             cursor_after: None,
             error_summary: None,
+            error_class: None,
             target_schema_snapshot_json: None,
             finished_at: T1.to_string(),
         })
@@ -600,6 +604,7 @@ async fn complete_sync_run_cursor_and_snapshot_semantics() {
             rows_skipped_null_cursor: 2,
             cursor_after: Some(T1.to_string()),
             error_summary: None,
+            error_class: None,
             target_schema_snapshot_json: Some("{\"v\":1}".to_string()),
             finished_at: T1.to_string(),
         })
@@ -635,6 +640,7 @@ async fn complete_sync_run_cursor_and_snapshot_semantics() {
             rows_skipped_null_cursor: 0,
             cursor_after: None,
             error_summary: None,
+            error_class: None,
             target_schema_snapshot_json: None,
             finished_at: T2.to_string(),
         })
@@ -660,6 +666,7 @@ async fn complete_sync_run_cursor_and_snapshot_semantics() {
             rows_skipped_null_cursor: 0,
             cursor_after: Some(T3.to_string()),
             error_summary: Some("{\"added\":[\"note\"]}".to_string()),
+            error_class: None,
             target_schema_snapshot_json: Some("{\"v\":2}".to_string()),
             finished_at: T3.to_string(),
         })
@@ -685,6 +692,7 @@ async fn complete_sync_run_cursor_and_snapshot_semantics() {
             rows_skipped_null_cursor: 0,
             cursor_after: Some(T4.to_string()),
             error_summary: Some("upstream clickhouse timeout".to_string()),
+            error_class: None,
             target_schema_snapshot_json: Some("{\"v\":3}".to_string()),
             finished_at: T4.to_string(),
         })
@@ -757,6 +765,7 @@ async fn update_and_delete_reject_active_runs_atomically() {
             rows_skipped_null_cursor: 0,
             cursor_after: None,
             error_summary: Some("boom".to_string()),
+            error_class: None,
             target_schema_snapshot_json: None,
             finished_at: T3.to_string(),
         })

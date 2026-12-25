@@ -21,6 +21,7 @@ import type {
   UserRoleValue,
 } from "./api";
 import { ActivityPanel } from "./ActivityPanel";
+import { SchedulesPanel } from "./SchedulesPanel";
 import { BiStudioPanel } from "./BiStudioPanel";
 import { ConnectorsPanel } from "./ConnectorsPanel";
 import { PublishedDashboardsView } from "./PublishedDashboardsView";
@@ -422,7 +423,7 @@ export function App(): React.JSX.Element {
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [signOutError, setSignOutError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<
-    "dashboards" | "bi" | "connectors" | "query" | "pipelines" | "activity" | "users"
+    "dashboards" | "bi" | "connectors" | "query" | "pipelines" | "schedules" | "activity" | "users"
   >("connectors");
   const [activityTarget, setActivityTarget] = useState<ActivityTarget | null>(null);
   const [connectors, setConnectors] = useState<ConnectorDto[]>([]);
@@ -448,6 +449,11 @@ export function App(): React.JSX.Element {
       setActiveTab("dashboards");
     }
   }, [user, canWrite, activeTab]);
+
+  const showActivity = (target: ActivityTarget) => {
+    setActivityTarget(target);
+    setActiveTab("activity");
+  };
 
   const refreshConnectors = useCallback(async () => {
     setConnectorsLoading(true);
@@ -713,6 +719,17 @@ export function App(): React.JSX.Element {
                   </button>
                   <button
                     type="button"
+                    onClick={() => setActiveTab("schedules")}
+                    className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
+                      activeTab === "schedules"
+                        ? "bg-indigo-600 text-white"
+                        : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                    }`}
+                  >
+                    Schedules
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => {
                       setActivityTarget(null);
                       setActiveTab("activity");
@@ -764,14 +781,14 @@ export function App(): React.JSX.Element {
           <SyncPipelinesPanel
             user={user}
             connectors={connectors}
-            onShowActivity={(target) => {
-              setActivityTarget(target);
-              setActiveTab("activity");
-            }}
+            onShowActivity={showActivity}
           />
         )}
+        {canWrite && activeTab === "schedules" && (
+          <SchedulesPanel user={user} onShowActivity={showActivity} />
+        )}
         {canWrite && activeTab === "activity" && (
-          <ActivityPanel target={activityTarget} onClearTarget={() => setActivityTarget(null)} />
+          <ActivityPanel target={activityTarget} onTarget={setActivityTarget} />
         )}
         {user.role === "admin" && activeTab === "users" && <UsersPanel user={user} />}
       </main>

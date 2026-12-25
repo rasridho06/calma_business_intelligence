@@ -1,15 +1,17 @@
 //! `dbt` project registry, safe bundle upload, artifact import & node catalog
 //! routes (`Spec 02 M1`: `FR-1`, `FR-2`, `FR-7`, `FR-8`, `EC-3`, `AC-2`, `AC-6`).
 
+use std::sync::Arc;
+
 use axum::extract::{Multipart, Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use calma_connector::decrypt_secret;
 use calma_core::{ApiError, ErrorCode};
 use calma_dbt::{
-    extract_dbt_bundle, parse_manifest_json, parse_run_results_json, probe_dbt_runtime,
-    runtime_cannot_be_provisioned, validate_dbt_selector, validate_local_project_dir,
-    DbtRuntimeStatus, ValidatedLocalProject, MAX_ARTIFACT_BYTES,
+    parse_manifest_json, parse_run_results_json, probe_dbt_runtime, runtime_cannot_be_provisioned,
+    stage_dbt_bundle, validate_dbt_selector, validate_local_project_dir, DbtRuntimeStatus,
+    ValidatedLocalProject, MAX_ARTIFACT_BYTES,
 };
 use calma_store::{
     ConnectorRepo, DbtCommand, DbtNodeColumnRecord, DbtNodeRecord, DbtProjectRecord,
@@ -661,27 +663,6 @@ pub async fn upload_dbt_bundle(
 
     let bytes = file_bytes.ok_or_else(|| validation("multipart field 'file' is required"))?;
 
-    // The body can take long to arrive: re-read and re-check under the lock that
-    // PATCH and run enqueue also take, then swap the source tree.
-    let _ws_guard = state.lock_workspace_write().await;
-    state
-        .store()
-        .get_dbt_project(&id)
-        .await
-        .map_err(ApiFailure::from)?
-        .ok_or_else(project_not_found)?;
-    if state
-        .store()
-        .has_active_dbt_run(&id)
-        .await
-        .map_err(ApiFailure::from)?
-    {
-        return Err(ApiFailure::from(ApiError::new(
-            409,
-            ErrorCode::DbtAlreadyRunning,
-            "a dbt run is already queued or running for this project",
-        )));
-    }
     let dest_dir = state
         .config()
         .data_dir
@@ -689,9 +670,9 @@ pub async fn upload_dbt_bundle(
         .join("projects")
         .join(&id)
         .join("src");
-
-    let info = tokio::task::spawn_blocking(move || {
-        extract_dbt_bundle(&bytes, file_name_hint.as_deref(), &dest_dir)
+    let stage_dir = dest_dir.clone();
+    let staged = tokio::task::spawn_blocking(move || {
+        stage_dbt_bundle(&bytes, file_name_hint.as_deref(), &stage_dir)
     })
     .await
     .map_err(|e| {
@@ -703,20 +684,30 @@ pub async fn upload_dbt_bundle(
     })?
     .map_err(|e| ApiFailure::from(e.into_api_error()))?;
 
-    let recorded = state
-        .store()
-        .record_dbt_bundle_upload(
-            &id,
-            &info.bundle_hash,
-            &info.dbt_project_name,
-            serde_json::json!({
-                "fileCount": info.file_count,
-                "strippedProfilesYml": info.stripped_profiles_yml,
-            }),
-            &auth.user.id,
-        )
-        .await
-        .map_err(ApiFailure::from)?;
+    let staged = Arc::new(staged);
+    let info = staged.info.clone();
+    let recorded = {
+        // PATCH reads the project and writes it back, so it must not overlap.
+        let _ws_guard = state.lock_workspace_write().await;
+        let staged = Arc::clone(&staged);
+        state
+            .store()
+            .record_dbt_bundle_upload(
+                &id,
+                &info.bundle_hash,
+                &info.dbt_project_name,
+                serde_json::json!({
+                    "fileCount": info.file_count,
+                    "strippedProfilesYml": info.stripped_profiles_yml,
+                }),
+                &auth.user.id,
+                Box::new(move || staged.install(&dest_dir).map_err(ApiError::from)),
+            )
+            .await
+            .map_err(ApiFailure::from)?
+    };
+    // The previous files are in the temporary folder: many to delete.
+    tokio::task::spawn_blocking(move || drop(staged));
     if !recorded {
         return Err(project_not_found());
     }
@@ -1054,8 +1045,6 @@ pub async fn trigger_dbt_run(
     let full_refresh = req.full_refresh.unwrap_or(false)
         && matches!(req.command, DbtCommand::Run | DbtCommand::Build);
 
-    // Not while a bundle upload is swapping the source tree.
-    let _ws_guard = state.lock_workspace_write().await;
     let run = state
         .store()
         .enqueue_dbt_run(&NewDbtRun {
@@ -1215,125 +1204,4 @@ pub async fn cancel_dbt_run(
     .await?;
 
     Ok(Json(DbtRunSummaryDto::from(&updated)))
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use std::collections::HashMap;
-    use std::os::unix::fs::PermissionsExt;
-    use std::time::Duration;
-
-    use calma_auth::LoginRateLimiter;
-    use calma_core::{AppConfig, SecretCipher};
-    use calma_store::{ConnectorRecord, ConnectorRepo, SqliteStore, User, UserRepo};
-
-    use super::*;
-
-    // In-crate because only the crate can hold the workspace lock.
-    #[tokio::test]
-    async fn run_enqueue_waits_for_the_workspace_write_lock() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let python = dir.path().join("fake-python");
-        std::fs::write(
-            &python,
-            "#!/bin/sh\necho '{\"python_version\":\"3.12.0\",\"dbt_core_version\":\"1.11.6\",\"adapters\":[\"postgres\"]}'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let env = HashMap::from([
-            ("CALMA_ENV".to_string(), "development".to_string()),
-            (
-                "CALMA_DATA_DIR".to_string(),
-                dir.path().display().to_string(),
-            ),
-            ("CALMA_MASTER_KEY".to_string(), "11".repeat(32)),
-        ]);
-        let mut config = AppConfig::from_env_map(&env).unwrap();
-        config.python_bin = Some(python);
-        let cipher = SecretCipher::from_key_bytes(config.master_key);
-        let store = SqliteStore::connect(&dir.path().join("calma.db"))
-            .await
-            .unwrap();
-
-        let now = now_rfc3339();
-        let user = User {
-            id: "u1".into(),
-            email: "admin@example.com".into(),
-            name: "Admin".into(),
-            password_hash: "hash".into(),
-            role: UserRole::Admin,
-            disabled: false,
-            created_at: now.clone(),
-            updated_at: now.clone(),
-        };
-        store.create_user(&user).await.unwrap();
-        store
-            .create_connector(&ConnectorRecord {
-                id: "c1".into(),
-                name: "wh".into(),
-                connector_type: "postgres".into(),
-                host: Some("127.0.0.1".into()),
-                port: Some(5432),
-                database_name: Some("wh".into()),
-                schema_name: None,
-                username: Some("u".into()),
-                password_ciphertext: None,
-                password_nonce: None,
-                key_id: None,
-                tls: false,
-                status: "connected".into(),
-                last_error: None,
-                last_tested_at: None,
-                created_by: "u1".into(),
-                created_at: now.clone(),
-                updated_at: now.clone(),
-            })
-            .await
-            .unwrap();
-        store
-            .create_dbt_project(&DbtProjectRecord {
-                id: "p1".into(),
-                name: "P".into(),
-                source_mode: DbtSourceMode::ManagedBundle,
-                local_path: None,
-                bundle_hash: Some("hash".into()),
-                dbt_project_name: Some("p".into()),
-                target_connector_id: "c1".into(),
-                target_schema: "public".into(),
-                threads: 1,
-                timeout_secs: 60,
-                allow_network_packages: false,
-                last_manifest_hash: None,
-                last_manifest_at: None,
-                description: String::new(),
-                owner_id: "u1".into(),
-                created_by: "u1".into(),
-                created_at: now.clone(),
-                updated_at: now,
-            })
-            .await
-            .unwrap();
-
-        let state = AppState::new(config, store, cipher, LoginRateLimiter::new(5, 900), None);
-        let upload_in_progress = state.lock_workspace_write().await;
-        let mut trigger = tokio::spawn(trigger_dbt_run(
-            State(state.clone()),
-            AuthUser {
-                user,
-                session_id: "s1".into(),
-            },
-            Path("p1".to_string()),
-            Query(TriggerDbtRunQuery { wait: None }),
-            ValidJson(serde_json::from_value(serde_json::json!({ "command": "parse" })).unwrap()),
-        ));
-        assert!(
-            tokio::time::timeout(Duration::from_secs(2), &mut trigger)
-                .await
-                .is_err(),
-            "enqueue must wait while the source tree is being swapped"
-        );
-        drop(upload_in_progress);
-        assert!(trigger.await.unwrap().is_ok());
-    }
 }

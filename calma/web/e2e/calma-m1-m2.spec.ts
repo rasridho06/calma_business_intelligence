@@ -671,4 +671,145 @@ test.describe.serial("Calma Spec 01B process tracking", () => {
 
     expect(pageErrors).toEqual([]);
   });
+
+  test("Spec 03 AC-14: a schedule from creation to its failed run", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    const api = `${server.baseUrl}/api/v1`;
+    const headers = { Origin: server.baseUrl };
+    const post = async (route: string, data: unknown) => {
+      const res = await page.request.post(`${api}${route}`, { headers, data });
+      expect(res.ok(), await res.text()).toBe(true);
+      return res.json();
+    };
+
+    // A listener that rejects every password, with the message of PostgreSQL.
+    const postgres = net.createServer((socket) => {
+      socket.on("error", () => {});
+      socket.on("data", (data) => {
+        if (data.length === 8 && data.readUInt32BE(4) === 80877103) {
+          socket.write("N"); // no TLS
+          return;
+        }
+        const fields = Buffer.from(
+          'SFATAL\0VFATAL\0C28P01\0Mpassword authentication failed for user "calma"\0\0',
+        );
+        const head = Buffer.from("E\0\0\0\0");
+        head.writeUInt32BE(fields.length + 4, 1);
+        socket.end(Buffer.concat([head, fields]));
+      });
+    });
+    await new Promise<void>((resolve) => postgres.listen(0, "127.0.0.1", resolve));
+
+    try {
+      const email = "track-editor@calma.local";
+      await post("/auth/login", { email, password: "TrackPass!2026" });
+      const connector = { host: "127.0.0.1", database: "appdb", username: "calma" };
+      const source = await post("/connectors", {
+        ...connector,
+        name: "wrong password",
+        type: "postgres",
+        port: (postgres.address() as net.AddressInfo).port,
+        password: "not-the-password",
+      });
+      const target = await post("/connectors", {
+        ...connector,
+        name: "schedule target",
+        type: "clickhouse",
+        port: 1,
+        password: "not-used",
+      });
+      await post("/sync-pipelines", {
+        name: "invoices",
+        sourceConnectorId: source.id,
+        sourceSchema: "public",
+        sourceTable: "invoices",
+        targetConnectorId: target.id,
+        targetDatabase: "analytics",
+        targetTable: "invoices",
+        primaryKey: ["id"],
+        mode: "full_snapshot",
+        schemaPolicy: "pause_and_warn",
+      });
+      await post("/dbt-projects", {
+        name: "finance models",
+        sourceMode: "managed_bundle",
+        targetConnectorId: target.id,
+        targetSchema: "analytics",
+      });
+
+      await page.goto(server.baseUrl);
+      await page.getByRole("button", { name: "Schedules", exact: true }).click();
+      await page.getByLabel("Schedule name").fill("nightly");
+      await page.getByLabel("Time zone").fill("Asia/Jakarta");
+      await page.getByLabel("Cron expression").fill("0 6 * *");
+      await expect(page.getByRole("alert")).toContainText("cron");
+      await page.getByLabel("Cron expression").fill("0 6 * * *");
+      const upcoming = page.getByRole("table", { name: "Next five times" }).getByRole("row");
+      await expect(upcoming).toHaveCount(6);
+      await expect(upcoming.nth(1)).toContainText(/ 06:00.* 23:00/);
+      await page.getByLabel("invoices").check();
+      await page.getByLabel("dbt project").selectOption({ label: "finance models" });
+      await page.getByLabel("dbt select (optional)").fill("tag:nightly");
+      await page.getByRole("button", { name: "Create schedule" }).click();
+      await expect(page.getByText('Created schedule "nightly".')).toBeVisible();
+
+      const card = page.getByRole("listitem", { name: "nightly" });
+      await expect(card).toContainText("invoices, dbt build finance models");
+      await expect(card).toContainText(/Next run: .* 06:00 \(.* 23:00 UTC\)/);
+      await card.getByRole("button", { name: "Pause" }).click();
+      await expect(card).toContainText("Next run: none while paused");
+      await card.getByRole("button", { name: "Resume" }).click();
+      await expect(card).toContainText(/Next run: .* 06:00/);
+      await card.getByRole("button", { name: "Edit" }).click();
+      await expect(page.getByLabel("invoices")).toBeChecked();
+      await expect(page.getByLabel("dbt select (optional)")).toHaveValue("tag:nightly");
+      await page.getByLabel("Cron expression").fill("30 7 * * *");
+      await page.getByRole("button", { name: "Save changes" }).click();
+      await expect(card).toContainText(/Next run: .* 07:30/);
+      await assertNoHorizontalOverflow(page);
+
+      await card.getByRole("button", { name: "Run now" }).click();
+      await expect(page.getByText('Started schedule "nightly".')).toBeVisible();
+      await expect
+        .poll(
+          async () => {
+            const fires = await page.request.get(`${api}/activity/fires`);
+            return (await fires.json()).items[0].status;
+          },
+          { timeout: 20_000 },
+        )
+        .toBe("failed");
+      await card.getByRole("button", { name: "History" }).click();
+      const history = page.getByRole("region", { name: "Activity of nightly" });
+      const fire = history.locator("details");
+      await expect(fire).toHaveCount(1);
+      await expect(fire).toContainText("failed");
+      await fire.locator("summary").click();
+      await expect(fire).toContainText("password authentication failed");
+      await assertNoHorizontalOverflow(page);
+
+      // From the fire to its run, and back to the schedule.
+      await fire.getByRole("button", { name: "Sync invoices, attempt 1" }).click();
+      const run = page
+        .getByRole("region", { name: "Activity of invoices while schedule nightly ran" })
+        .locator("details");
+      await expect(run).toHaveCount(1);
+      await expect(run).toContainText("Schedule nightly");
+      await run.locator("summary").click();
+      await run.getByRole("button", { name: "nightly" }).click();
+      await expect(history).toBeVisible();
+      await history.getByRole("button", { name: "Changes" }).click();
+      await expect(history.locator("details")).toHaveCount(4);
+
+      await page.getByRole("button", { name: "Schedules", exact: true }).click();
+      await card.getByRole("button", { name: "Delete" }).click();
+      await card.getByRole("button", { name: "Confirm delete" }).click();
+      await expect(page.getByText('Deleted schedule "nightly".')).toBeVisible();
+      await expect(page.getByText("No schedules yet.")).toBeVisible();
+      expect(pageErrors).toEqual([]);
+    } finally {
+      postgres.close();
+    }
+  });
 });

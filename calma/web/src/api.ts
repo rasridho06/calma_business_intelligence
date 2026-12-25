@@ -553,12 +553,15 @@ export function listSyncRuns(id: string, limit?: number): Promise<SyncRunDto[]> 
 // Spec 01B: change and run history
 // ---------------------------------------------------------------------------
 
-export type ActivityTargetType = "sync_pipeline" | "dbt_project" | "connector";
+export type ActivityTargetType = "sync_pipeline" | "dbt_project" | "schedule" | "connector";
 
 /** The object whose activity is shown. */
 export interface ActivityTarget {
   id: string;
   name: string;
+  kind: "process" | "schedule";
+  /** Only the runs that were created while this fire was open. */
+  during?: ScheduleFireDto;
 }
 
 export interface ActivityPageDto<T> {
@@ -618,6 +621,8 @@ export interface ActivityRunDto {
     testsPassed: number;
     testsFailed: number;
   } | null;
+  /** The schedule that started the run. */
+  schedule: { id: string; name: string; deleted: boolean; fireId: string; attempt: number } | null;
 }
 
 /** `GET /api/v1/owners` → the users who may own a process. */
@@ -629,6 +634,8 @@ export function listOwners(): Promise<UserRefDto[]> {
 export function listRuns(filter: {
   processId: string;
   status: string;
+  from: string;
+  to: string;
   cursor: string;
 }): Promise<ActivityPageDto<ActivityRunDto>> {
   return request<ActivityPageDto<ActivityRunDto>>(
@@ -645,6 +652,124 @@ export function listChanges(filter: {
 }): Promise<ActivityPageDto<ActivityChangeDto>> {
   return request<ActivityPageDto<ActivityChangeDto>>(
     `/activity/changes?${new URLSearchParams(filter).toString()}`,
+    { method: "GET" },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Spec 03: schedules
+// ---------------------------------------------------------------------------
+
+export interface ScheduleInput {
+  name: string;
+  description: string;
+  /** Five fields: minute, hour, day, month, weekday. */
+  cron: string;
+  timezone: string;
+  syncPipelineIds: string[];
+  dbt: {
+    projectId: string;
+    command: "run" | "test" | "build";
+    select: string | null;
+    exclude: string | null;
+  } | null;
+  ownerId: string;
+}
+
+/** One time a schedule was due or was started by hand. */
+export interface ScheduleFireDto {
+  id: string;
+  schedule: { id: string; name: string; deleted: boolean };
+  scheduledFor: string;
+  trigger: "cron" | "manual";
+  startedBy: UserRefDto;
+  status: "open" | "success" | "failed" | "cancelled" | "missed" | "skipped_overlap";
+  errorCode: "RUN_FAILED" | "TARGET_BUSY" | null;
+  runs: {
+    kind: "sync" | "dbt";
+    runId: string;
+    targetId: string;
+    targetName: string;
+    attempt: number;
+    status: ActivityRunDto["status"];
+    errorSummary: string | null;
+  }[];
+  createdAt: string;
+  finishedAt: string | null;
+}
+
+export interface ScheduleDto extends Omit<ScheduleInput, "ownerId"> {
+  id: string;
+  paused: boolean;
+  owner: UserRefDto;
+  nextFireAt: string | null;
+  lastFire: ScheduleFireDto | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** The part of a `dbt` project that the SPA uses. */
+export interface DbtProjectRefDto {
+  id: string;
+  name: string;
+}
+
+/** `GET /api/v1/dbt-projects` */
+export async function listDbtProjects(): Promise<DbtProjectRefDto[]> {
+  const body = await request<{ projects: DbtProjectRefDto[] }>("/dbt-projects", { method: "GET" });
+  return body.projects;
+}
+
+/** `GET /api/v1/schedules` */
+export function listSchedules(): Promise<ScheduleDto[]> {
+  return request<ScheduleDto[]>("/schedules", { method: "GET" });
+}
+
+/** `POST /api/v1/schedules` */
+export function createSchedule(input: ScheduleInput): Promise<ScheduleDto> {
+  return request<ScheduleDto>("/schedules", { method: "POST", body: JSON.stringify(input) });
+}
+
+/** `PATCH /api/v1/schedules/:id`, also for pause and resume. */
+export function updateSchedule(
+  id: string,
+  input: Partial<ScheduleInput> & { paused?: boolean },
+): Promise<ScheduleDto> {
+  return request<ScheduleDto>(`/schedules/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(input),
+  });
+}
+
+/** `DELETE /api/v1/schedules/:id` */
+export function deleteSchedule(id: string): Promise<void> {
+  return request<void>(`/schedules/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+/** `POST /api/v1/schedules/:id/run` → start now, also when paused. */
+export function runSchedule(id: string): Promise<ScheduleFireDto> {
+  return request<ScheduleFireDto>(`/schedules/${encodeURIComponent(id)}/run`, { method: "POST" });
+}
+
+/** `POST /api/v1/schedules/preview` → the next five times in UTC. */
+export function previewSchedule(
+  cron: string,
+  timezone: string,
+): Promise<{ occurrences: string[] }> {
+  return request<{ occurrences: string[] }>("/schedules/preview", {
+    method: "POST",
+    body: JSON.stringify({ cron, timezone }),
+  });
+}
+
+/** `GET /api/v1/activity/fires` → newest first. An empty filter matches all. */
+export function listFires(filter: {
+  scheduleId: string;
+  status: string;
+  cursor: string;
+}): Promise<ActivityPageDto<ScheduleFireDto>> {
+  return request<ActivityPageDto<ScheduleFireDto>>(
+    `/activity/fires?${new URLSearchParams(filter).toString()}`,
     { method: "GET" },
   );
 }

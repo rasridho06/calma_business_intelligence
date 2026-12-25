@@ -20,7 +20,7 @@ dbt view in the SPA) is planned but **not implemented**.
 
 | Command | Purpose |
 |---|---|
-| `calma serve` | Runs the HTTP API, the embedded SPA and (role `all`) the worker. |
+| `calma serve` | Runs the HTTP API, the embedded SPA and (role `all`) the workers and the scheduler. |
 | `calma bootstrap-admin` | Creates the very first administrator account (only while the `users` table is empty). |
 | `calma backup --output <path>` | Writes a consistent online backup of the SQLite metadata store. |
 | `calma bench seed [--assets 500] [--commits 2000]` | Seeds a synthetic BI workspace and immutable VCS commit history into SQLite WAL (`NFR-2`, `NFR-10`). |
@@ -41,9 +41,9 @@ $ calma serve --role all --port 8080
 {"timestamp":"...","level":"INFO","fields":{"message":"calma is listening","role":"all","port":8080,...}}
 ```
 
-* `--role all` (default) — API + SPA + worker in one process.
-* `--role api` — API + SPA only, no worker.
-* `--role worker` — worker only; **no HTTP port is bound** at all.
+* `--role all` (default) — API + SPA + workers + scheduler in one process.
+* `--role api` — API + SPA only: no run and no schedule is started.
+* `--role worker` — workers and scheduler only; **no HTTP port is bound** at all.
 * `--port <port>` — overrides `CALMA_PORT` for this process only.
 
 The server binds `0.0.0.0` (all interfaces) on the configured port.
@@ -258,6 +258,9 @@ while `calma serve` is running and writing to the WAL.
 * The parent directory is created when it is missing (mode `0700`).
 * The written file passes `PRAGMA integrity_check` (verified by the store
   and CLI test suites).
+* **Run a backup before every upgrade.** A new release migrates the database
+  when it starts, and an older release cannot open a migrated database. The only
+  way back is the backup.
 
 ---
 
@@ -355,7 +358,8 @@ where `_calma_version UInt64` stores the monotonic `sync_runs.run_seq` and
 
 * `calma serve --role all` (default) runs the HTTP API, embedded SPA, and
   `SyncWorker` in one process.
-* `calma serve --role worker` runs `SyncWorker` alone (no HTTP port bound).
+* `calma serve --role worker` runs the workers and the scheduler (no HTTP port
+  bound).
 * `calma serve --role api` serves only the HTTP API and SPA.
 
 `SyncWorker` (`calma/crates/calma-sync/src/worker.rs`) claims queued jobs
@@ -406,11 +410,12 @@ clean-up of old history.
 | Endpoint (`/api/v1`, `admin` and `editor`) | Purpose |
 |---|---|
 | `GET /activity/runs` | Sync and dbt runs, newest first. Filters: `kind`, `processId`, `status`, `userId`, `from`, `to`. |
+| `GET /activity/fires` | Schedule runs with their sync and dbt runs, newest first. Filters: `scheduleId`, `status`, `from`, `to`. |
 | `GET /activity/changes` | Changes, newest first. Filters: `targetType`, `targetId`, `userId`, `from`, `to`. |
 | `GET /owners` | ID and name of the users who may own a process. |
 
-Both lists return `{ items, nextCursor }`; pass `cursor` for the next page and
-`limit` (default 50, at most 200). The **Activity** tab shows both. Events and
+The lists return `{ items, nextCursor }`; pass `cursor` for the next page and
+`limit` (default 50, at most 200). The **Activity** tab shows them. Events and
 runs from before this version show "Details not recorded" or "Definition not
 recorded".
 
@@ -529,7 +534,44 @@ redacted) and the parsed results are kept.
   connector's password** through dbt's own Jinja context. Grant `editor` only to
   people you trust with that credential (see FR-6 in the spec).
 * Models with a custom `schema` config are not discovered after a ClickHouse run.
-* Deleting a project during a bundle upload can leave its source directory behind.
+* Deleting a project during a bundle upload can leave an empty directory behind.
+
+---
+
+## 8e. Schedules (Spec 03, Milestone M1)
+
+A schedule starts up to 50 sync pipelines and then, when **all** of them
+succeeded, one `dbt run`, `test`, or `build`. `admin` and `editor` manage
+schedules in the **Schedules** tab or with `/api/v1/schedules`.
+
+* **Time:** a cron expression with exactly five fields and an IANA time zone.
+  Calma has its own time-zone data. When clocks change, a fixed time runs once,
+  and an hourly schedule follows the real hours.
+* **Who:** runs belong to the owner of the schedule, also after that user was
+  disabled. "Run now" belongs to the user who pressed it.
+* **Retries:** a sync that lost its connection, timed out, or met a server that
+  is starting or full is tried again after 1 and 5 minutes. A run whose worker
+  was lost, and a dbt run that a restart stopped, is tried once more after 1
+  minute. Wrong passwords, schema drift, and failed dbt models or tests are not
+  retried. Runs that you start by hand are never retried.
+* **Downtime:** after a stop, only the newest missed time runs, and only if it is
+  less than 24 hours old. Otherwise it is recorded as `missed`.
+* **Overlap:** a time that comes while the schedule still runs is recorded as
+  `skipped_overlap`.
+* **Busy target:** if another run uses a pipeline or project, the schedule waits
+  for up to 24 hours and then fails with `TARGET_BUSY`.
+* **Deleting:** a pipeline or project that a schedule uses cannot be deleted
+  (`409` with `scheduleIds`). A deleted schedule keeps its history.
+
+### Known limits
+
+* **Calma does not send alerts yet** (Milestone M2). Look at the **Schedules**
+  tab or `GET /activity/fires?status=failed`.
+* Calma cannot report that it is down itself. Let an external monitor call
+  `GET /api/v1/health` of the API. A process with `--role worker` has no HTTP
+  port, so watch that process with your service manager.
+* Each worker process runs one sync and one dbt run at a time. Schedules with the
+  same time wait in the queue.
 
 ---
 
@@ -544,6 +586,7 @@ calma/
   crates/calma-sync/       PostgreSQL -> Arrow -> ClickHouse sync engine, DDL/drift guard, SyncWorker
   crates/calma-bi/         BI asset models, RFC 8785 JCS, diff/blame, integrity, SQL dialect compiler
   crates/calma-dbt/        dbt bundles and artifacts, data contracts, runtime probe, runner and worker
+  crates/calma-scheduler/  cron times with time zones and the loop that starts due schedules
   crates/calma-api/        the HTTP API: routes, DTOs, middleware, query, sync, BI & VCS planes
   crates/calma-cli/        the binary: serve / bootstrap-admin / backup / bench, embedded SPA
   web/                     the Vite + React + ECharts SPA and Playwright E2E QA suite (`npm run test:e2e`)

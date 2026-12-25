@@ -1,0 +1,20 @@
+[package]
+name = "calma-scheduler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Calma scheduler: decides when to add sync and dbt runs to their queues (Calma Spec 03)."
+
+[dependencies]
+calma-core = { workspace = true }
+calma-store = { workspace = true }
+
+croner = { workspace = true }
+jiff = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+tempfile = { workspace = true }

@@ -7,7 +7,7 @@ use calma_core::{ApiError, ErrorCode};
 use serde_json::{json, Map, Value};
 use sqlx::Sqlite;
 
-use crate::models::{ConnectorRecord, DbtProjectRecord, SyncPipeline};
+use crate::models::{ConnectorRecord, DbtProjectRecord, Schedule, SyncPipeline};
 use crate::sqlite::db_error;
 
 pub(crate) type Tx<'a> = sqlx::Transaction<'a, Sqlite>;
@@ -89,6 +89,22 @@ pub(crate) async fn project_definition(
         "threads": p.threads,
         "timeoutSecs": p.timeout_secs,
         "allowNetworkPackages": p.allow_network_packages,
+    })))
+}
+
+pub(crate) async fn schedule_definition(
+    tx: &mut Tx<'_>,
+    s: &Schedule,
+) -> Result<Definition, ApiError> {
+    Ok(object(json!({
+        "name": s.name,
+        "description": s.description,
+        "owner": owner(tx, &s.owner_id).await?,
+        "cron": s.cron,
+        "timezone": s.timezone,
+        "syncPipelineIds": s.targets.sync_pipeline_ids,
+        "dbt": s.targets.dbt,
+        "paused": s.paused,
     })))
 }
 

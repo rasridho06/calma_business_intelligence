@@ -18,9 +18,10 @@ use crate::models::{
     DbtNodeRecord, DbtProjectRecord, DbtProjectSummary, DbtResourceType, DbtRunCompletion,
     DbtRunNodeResultRecord, DbtRunRecord, DbtRunStatus, DbtSourceMode, DiscoveredColumn,
     DiscoveredTable, MaterializedAssetRow, NewDbtRun, NewWorkspaceCommit,
-    PublishedDashboardSummary, SchemaPolicy, Session, SyncMode, SyncPipeline, SyncRun,
+    PublishedDashboardSummary, RunKind, SchemaPolicy, Session, SyncMode, SyncPipeline, SyncRun,
     SyncRunCompletion, SyncRunStatus, TreeEntry, User, UserRole, WorkspaceCommitRecord,
 };
+use crate::schedule;
 use crate::traits::{
     AuditRepo, ConnectorRepo, ContractRepo, DashboardReadRepo, DbtRepo, SessionRepo, SyncRepo,
     UserRepo, WorkspaceRepo,
@@ -83,7 +84,7 @@ pub struct SqliteStore {
 impl SqliteStore {
     /// Starts a transaction that holds the write lock from the beginning, so
     /// what it reads cannot change before it writes.
-    async fn begin_write(&self) -> Result<Tx<'static>, ApiError> {
+    pub(crate) async fn begin_write(&self) -> Result<Tx<'static>, ApiError> {
         self.pool
             .begin_with("BEGIN IMMEDIATE")
             .await
@@ -254,7 +255,7 @@ async fn live_pipeline<'e>(
         .transpose()
 }
 
-async fn live_project<'e>(
+pub(crate) async fn live_project<'e>(
     db: impl sqlx::Executor<'e, Database = Sqlite>,
     id: &str,
 ) -> Result<Option<DbtProjectRecord>, ApiError> {
@@ -1064,6 +1065,81 @@ fn sync_run_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<SyncRun, sqlx::Err
     })
 }
 
+/// Queues a sync run. `fire` is the schedule fire and the attempt that ask for it.
+pub(crate) async fn insert_sync_run(
+    tx: &mut Tx<'_>,
+    pipeline_id: &str,
+    triggered_by: &str,
+    now: &str,
+    fire: Option<(&str, i64)>,
+) -> Result<SyncRun, ApiError> {
+    let Some(pipeline) = live_pipeline(&mut **tx, pipeline_id).await? else {
+        return Err(ApiError::new(
+            404,
+            ErrorCode::NotFound,
+            format!("sync pipeline not found: {pipeline_id}"),
+        ));
+    };
+    let settings = history::pipeline_definition(tx, &pipeline).await?;
+    let definition_json = history::run_definition(
+        tx,
+        Some(&pipeline.source_connector_id),
+        &pipeline.target_connector_id,
+        settings,
+    )
+    .await?;
+
+    let next_seq: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(run_seq), 0) + 1 FROM sync_runs WHERE pipeline_id = ?",
+    )
+    .bind(pipeline_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db_error)?;
+
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let row = sqlx::query(
+        "INSERT INTO sync_runs (
+             id, pipeline_id, run_seq, status, rows_read, rows_written, bytes_written,
+             rows_skipped_null_cursor, worker_id, heartbeat_at, cursor_before, cursor_after,
+             error_summary, triggered_by, started_at, finished_at, created_at, definition_json,
+             schedule_fire_id, schedule_attempt)
+         VALUES (?, ?, ?, 'queued', 0, 0, 0, 0, NULL, NULL, ?, NULL, NULL, ?, NULL, NULL, ?, ?,
+                 ?, ?)
+         RETURNING id, pipeline_id, run_seq, status, rows_read, rows_written,
+                   bytes_written, rows_skipped_null_cursor, worker_id, heartbeat_at,
+                   cursor_before, cursor_after, error_summary, triggered_by, started_at,
+                   finished_at, created_at",
+    )
+    .bind(&run_id)
+    .bind(pipeline_id)
+    .bind(next_seq)
+    .bind(&pipeline.last_cursor_value)
+    .bind(triggered_by)
+    .bind(now)
+    .bind(definition_json)
+    .bind(fire.map(|(id, _)| id))
+    .bind(fire.map(|(_, attempt)| attempt))
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|err| match &err {
+        sqlx::Error::Database(db)
+            if db.is_unique_violation()
+                && db.message().contains("sync_runs.pipeline_id")
+                && !db.message().contains("run_seq") =>
+        {
+            ApiError::new(
+                409,
+                ErrorCode::SyncAlreadyRunning,
+                format!("sync pipeline already has an active run: {pipeline_id}"),
+            )
+        }
+        _ => db_error(err),
+    })?;
+
+    sync_run_from_row(&row).map_err(db_error)
+}
+
 #[async_trait]
 impl SyncRepo for SqliteStore {
     async fn create_sync_pipeline(&self, pipeline: &SyncPipeline) -> Result<(), ApiError> {
@@ -1279,6 +1355,7 @@ impl SyncRepo for SqliteStore {
         let Some(pipeline) = live_pipeline(&mut *tx, id).await? else {
             return Ok(false);
         };
+        schedule::ensure_unused(&mut tx, RunKind::Sync, id).await?;
         let definition = history::pipeline_definition(&mut tx, &pipeline).await?;
         history::mark_deleted(&mut tx, "sync_pipelines", id).await?;
         history::record(
@@ -1302,73 +1379,8 @@ impl SyncRepo for SqliteStore {
     ) -> Result<SyncRun, ApiError> {
         // Acquire the write lock up front so concurrent enqueues serialize on
         // busy_timeout rather than aborting during a deferred read->write upgrade.
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_error)?;
-
-        let Some(pipeline) = live_pipeline(&mut *tx, pipeline_id).await? else {
-            return Err(ApiError::new(
-                404,
-                ErrorCode::NotFound,
-                format!("sync pipeline not found: {pipeline_id}"),
-            ));
-        };
-        let settings = history::pipeline_definition(&mut tx, &pipeline).await?;
-        let definition_json = history::run_definition(
-            &mut tx,
-            Some(&pipeline.source_connector_id),
-            &pipeline.target_connector_id,
-            settings,
-        )
-        .await?;
-
-        let next_seq: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(run_seq), 0) + 1 FROM sync_runs WHERE pipeline_id = ?",
-        )
-        .bind(pipeline_id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db_error)?;
-
-        let run_id = uuid::Uuid::new_v4().to_string();
-        let row = sqlx::query(
-            "INSERT INTO sync_runs (
-                 id, pipeline_id, run_seq, status, rows_read, rows_written, bytes_written,
-                 rows_skipped_null_cursor, worker_id, heartbeat_at, cursor_before, cursor_after,
-                 error_summary, triggered_by, started_at, finished_at, created_at, definition_json)
-             VALUES (?, ?, ?, 'queued', 0, 0, 0, 0, NULL, NULL, ?, NULL, NULL, ?, NULL, NULL, ?, ?)
-             RETURNING id, pipeline_id, run_seq, status, rows_read, rows_written,
-                       bytes_written, rows_skipped_null_cursor, worker_id, heartbeat_at,
-                       cursor_before, cursor_after, error_summary, triggered_by, started_at,
-                       finished_at, created_at",
-        )
-        .bind(&run_id)
-        .bind(pipeline_id)
-        .bind(next_seq)
-        .bind(&pipeline.last_cursor_value)
-        .bind(triggered_by)
-        .bind(now)
-        .bind(definition_json)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|err| match &err {
-            sqlx::Error::Database(db)
-                if db.is_unique_violation()
-                    && db.message().contains("sync_runs.pipeline_id")
-                    && !db.message().contains("run_seq") =>
-            {
-                ApiError::new(
-                    409,
-                    ErrorCode::SyncAlreadyRunning,
-                    format!("sync pipeline already has an active run: {pipeline_id}"),
-                )
-            }
-            _ => db_error(err),
-        })?;
-
-        let run = sync_run_from_row(&row).map_err(db_error)?;
+        let mut tx = self.begin_write().await?;
+        let run = insert_sync_run(&mut tx, pipeline_id, triggered_by, now, None).await?;
         tx.commit().await.map_err(db_error)?;
         Ok(run)
     }
@@ -1435,7 +1447,8 @@ impl SyncRepo for SqliteStore {
         // never falsely reap a healthy run.
         sqlx::query_scalar::<_, String>(
             "UPDATE sync_runs
-             SET status = 'failed', error_summary = 'WORKER_LOST', finished_at = ?
+             SET status = 'failed', error_summary = 'WORKER_LOST', error_class = 'worker_lost',
+                 finished_at = ?
              WHERE status = 'running'
                AND (
                    heartbeat_at IS NULL
@@ -1502,7 +1515,7 @@ impl SyncRepo for SqliteStore {
             "UPDATE sync_runs
              SET status = ?, rows_read = ?, rows_written = ?, bytes_written = ?,
                  rows_skipped_null_cursor = ?, cursor_after = ?, error_summary = ?,
-                 finished_at = ?
+                 error_class = ?, finished_at = ?
              WHERE id = ?",
         )
         .bind(completion.status.as_str())
@@ -1512,6 +1525,7 @@ impl SyncRepo for SqliteStore {
         .bind(completion.rows_skipped_null_cursor)
         .bind(&completion.cursor_after)
         .bind(&completion.error_summary)
+        .bind(completion.error_class.map(|class| class.as_str()))
         .bind(&completion.finished_at)
         .bind(&completion.run_id)
         .execute(&mut *tx)
@@ -2970,6 +2984,109 @@ async fn ensure_no_active_dbt_run(
     Ok(())
 }
 
+/// Queues a `dbt` run. `fire` is the schedule fire and the attempt that ask for it.
+pub(crate) async fn insert_dbt_run(
+    tx: &mut Tx<'_>,
+    req: &NewDbtRun,
+    fire: Option<(&str, i64)>,
+) -> Result<DbtRunRecord, ApiError> {
+    let Some(project) = live_project(&mut **tx, &req.project_id).await? else {
+        return Err(ApiError::new(
+            404,
+            ErrorCode::NotFound,
+            "dbt project not found",
+        ));
+    };
+    let definition_json = project_run_definition(tx, &project).await?;
+
+    ensure_no_active_dbt_run(tx, &req.project_id).await?;
+
+    let next_seq: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(run_seq), 0) + 1 FROM dbt_runs WHERE project_id = ?",
+    )
+    .bind(&req.project_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db_error)?;
+
+    let run = DbtRunRecord {
+        id: req.id.clone(),
+        project_id: req.project_id.clone(),
+        run_seq: next_seq,
+        command: req.command,
+        select_expr: req.select_expr.clone(),
+        exclude_expr: req.exclude_expr.clone(),
+        full_refresh: req.full_refresh,
+        timeout_secs: req.timeout_secs,
+        status: DbtRunStatus::Queued,
+        cancel_requested: false,
+        worker_id: None,
+        heartbeat_at: None,
+        models_succeeded: 0,
+        models_failed: 0,
+        tests_passed: 0,
+        tests_failed: 0,
+        log_tail: String::new(),
+        error_summary: None,
+        triggered_by: req.triggered_by.clone(),
+        started_at: None,
+        finished_at: None,
+        created_at: req.created_at.clone(),
+    };
+
+    let insert_res = sqlx::query(
+        "INSERT INTO dbt_runs (
+            id, project_id, run_seq, command, select_expr, exclude_expr,
+            full_refresh, timeout_secs, status, cancel_requested,
+            worker_id, heartbeat_at, models_succeeded, models_failed,
+            tests_passed, tests_failed, log_tail, error_summary,
+            triggered_by, started_at, finished_at, created_at, definition_json,
+            schedule_fire_id, schedule_attempt
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&run.id)
+    .bind(&run.project_id)
+    .bind(run.run_seq)
+    .bind(run.command.as_str())
+    .bind(&run.select_expr)
+    .bind(&run.exclude_expr)
+    .bind(i64::from(run.full_refresh))
+    .bind(run.timeout_secs)
+    .bind(run.status.as_str())
+    .bind(0i64)
+    .bind(&run.worker_id)
+    .bind(&run.heartbeat_at)
+    .bind(0i64)
+    .bind(0i64)
+    .bind(0i64)
+    .bind(0i64)
+    .bind(&run.log_tail)
+    .bind(&run.error_summary)
+    .bind(&run.triggered_by)
+    .bind(&run.started_at)
+    .bind(&run.finished_at)
+    .bind(&run.created_at)
+    .bind(definition_json)
+    .bind(fire.map(|(id, _)| id))
+    .bind(fire.map(|(_, attempt)| attempt))
+    .execute(&mut **tx)
+    .await;
+
+    if let Err(err) = insert_res {
+        let msg = err.to_string();
+        if msg.contains("idx_dbt_runs_one_active") || msg.contains("UNIQUE constraint") {
+            return Err(ApiError::new(
+                409,
+                ErrorCode::DbtAlreadyRunning,
+                "a dbt run is already queued or running for this project",
+            ));
+        }
+        return Err(db_error(err));
+    }
+
+    Ok(run)
+}
+
 #[async_trait]
 impl DbtRepo for SqliteStore {
     async fn create_dbt_project(&self, project: &DbtProjectRecord) -> Result<(), ApiError> {
@@ -3133,6 +3250,7 @@ impl DbtRepo for SqliteStore {
         dbt_project_name: &str,
         mut details: serde_json::Value,
         actor_id: &str,
+        replace_files: Box<dyn FnOnce() -> Result<(), ApiError> + Send>,
     ) -> Result<bool, ApiError> {
         let mut tx = self.begin_write().await?;
         ensure_no_active_dbt_run(&mut tx, project_id).await?;
@@ -3177,6 +3295,8 @@ impl DbtRepo for SqliteStore {
             details,
         )
         .await?;
+        // Last, so that every failure before it leaves the files unchanged.
+        replace_files()?;
         tx.commit().await.map_err(db_error)?;
         Ok(true)
     }
@@ -3192,6 +3312,7 @@ impl DbtRepo for SqliteStore {
         let Some(project) = live_project(&mut *tx, id).await? else {
             return Ok(false);
         };
+        schedule::ensure_unused(&mut tx, RunKind::Dbt, id).await?;
         let definition = history::project_definition(&mut tx, &project).await?;
         sqlx::query("DELETE FROM dbt_nodes WHERE project_id = ?")
             .bind(id)
@@ -3642,103 +3763,8 @@ impl DbtRepo for SqliteStore {
     }
 
     async fn enqueue_dbt_run(&self, req: &NewDbtRun) -> Result<DbtRunRecord, ApiError> {
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_error)?;
-
-        let Some(project) = live_project(&mut *tx, &req.project_id).await? else {
-            return Err(ApiError::new(
-                404,
-                ErrorCode::NotFound,
-                "dbt project not found",
-            ));
-        };
-        let definition_json = project_run_definition(&mut tx, &project).await?;
-
-        ensure_no_active_dbt_run(&mut tx, &req.project_id).await?;
-
-        let next_seq: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(run_seq), 0) + 1 FROM dbt_runs WHERE project_id = ?",
-        )
-        .bind(&req.project_id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db_error)?;
-
-        let run = DbtRunRecord {
-            id: req.id.clone(),
-            project_id: req.project_id.clone(),
-            run_seq: next_seq,
-            command: req.command,
-            select_expr: req.select_expr.clone(),
-            exclude_expr: req.exclude_expr.clone(),
-            full_refresh: req.full_refresh,
-            timeout_secs: req.timeout_secs,
-            status: DbtRunStatus::Queued,
-            cancel_requested: false,
-            worker_id: None,
-            heartbeat_at: None,
-            models_succeeded: 0,
-            models_failed: 0,
-            tests_passed: 0,
-            tests_failed: 0,
-            log_tail: String::new(),
-            error_summary: None,
-            triggered_by: req.triggered_by.clone(),
-            started_at: None,
-            finished_at: None,
-            created_at: req.created_at.clone(),
-        };
-
-        let insert_res = sqlx::query(
-            "INSERT INTO dbt_runs (
-                id, project_id, run_seq, command, select_expr, exclude_expr,
-                full_refresh, timeout_secs, status, cancel_requested,
-                worker_id, heartbeat_at, models_succeeded, models_failed,
-                tests_passed, tests_failed, log_tail, error_summary,
-                triggered_by, started_at, finished_at, created_at, definition_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&run.id)
-        .bind(&run.project_id)
-        .bind(run.run_seq)
-        .bind(run.command.as_str())
-        .bind(&run.select_expr)
-        .bind(&run.exclude_expr)
-        .bind(i64::from(run.full_refresh))
-        .bind(run.timeout_secs)
-        .bind(run.status.as_str())
-        .bind(0i64)
-        .bind(&run.worker_id)
-        .bind(&run.heartbeat_at)
-        .bind(0i64)
-        .bind(0i64)
-        .bind(0i64)
-        .bind(0i64)
-        .bind(&run.log_tail)
-        .bind(&run.error_summary)
-        .bind(&run.triggered_by)
-        .bind(&run.started_at)
-        .bind(&run.finished_at)
-        .bind(&run.created_at)
-        .bind(definition_json)
-        .execute(&mut *tx)
-        .await;
-
-        if let Err(err) = insert_res {
-            let msg = err.to_string();
-            if msg.contains("idx_dbt_runs_one_active") || msg.contains("UNIQUE constraint") {
-                return Err(ApiError::new(
-                    409,
-                    ErrorCode::DbtAlreadyRunning,
-                    "a dbt run is already queued or running for this project",
-                ));
-            }
-            return Err(db_error(err));
-        }
-
+        let mut tx = self.begin_write().await?;
+        let run = insert_dbt_run(&mut tx, req, None).await?;
         tx.commit().await.map_err(db_error)?;
         Ok(run)
     }
