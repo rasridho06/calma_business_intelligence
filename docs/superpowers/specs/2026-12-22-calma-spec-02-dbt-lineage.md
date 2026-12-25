@@ -2,7 +2,7 @@
 
 - **Author:** rasridho06 (with Antigravity)
 - **Date:** 2026-12-22 (Approved: 2026-12-22)
-- **Status:** Approved for M1 and M2. The M3 amendments of 2026-12-25 are a draft: M3 MUST NOT start before the owner approves them (see "M3 Amendments")
+- **Status:** Approved, including the M3 amendments A1–A5 (2026-12-25)
 - **Reviewers:** rasridho06
 - **Companion Roadmap:** `docs/superpowers/specs/2026-12-19-calma-architecture-roadmap.md`
 - **Foundation Spec:** `docs/superpowers/specs/2026-12-19-calma-spec-01-foundation-vertical-slice-v2.md` (Merged in PR #13, commit `6aa3f22`)
@@ -31,9 +31,9 @@ Spec 02 ships in sequential milestones. M3 is split into M3a, M3b, and M3c. Ever
 | **M3b — dbt Screen** | Runtime status, projects, bundle and artifact upload, runs with log and results, contract checks | FR-15 (1), FR-15 (3, contracts) | AC-12 (without the column drawer) |
 | **M3c — Column Lineage** | Column lineage with `sqlparser`, impact by `column`, column drawer | FR-11, FR-14 (`column`), FR-15 (2, columns) | AC-8 (column part), AC-9, AC-12, AC-17 |
 
-### M3 Amendments (2026-12-25, draft)
+### M3 Amendments (approved 2026-12-25)
 
-M3 was written before process tracking (Spec 01B) and schedules (Spec 03) existed. A check against `main` at `76215f3` found five points to decide:
+M3 was written before process tracking (Spec 01B) and schedules (Spec 03) existed. A check against `main` at `76215f3` found five points:
 
 | # | Finding | Amendment |
 |---|---|---|
