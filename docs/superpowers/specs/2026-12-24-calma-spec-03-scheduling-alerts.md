@@ -104,6 +104,14 @@ Approval of this spec also approves these choices:
 - NFR-7: **Dependencies:** New crates are limited to `croner` (exact version, without its `chrono` feature), `jiff` (with `tzdb-bundle-always` and without default features), and `hmac`. `cargo audit` MUST show no new warning. HTTP uses the existing `reqwest`.
 - NFR-8: **Real systems:** `AC-3` MUST run in CI against real PostgreSQL, ClickHouse, and `dbt`. No component may be simulated in it.
 
+### Measured
+
+2026-12-25, commit `7956a23`, release build, AMD Ryzen 5 5600U with a local NVMe disk, 200 schedules with three syncs and `dbt` that are not due, four rounds of `ac_15_idle_cost` in `calma-scheduler/tests/scheduler_tests.rs`:
+
+| Requirement | Limit | Result (p95) |
+|---|---|---|
+| NFR-2, one loop, 100 loops per round | 50 ms | 2.6 to 3.1 ms; median 1.5 to 1.9 ms |
+
 ---
 
 ## Acceptance Criteria
