@@ -2,7 +2,7 @@
 
 - **Author:** rasridho06 (with Antigravity)
 - **Date:** 2026-12-22 (Approved: 2026-12-22)
-- **Status:** Approved
+- **Status:** Approved for M1 and M2. The M3 amendments of 2026-12-25 are a draft: M3 MUST NOT start before the owner approves them (see "M3 Amendments")
 - **Reviewers:** rasridho06
 - **Companion Roadmap:** `docs/superpowers/specs/2026-12-19-calma-architecture-roadmap.md`
 - **Foundation Spec:** `docs/superpowers/specs/2026-12-19-calma-spec-01-foundation-vertical-slice-v2.md` (Merged in PR #13, commit `6aa3f22`)
@@ -21,13 +21,27 @@ Spec 02 remains scoped to **one workspace per Calma instance** and manual/API-tr
 
 ### Delivery Milestones
 
-Spec 02 ships in three sequential milestones. Every milestone MUST pass its exit-gate Acceptance Criteria in CI before the next milestone starts.
+Spec 02 ships in sequential milestones. M3 is split into M3a, M3b, and M3c. Every milestone MUST pass its exit-gate Acceptance Criteria in CI before the next milestone starts.
 
 | Milestone | Scope | FRs | Exit Gate (ACs) |
 |---|---|---|---|
 | **M1 — Artifact Parser, Project Registry & Contracts** | SQLite schema migration, project bundle upload & `local_path` guard, native Rust `manifest.json` / `run_results.json` parser, manual artifact import API, VCS-tracked `DatasetDef.contract` extension, warehouse SQL contract check engine | FR-1, FR-2, FR-7, FR-8, FR-12, FR-13 | AC-2, AC-6, AC-10, AC-11 |
 | **M2 — Managed `uv` `dbt-core` Runner & Worker Isolation** | Python/`uv` runtime probe & air-gapped overrides, async `dbt_runs` worker queue with heartbeat lease & `WORKER_LOST` recovery, process-group timeout kill, sanitized child env + ephemeral `env_var` `profiles.yml`, post-run `data_source_tables` catalog sync, real-container `dbt-postgres` & `dbt-clickhouse` execution | FR-3, FR-4, FR-5, FR-6, FR-9 | AC-1, AC-3, AC-4, AC-5, AC-7 |
-| **M3 — Unified Lineage Graph, BFS Impact & SPA Studio** | End-to-end table & `sqlparser` column lineage builder (`source_table` → `sync_pipeline` → `warehouse_table` → `dbt_source` → `dbt_model` → `dataset` → `metric` → `chart` → `dashboard`), cycle-safe BFS impact analysis (covering both `HEAD` and `published_commit_id` trees), React 19 `dbt & Lineage` UI + Playwright E2E | FR-10, FR-11, FR-14, FR-15, FR-16 | AC-8, AC-9, AC-12, AC-13 |
+| **M3a — Table Map & Impact** | Catalog refresh after a sync, table and asset graph, cycle-safe BFS impact for `HEAD` and pinned dashboards, schedules on nodes, Lineage screen | FR-10, FR-14 (without `column`), FR-15 (2, without columns), FR-15 (3, impact), FR-16, FR-17, FR-18 | AC-8 (table part), AC-9 (without `column`), AC-13, AC-14, AC-15, AC-16 |
+| **M3b — dbt Screen** | Runtime status, projects, bundle and artifact upload, runs with log and results, contract checks | FR-15 (1), FR-15 (3, contracts) | AC-12 (without the column drawer) |
+| **M3c — Column Lineage** | Column lineage with `sqlparser`, impact by `column`, column drawer | FR-11, FR-14 (`column`), FR-15 (2, columns) | AC-8 (column part), AC-9, AC-12, AC-17 |
+
+### M3 Amendments (2026-12-25, draft)
+
+M3 was written before process tracking (Spec 01B) and schedules (Spec 03) existed. A check against `main` at `76215f3` found five points to decide:
+
+| # | Finding | Amendment |
+|---|---|---|
+| A1 | The catalog `data_source_tables` is refreshed only by a connector test (`calma-api/src/routes/connectors.rs`) and after a dbt run (`calma-dbt/src/worker.rs`). The target of a new sync is therefore missing from the graph, and an `editor` cannot use it in a dataset. | FR-17, AC-14 |
+| A2 | Schedules have no place in the ten node types. | FR-18, AC-15: shown on pipelines and dbt projects, not as an eleventh type |
+| A3 | `SELECT *` is not covered, although staging models often use it. | FR-11, AC-17 |
+| A4 | An asset can differ between `HEAD` and a pinned commit, but nodes carry no version. | FR-10: the graph shows `HEAD`; FR-14 also checks pinned commits |
+| A5 | M3 is too large for one pull request. | M3a, M3b, M3c |
 
 ---
 
@@ -64,10 +78,13 @@ Spec 02 ships in three sequential milestones. Every milestone MUST pass its exit
   3. `dbt_source` / `dbt_model` → `dbt_model` / `dbt_test` from `manifest.json` `depends_on.nodes`.
   4. `warehouse_table` / `dbt_model` / `source_table` → `dataset` by parsing `DatasetDef.sql` with `sqlparser` in the connector's dialect (reusing Spec 01 table-reference resolution across CTEs, subqueries, and joins).
   5. `dataset` → `metric` / `chart` → `dashboard` from workspace VCS definitions.
+
+  The graph MUST show the assets of `HEAD`; pinned commits are part of impact analysis only (`FR-14`). Deleted pipelines, projects, and connectors MUST NOT appear. A table that a pipeline, project, or dataset names but the catalog does not contain MUST still get a node, with `materializedInWarehouse: false`.
 - FR-11: Calma MUST extract **Column-Level Lineage** (`GET /api/v1/lineage/columns`) in pure Rust using `sqlparser` AST analysis across:
   1. `SyncPipeline` column mappings (`source_table.col` → `warehouse_table.col`, excluding `exclude_columns`).
   2. `dbt` model `compiled_code` (falling back to `raw_code` only when Jinja delimiters `{{` / `{%` are absent). When a model's SQL still contains uncompiled Jinja (`compiled_code` absent), table-level edges from `manifest.json` MUST be emitted with `confidence: "verified"`, while column-level extraction for that model MUST mark node column lineage status as `"uncompiled"` rather than guessing with regex.
   3. `DatasetDef.sql` projections, `MetricDef.expression` / `filterSql` column references, and `ChartDef.dimensionColumns` / `timeColumn`.
+  `SELECT *` and `alias.*` MUST be expanded when the columns of the source are known from the catalog, from declared `dbt` columns, or from a query that was already expanded. Otherwise the node MUST have `columnLineageStatus: "partial"`, and no column edge may be guessed.
   Each column lineage edge MUST record `sourceNodeId`, `sourceColumn`, `targetNodeId`, `targetColumn`, `transformKind` (`"direct" | "derived" | "aggregated" | "filtered"`), and `confidence` (`"verified" | "inferred" | "partial"`).
 
 ### Warehouse-Backed Data Contract Checks & BFS Impact Analysis
@@ -79,6 +96,10 @@ Spec 02 ships in three sequential milestones. Every milestone MUST pass its exit
   - `"critical"`: any **published Dashboard** (`published_commit_id IS NOT NULL`) — evaluated against **both** the current `main` `HEAD` tree and every active `published_commit_id` snapshot tree so a physical table/column change affecting an older pinned dashboard is never missed — along with the pinned Charts, Metrics, and Datasets feeding it.
   - `"high"`: unpublished `HEAD` Dashboards/Charts/Metrics/Datasets, downstream `dbt_model` nodes, and Datasets/Models with enforced Data Contracts referencing the impacted table or column.
   - `"info"`: downstream `dbt_test` nodes and non-contracted intermediate nodes.
+
+### Catalog & Schedules (M3 Amendments)
+- FR-17: After a successful sync, Calma MUST refresh the catalog of the target connector if the target table is missing from it or the sync added columns. The refresh MUST keep table IDs and `is_queryable`, as the refresh after a `dbt` run does. If it fails, Calma MUST log a warning and MUST NOT change the result of the sync.
+- FR-18: `sync_pipeline` and `dbt_model` nodes MUST list the schedules that run their pipeline or project (`id`, `name`, `paused`). Deleted schedules MUST NOT be listed. Schedules MUST NOT be nodes, because no data flows through them.
 
 ### Embedded SPA Studio & RBAC
 - FR-15: The embedded React 19 SPA (`calma/web/`) MUST provide a **`dbt & Lineage`** workspace view for `admin` and `editor` users supporting: (1) `dbt` runtime status banner, project creation, bundle upload, command trigger (`parse`/`compile`/`run`/`test`/`build`), and redacted run log + per-model `run_results` inspection; (2) interactive Unified Lineage DAG exploration with upstream/downstream focus filtering and column-level lineage drill-down; and (3) one-click Data Contract Check execution and BFS Impact Analysis preview highlighting `"critical"` published dashboards.
@@ -179,6 +200,26 @@ Spec 02 ships in three sequential milestones. Every milestone MUST pass its exit
 - **When** they request `GET /api/v1/dbt/runtime`, `GET /api/v1/dbt-projects`, `POST /api/v1/dbt-projects/{id}/runs`, `GET /api/v1/lineage/graph`, `GET /api/v1/lineage/impact`, or `POST /api/v1/contracts/check`
 - **Then** every endpoint responds with HTTP `403 Forbidden`, while published dashboard rendering (`POST /api/v1/dashboards/{id}/charts/{chartId}/data`) continues returning HTTP `200`.
 
+### AC-14: A New Sync Target Appears Without a Connector Test (FR-10, FR-17)
+- **Given** a tested ClickHouse connector and a new pipeline whose target table does not exist yet
+- **When** the first sync succeeds
+- **Then** the graph shows the target with `materializedInWarehouse: true`, an `editor` can commit a dataset that reads it, and tables with `is_queryable = false` keep that setting. If the refresh fails, the sync still ends as `success`.
+
+### AC-15: Schedules on the Map (FR-18)
+- **Given** a schedule that runs pipeline `orders_sync` and a dbt project
+- **When** an `editor` calls `GET /api/v1/lineage/graph`
+- **Then** the pipeline node and the model nodes of the project list the schedule. After the schedule is deleted, no node lists it.
+
+### AC-16: Deleted Processes Leave the Map (FR-10)
+- **Given** a graph with a pipeline and a dbt project
+- **When** both are deleted
+- **Then** neither they nor their edges are in the graph or in an impact result.
+
+### AC-17: `SELECT *` Is Expanded or Marked (FR-11)
+- **Given** a dataset with `SELECT * FROM analytics.orders`
+- **When** the catalog knows the columns of `analytics.orders`
+- **Then** every column has a `direct` edge. When the catalog does not know them, the dataset has `columnLineageStatus: "partial"` and no column edge.
+
 ---
 
 ## Edge Cases
@@ -194,7 +235,7 @@ Spec 02 ships in three sequential milestones. Every milestone MUST pass its exit
 - EC-9: **Target connector host revoked from `CALMA_CONNECTOR_HOST_ALLOWLIST` after project creation:** Re-checking the allowlist immediately before every `dbt` subprocess execution and contract check (`FR-6`, `FR-13`) MUST block execution with `VALIDATION_ERROR` / `FORBIDDEN` without opening a socket to the disallowed IP.
 - EC-10: **`packages.yml` network access in offline / default mode:** `dbt` bundles containing `packages.yml` without vendored `dbt_packages/` MUST NOT implicitly run `dbt deps` over the internet; `dbt deps` runs only when `allowNetworkPackages = true` (`admin`-only flag) AND `CALMA_DBT_OFFLINE != true`, failing with an explicit `VALIDATION_ERROR` otherwise.
 - EC-11: **Empty table during Data Contract Check:** Running `POST /api/v1/contracts/check` against a 0-row table MUST pass `nullable`, `unique`, and `acceptedValues` checks (`rowCount: 0`, `violationCount: 0`) while still enforcing schema column existence, type compatibility, and `freshness.maxAgeSeconds` (a 0-row table with `timestampColumn` freshness requirement reports `freshness_violation: "no_rows"`).
-- EC-12: **Dataset SQL referencing an unmaterialized `dbt` model:** Before the first `dbt run`, a BI Dataset referencing `analytics.fct_sales` MAY exist in `manifest.json` lineage (`dbt_model` → `dataset` matched by relation identifier) even while `data_source_tables` does not yet contain `fct_sales`; the lineage node MUST render with `materializedInWarehouse: false`.
+- EC-12: **Dataset SQL referencing an unmaterialized `dbt` model:** Before the first `dbt run`, a BI Dataset referencing `analytics.fct_sales` MAY exist in `manifest.json` lineage (`dbt_model` → `dataset` matched by relation identifier) even while `data_source_tables` does not yet contain `fct_sales`; the lineage node MUST render with `materializedInWarehouse: false`. Only an `admin` can commit such a dataset; for an `editor` the SQL guard rejects a table that is not in the catalog.
 
 ---
 
@@ -367,7 +408,8 @@ interface LineageNodeDto {
   materializedInWarehouse: boolean;
   isPublished: boolean;            // true for dashboards with non-null published_commit_id
   contractStatus: 'passed' | 'violated' | 'unchecked' | 'none';
-  columnLineageStatus: 'verified' | 'partial' | 'uncompiled' | 'not_applicable';
+  columnLineageStatus: 'verified' | 'partial' | 'uncompiled' | 'not_applicable'; // before M3c always 'not_applicable'
+  schedules: { id: string; name: string; paused: boolean }[]; // FR-18, empty for other kinds
 }
 
 interface LineageEdgeDto {
@@ -613,6 +655,7 @@ Spec 02 adds migration `0004_spec02_dbt_lineage.sql` to `calma-store` without mu
 
 ## Out of Scope
 
+- OS-8: **Lineage of older commits** — the graph shows `HEAD`; pinned dashboards are covered by impact analysis (`FR-14`).
 - OS-1: **Cron scheduling, automatic retries with exponential backoff, backfill windows, and cross-asset DAG orchestration** — deferred to Spec 03 (`calma-dag`), which will invoke `calma-dbt` as a task adapter alongside `sync` and `dashboard refresh` tasks (Roadmap Proposal P1).
 - OS-2: **`dbt` Python models (`models/*.py`) and Jupyter/Arrow IPC Python execution** — explicitly rejected in Spec 02 bundle validation (`FR-2`) and deferred to Spec 04 (`calma-ml`), where isolated kernel governance and timeouts are specified.
 - OS-3: **Custom Rust Jinja compiler or `dbt-core` replacement** — per Roadmap Non-Goals and Decision Q4, Calma runs real `dbt-core` adapters via Python/`uv` and parses standard `manifest.json`/`run_results.json` artifacts.
