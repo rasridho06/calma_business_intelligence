@@ -44,6 +44,9 @@ jobs:
           python3 scripts/spec_validator.py \
             --file docs/superpowers/specs/2026-12-24-calma-spec-01b-process-tracking.md \
             --strict
+          python3 scripts/spec_validator.py \
+            --file docs/superpowers/specs/2026-12-24-calma-spec-03-scheduling-alerts.md \
+            --strict
 
   web-build:
     name: Web Typecheck & Build
