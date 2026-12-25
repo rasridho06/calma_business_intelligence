@@ -19,8 +19,6 @@ pub const MAX_ALERT_ATTEMPTS: i64 = 6;
 const LEASE: &str = "+60 seconds";
 /// Alerts for one loop. The rest follows two seconds later.
 const BATCH: i64 = 20;
-/// Characters of one error in an alert. The full text is in Activity.
-const MAX_ERROR_CHARS: usize = 500;
 /// Failed runs that a Slack message lists.
 const MAX_SLACK_RUNS: usize = 10;
 
@@ -76,7 +74,6 @@ pub(crate) async fn create_alerts(
     let destinations: Vec<(String, String)> = sqlx::query_as(destinations)
         .bind(fire_id)
         .bind(&state.schedule_id)
-        .bind(now)
         .fetch_all(&mut **tx)
         .await
         .map_err(db_error)?;
@@ -96,6 +93,14 @@ pub(crate) async fn create_alerts(
         } else {
             webhook_body(event, &fire, now)
         };
+        sqlx::query(REPLACE)
+            .bind(&destination_id)
+            .bind(&state.schedule_id)
+            .bind(event)
+            .bind(now)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_error)?;
         sqlx::query(
             "INSERT INTO alert_deliveries
                  (id, fire_id, destination_id, event, payload_json, next_attempt_at, created_at)
@@ -117,15 +122,26 @@ pub(crate) async fn create_alerts(
 
 const EVERY: &str = "SELECT id, type FROM alert_destinations WHERE enabled";
 
-/// Destinations that heard nothing about this schedule for 24 hours. One that was
-/// added while the schedule already failed gets its first alert here.
+/// Destinations without an alert for the failed fires of the last 23 hours. The
+/// planned times count, so a daily schedule is reported every day, whatever its
+/// runs take and also when clocks change. A destination that was added while the
+/// schedule already failed gets its first alert here.
 const REMIND: &str = "
     SELECT d.id, d.type FROM alert_destinations d
     WHERE d.enabled AND NOT EXISTS (
         SELECT 1 FROM alert_deliveries a JOIN schedule_fires f ON f.id = a.fire_id
         WHERE a.destination_id = d.id AND a.event IN ('failed', 'still_failing')
           AND f.schedule_id = ?2
-          AND a.created_at > strftime('%Y-%m-%dT%H:%M:%fZ', ?3, '-1 day'))";
+          AND unixepoch(f.scheduled_for) >
+              (SELECT unixepoch(scheduled_for, '-23 hours') FROM schedule_fires WHERE id = ?1))";
+
+/// Ends alerts that wait for another attempt and are no longer true (`FR-16`).
+/// `late` replaces only `late`: it does not tell how the fire before it ended.
+const REPLACE: &str = "
+    UPDATE alert_deliveries
+    SET status = 'failed', finished_at = ?4, last_error = 'replaced by a newer alert'
+    WHERE status = 'pending' AND destination_id = ?1 AND (?3 <> 'late' OR event = 'late')
+      AND fire_id IN (SELECT id FROM schedule_fires WHERE schedule_id = ?2)";
 
 const FIRST_LATE: &str = "
     SELECT id, type FROM alert_destinations
@@ -147,12 +163,25 @@ fn failed_runs(fire: &FireRow) -> Vec<&FireRunRow> {
         .collect()
 }
 
-/// The stored text is already free of secrets.
-fn short_error(run: &FireRunRow) -> String {
-    let text = run.error_summary.as_deref().unwrap_or("no error text");
-    match text.char_indices().nth(MAX_ERROR_CHARS) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text.to_string(),
+/// The kind of error in fixed words. The stored text can quote row data and SQL,
+/// so it stays in Activity (`NFR-3`).
+fn error_kind(run: &FireRunRow) -> &'static str {
+    let summary = run.error_summary.as_deref().unwrap_or_default();
+    match summary.split(':').next().unwrap_or_default() {
+        "WORKER_LOST" => return "the worker stopped",
+        "SERVER_SHUTDOWN" => return "Calma was stopped",
+        "DBT_RUN_TIMEOUT" => return "dbt took too long",
+        "DBT_RUNTIME_UNAVAILABLE" => return "dbt is not available",
+        _ => {}
+    }
+    match run.error_class.as_deref() {
+        Some("transient") => "the connection was lost or timed out",
+        Some("authentication") => "the login was rejected",
+        Some("validation") => "a setting is not valid",
+        Some("schema_drift") => "the source columns changed",
+        Some("upstream") => "the database reported an error",
+        Some("store") => "Calma could not save its own data",
+        _ => "the run failed",
     }
 }
 
@@ -164,7 +193,7 @@ fn webhook_body(event: &str, fire: &FireRow, now: &str) -> serde_json::Value {
                 "kind": run.kind.as_str(),
                 "runId": run.id,
                 "targetName": run.target_name,
-                "error": short_error(run),
+                "error": error_kind(run),
             })
         })
         .collect();
@@ -200,10 +229,11 @@ fn slack_body(event: &str, fire: &FireRow) -> serde_json::Value {
     let runs = failed_runs(fire);
     for run in runs.iter().take(MAX_SLACK_RUNS) {
         text.push_str(&format!(
-            "\n• {} {}: {}",
+            "\n• {} {}: {} (run {})",
             run.kind.as_str(),
             run.target_name,
-            short_error(run)
+            error_kind(run),
+            run.id
         ));
     }
     if runs.len() > MAX_SLACK_RUNS {
@@ -427,12 +457,13 @@ impl AlertRepo for SqliteStore {
             AlertResult::Retry { error, at } => ("pending", Some(error), Some(at)),
             AlertResult::Failed { error } => ("failed", Some(error), None),
         };
-        // The attempt number protects a newer attempt of another process.
+        // The attempt number protects a newer attempt of another process. An alert
+        // that was replaced while it was on its way still counts as sent.
         sqlx::query(
             "UPDATE alert_deliveries
              SET status = ?1, last_error = ?2, next_attempt_at = COALESCE(?3, next_attempt_at),
                  finished_at = CASE ?1 WHEN 'pending' THEN NULL ELSE ?4 END
-             WHERE id = ?5 AND status = 'pending' AND attempts = ?6",
+             WHERE id = ?5 AND (status = 'pending' OR ?1 = 'sent') AND attempts = ?6",
         )
         .bind(status)
         .bind(error)

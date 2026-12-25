@@ -11,7 +11,7 @@ use base64::Engine;
 use calma_core::{ErrorCode, HostAllowlist, SecretCipher};
 use calma_scheduler::{format_time, AlertSender, AlertWorker};
 use calma_store::{AlertDelivery, AlertDestination, AlertRepo, ScheduleRepo, SyncErrorClass};
-use common::{after, t0, Env, HOUR, T0};
+use common::{after, t0, Env, HOUR, ROW_DATA, T0};
 use hmac::{Hmac, Mac};
 use jiff::Timestamp;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -263,7 +263,110 @@ async fn ac_10_alerts_only_on_changes() {
     );
     let all = env.deliveries().await;
     let day = |i: usize| all[i].created_at.parse::<Timestamp>().unwrap().as_second();
-    assert_eq!(day(3) - day(2), 24 * HOUR);
+    assert_eq!(day(3) - day(2), 23 * HOUR);
+}
+
+#[tokio::test]
+async fn ac_10_a_daily_schedule_is_reported_every_day() {
+    let env = Env::new().await;
+    let sender = sender(None);
+    env.destination(&sender, "hook", "webhook", "https://example.com/x")
+        .await;
+    env.schedule("s", "0 0 * * *", &["p1"], false).await;
+    // Every run fails faster than the one before.
+    for (day, secs) in [(0, 4000), (1, 300), (2, 20), (3, 10)] {
+        let start = day * 24 * HOUR;
+        env.tick(after(start)).await;
+        assert!(env.end_sync(after(start + secs), FAILED).await);
+        env.tick(after(start + secs)).await;
+    }
+    assert_eq!(
+        env.events().await,
+        ["failed", "still_failing", "still_failing", "still_failing"]
+    );
+}
+
+#[tokio::test]
+async fn ac_10_a_newer_event_replaces_a_waiting_alert() {
+    let env = Env::new().await;
+    let sender = sender(Some("127.0.0.1"));
+    let receiver = Receiver::new(
+        "127.0.0.1",
+        vec!["503 Service Unavailable".into(), "200 OK".into()],
+    )
+    .await;
+    env.destination(&sender, "hook", "webhook", &receiver.url())
+        .await;
+    let mut schedule = env.schedule("s", "0 * * * *", &["p1"], false).await;
+    schedule.late_after_minutes = Some(1);
+    env.store.update_schedule(&schedule, "ann").await.unwrap();
+
+    env.fire(t0(), FAILED).await;
+    env.send(&sender, after(20)).await; // 503
+                                        // "late" says nothing about the failure before it, so both stay.
+    env.tick(after(HOUR)).await;
+    env.tick(after(HOUR + 90)).await;
+    let waiting = |all: Vec<AlertDelivery>| {
+        all.into_iter()
+            .filter(|d| d.status == "pending")
+            .map(|d| d.event)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(waiting(env.deliveries().await), ["failed", "late"]);
+
+    assert!(env.end_sync(after(HOUR + 100), None).await);
+    env.tick(after(HOUR + 100)).await;
+    let all = env.deliveries().await;
+    assert_eq!(
+        all[0].last_error.as_deref(),
+        Some("replaced by a newer alert")
+    );
+    assert_eq!(waiting(all), ["recovered"]);
+    env.send(&sender, after(HOUR + 101)).await;
+    env.send(&sender, after(48 * HOUR)).await;
+    let types: Vec<_> = receiver
+        .all()
+        .iter()
+        .map(|r| serde_json::from_str::<serde_json::Value>(&r.body).unwrap()["type"].clone())
+        .collect();
+    assert_eq!(types, ["schedule.failed", "schedule.recovered"]);
+}
+
+#[tokio::test]
+async fn ac_13_alerts_carry_no_error_text() {
+    let env = Env::new().await;
+    let sender = sender(None);
+    env.destination(&sender, "hook", "webhook", "https://example.com/x")
+        .await;
+    env.destination(&sender, "chat", "slack", "https://hooks.slack.com/x")
+        .await;
+    env.schedule("s", "0 0 * * *", &["p1"], false).await;
+    env.schedule("d", "0 0 * * *", &[], true).await;
+    env.tick(t0()).await;
+    assert!(env.end_sync(after(1), FAILED).await);
+    assert!(
+        env.end_dbt(
+            after(1),
+            Some(&format!("DBT_RUNTIME_UNAVAILABLE: {ROW_DATA}"))
+        )
+        .await
+    );
+    env.tick(after(2)).await;
+
+    let payloads: Vec<String> = sqlx::query_scalar("SELECT payload_json FROM alert_deliveries")
+        .fetch_all(env.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(payloads.len(), 4);
+    for payload in &payloads {
+        assert!(!payload.contains("jane"), "{payload}");
+        assert!(!payload.contains("toInt64"), "{payload}");
+    }
+    let run = &env.fires("s").await[0].runs[0].id;
+    for text in ["the database reported an error", "dbt is not available"] {
+        assert_eq!(payloads.iter().filter(|p| p.contains(text)).count(), 2);
+    }
+    assert_eq!(payloads.iter().filter(|p| p.contains(run)).count(), 2);
 }
 
 #[tokio::test]
@@ -434,7 +537,7 @@ async fn ac_11_signed_attempts_until_the_receiver_accepts() {
                 "scheduledFor": format_time(t0()), "status": "failed", "errorCode": "RUN_FAILED",
                 "failedRuns": [{
                     "kind": "sync", "runId": run.runs[0].id, "targetName": "p1",
-                    "error": "it failed",
+                    "error": "the database reported an error",
                 }],
             },
         })

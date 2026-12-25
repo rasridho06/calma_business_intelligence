@@ -1171,6 +1171,8 @@ pub struct FireRunRow {
     pub attempt: i64,
     pub status: String,
     pub error_summary: Option<String>,
+    /// `SyncErrorClass` of a sync run.
+    pub error_class: Option<String>,
 }
 
 /// One row of `alert_destinations` (`Spec 03 FR-13`).

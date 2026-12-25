@@ -569,12 +569,14 @@ schedules in the **Schedules** tab or with `/api/v1/schedules`.
 An `admin` adds up to 10 destinations in the **Alerts** tab or with
 `/api/v1/alert-destinations`. Every destination gets a message when a schedule
 
-* starts to fail (`failed`), and again every 24 hours while it keeps failing
+* starts to fail (`failed`), and again about once a day while it keeps failing
   (`still_failing`),
 * works again after a failure (`recovered`),
 * still runs after its own limit in minutes (`late`, optional).
 
-Alerts can be turned off per schedule. Runs outside a schedule send none.
+Alerts can be turned off per schedule. Runs outside a schedule send none. An alert
+names the failed runs and the kind of error. The error text stays in Activity,
+because it can quote row data and SQL.
 
 **Slack:** create an incoming webhook in Slack and paste its URL.
 
@@ -586,7 +588,8 @@ the same `webhook-id`.
 
 **Delivery:** any answer other than `2xx` within 15 seconds counts as a failure.
 Calma tries 6 times within about 8 hours and respects `Retry-After` up to one
-hour. The **Alerts** tab shows the result for 90 days.
+hour. A newer event of the same schedule replaces an alert that still waits. The
+**Alerts** tab shows the newest 50 results; Calma keeps them for 90 days.
 
 **Allowed hosts:** a destination needs HTTPS and a public address. Calma checks
 every address of the host before each attempt, does not follow redirects, and

@@ -158,7 +158,7 @@ impl Env {
                 bytes_written: 0,
                 rows_skipped_null_cursor: 0,
                 cursor_after: None,
-                error_summary: error.map(|_| "it failed".into()),
+                error_summary: error.map(|_| ROW_DATA.into()),
                 error_class: error,
                 target_schema_snapshot_json: None,
                 finished_at: now,
@@ -194,6 +194,10 @@ impl Env {
         true
     }
 }
+
+/// A database error that quotes a value and a statement (`NFR-3`).
+pub const ROW_DATA: &str =
+    "Cannot parse string 'jane@example.com' as Int64: while executing 'SELECT toInt64(email)'";
 
 pub fn attempts(fire: &FireRow, target: &str) -> usize {
     fire.runs.iter().filter(|r| r.target_id == target).count()
