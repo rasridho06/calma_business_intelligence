@@ -15,6 +15,11 @@ pub enum EngineError {
     /// The host of the connector is not covered by the allowlist, or it
     /// resolves to a forbidden address (`FR-6`, `EC-13`).
     HostNotAllowed(String),
+    /// The host name could not be resolved for the allowlist check. A typing
+    /// error for the person who saves it, a lost connection for a sync.
+    HostUnresolved(String),
+    /// A stored setting that can never work, for example a missing username.
+    InvalidConfig(String),
     /// The connection could not be established.
     Connection(String),
     /// The credentials were rejected by the source system.
@@ -41,10 +46,10 @@ impl EngineError {
     /// client and stored in `connectors.last_error`.
     pub fn into_api_error(self) -> ApiError {
         match self {
-            EngineError::HostNotAllowed(message) => {
+            EngineError::HostNotAllowed(message) | EngineError::HostUnresolved(message) => {
                 ApiError::new(400, ErrorCode::ValidationError, message)
             }
-            EngineError::Connection(message) => {
+            EngineError::Connection(message) | EngineError::InvalidConfig(message) => {
                 ApiError::new(502, ErrorCode::UpstreamError, message)
             }
             EngineError::Authentication(message) => {

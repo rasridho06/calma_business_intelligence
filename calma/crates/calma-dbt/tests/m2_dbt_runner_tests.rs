@@ -503,6 +503,41 @@ async fn dbt_worker_enforces_host_allowlist_toctou_local_path_and_reaps_stale_ru
         .unwrap_or("")
         .contains("Python"));
 
+    // Spec 03 EC-4: a scheduled run has no check before it is added, so the
+    // worker records the code of a missing runtime.
+    std::fs::remove_file(local_proj.join("models/evil.py")).unwrap();
+    let mut cfg_no_python = cfg.clone();
+    cfg_no_python.host_allowlist = None;
+    cfg_no_python.python_bin = Some(PathBuf::from("/nonexistent/calma-missing-python"));
+    let worker3 = DbtWorker::new(
+        Arc::clone(&store),
+        cfg_no_python,
+        Arc::clone(&cipher),
+        DbtWorkerConfig::default(),
+    );
+    store
+        .enqueue_dbt_run(&NewDbtRun {
+            id: "r-runtime".into(),
+            project_id: "p1".into(),
+            command: DbtCommand::Build,
+            select_expr: None,
+            exclude_expr: None,
+            full_refresh: false,
+            timeout_secs: 60,
+            triggered_by: "u1".into(),
+            created_at: now.into(),
+        })
+        .await
+        .unwrap();
+    assert!(worker3.run_once(&sd_rx).await.unwrap());
+    let (r_runtime, _) = store.get_dbt_run("r-runtime").await.unwrap().unwrap();
+    assert_eq!(r_runtime.status, DbtRunStatus::Failed);
+    let summary = r_runtime.error_summary.unwrap_or_default();
+    assert!(
+        summary.starts_with("DBT_RUNTIME_UNAVAILABLE: "),
+        "{summary}"
+    );
+
     // 3. AC-7: Reap stale running run as WORKER_LOST
     store
         .enqueue_dbt_run(&NewDbtRun {

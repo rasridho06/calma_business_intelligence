@@ -397,7 +397,8 @@ where
                     error = %redact_secret(&err.to_string(), &secret),
                     "dbt run failed prior to completion"
                 );
-                self.fail_run_early(&run, &secret, err.to_string()).await;
+                self.fail_run_early(&run, &secret, early_error_summary(&err))
+                    .await;
             }
         }
     }
@@ -908,5 +909,13 @@ fn map_subprocess_outcome(
         SubprocessOutcome::ServerShutdown => {
             (DbtRunStatus::Failed, Some("SERVER_SHUTDOWN".to_string()))
         }
+    }
+}
+
+/// `Spec 03 EC-4`: a missing runtime is recorded with its code.
+fn early_error_summary(err: &DbtError) -> String {
+    match err {
+        DbtError::RuntimeUnavailable(message) => format!("DBT_RUNTIME_UNAVAILABLE: {message}"),
+        other => other.to_string(),
     }
 }

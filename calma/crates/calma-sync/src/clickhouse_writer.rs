@@ -97,8 +97,12 @@ pub fn staging_table_name(target: &str, run_seq: i64) -> Result<String, SyncErro
 
 fn map_engine_error(err: EngineError) -> SyncError {
     match err {
-        EngineError::HostNotAllowed(msg) => SyncError::Validation(msg),
-        EngineError::Connection(msg) => SyncError::Connection(msg),
+        EngineError::HostNotAllowed(msg) | EngineError::InvalidConfig(msg) => {
+            SyncError::Validation(msg)
+        }
+        EngineError::Connection(msg) | EngineError::HostUnresolved(msg) => {
+            SyncError::Connection(msg)
+        }
         EngineError::Authentication(msg) => SyncError::Authentication(msg),
         EngineError::NotReadOnly(msg) => SyncError::Validation(msg),
         EngineError::TableNotQueryable(msg) => SyncError::Validation(msg),
