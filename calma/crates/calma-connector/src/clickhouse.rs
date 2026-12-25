@@ -84,10 +84,9 @@ pub fn resolve_port(connector: &ConnectorRecord) -> EngineResult<u16> {
         } else {
             DEFAULT_CLICKHOUSE_HTTP_PORT
         }),
-        Some(value) => u16::try_from(value)
-            .ok()
-            .filter(|&p| p > 0)
-            .ok_or_else(|| EngineError::Connection(format!("invalid ClickHouse port '{value}'"))),
+        Some(value) => u16::try_from(value).ok().filter(|&p| p > 0).ok_or_else(|| {
+            EngineError::InvalidConfig(format!("invalid ClickHouse port '{value}'"))
+        }),
     }
 }
 
@@ -226,13 +225,13 @@ fn build_auth_headers(username: Option<&str>, secret: &str) -> EngineResult<Head
     let mut headers = HeaderMap::new();
     if let Some(user) = username.filter(|u| !u.is_empty()) {
         let value = HeaderValue::from_str(user).map_err(|_| {
-            EngineError::Connection("invalid characters in ClickHouse username".to_string())
+            EngineError::InvalidConfig("invalid characters in ClickHouse username".to_string())
         })?;
         headers.insert("X-ClickHouse-User", value);
     }
     if !secret.is_empty() {
         let value = HeaderValue::from_str(secret).map_err(|_| {
-            EngineError::Connection("invalid characters in ClickHouse password".to_string())
+            EngineError::InvalidConfig("invalid characters in ClickHouse password".to_string())
         })?;
         headers.insert("X-ClickHouse-Key", value);
     }

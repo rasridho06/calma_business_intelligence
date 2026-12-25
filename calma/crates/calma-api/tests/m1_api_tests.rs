@@ -1239,34 +1239,37 @@ async fn connector_host_resolving_to_a_forbidden_address_is_rejected() {
     let cookie = app.login("ops@example.com", "StrongPass!2026").await;
 
     // `localhost` resolves to `127.0.0.1`, which the allowlist does not cover.
-    let response = app
-        .send(with_origin(
-            with_cookie(
-                json_request(
-                    "POST",
-                    "/api/v1/connectors",
-                    serde_json::json!({
-                        "name": "pg-local",
-                        "type": "postgres",
-                        "host": "localhost",
-                        "port": 5432,
-                    }),
+    // A name that does not exist is a typing error, not an upstream failure.
+    for host in ["localhost", "nowhere.invalid"] {
+        let response = app
+            .send(with_origin(
+                with_cookie(
+                    json_request(
+                        "POST",
+                        "/api/v1/connectors",
+                        serde_json::json!({
+                            "name": "pg-local",
+                            "type": "postgres",
+                            "host": host,
+                            "port": 5432,
+                        }),
+                    ),
+                    &cookie,
                 ),
-                &cookie,
-            ),
-            ORIGIN,
-        ))
-        .await;
-    assert_eq!(
-        response.status,
-        StatusCode::BAD_REQUEST,
-        "a forbidden host must be rejected: {}",
-        response.text()
-    );
-    assert_eq!(
-        response.json()["error"]["code"],
-        serde_json::json!("VALIDATION_ERROR")
-    );
+                ORIGIN,
+            ))
+            .await;
+        assert_eq!(
+            response.status,
+            StatusCode::BAD_REQUEST,
+            "{host} must be rejected: {}",
+            response.text()
+        );
+        assert_eq!(
+            response.json()["error"]["code"],
+            serde_json::json!("VALIDATION_ERROR")
+        );
+    }
 
     // An explicitly allowed host name is still accepted.
     let response = app

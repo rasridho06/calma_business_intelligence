@@ -42,7 +42,7 @@ async fn postgres_that_says(code: &'static str) -> u16 {
     port
 }
 
-async fn class_of_a_sync_from(port: u16) -> (String, String) {
+async fn class_of_a_sync_from(host: &str, username: &str, port: u16) -> (String, String) {
     let dir = TempDir::new().unwrap();
     let store = Arc::new(
         SqliteStore::connect(&dir.path().join("calma.db"))
@@ -62,7 +62,7 @@ async fn class_of_a_sync_from(port: u16) -> (String, String) {
             "INSERT INTO connectors
                  (id, name, type, host, port, database_name, username, password_ciphertext,
                   password_nonce, key_id, created_by, created_at, updated_at)
-             VALUES (?1, ?1, ?2, '127.0.0.1', ?3, 'app', 'calma', ?4, ?5, ?6, 'ann', 'T', 'T')",
+             VALUES (?1, ?1, ?2, ?7, ?3, 'app', ?8, ?4, ?5, ?6, 'ann', 'T', 'T')",
         )
         .bind(id)
         .bind(kind)
@@ -70,6 +70,8 @@ async fn class_of_a_sync_from(port: u16) -> (String, String) {
         .bind(&secret.ciphertext)
         .bind(secret.nonce.to_vec())
         .bind(&secret.key_id)
+        .bind(host)
+        .bind(username)
         .execute(store.pool())
         .await
         .unwrap();
@@ -126,15 +128,40 @@ async fn a_failed_sync_stores_what_the_scheduler_needs_to_know() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         listener.local_addr().unwrap().port()
     };
-    for (port, expected) in [
-        (nobody, "transient"),
-        (postgres_that_says("57P03").await, "transient"), // starting up
-        (postgres_that_says("53300").await, "transient"), // too many connections
-        (postgres_that_says("28P01").await, "authentication"),
-        (postgres_that_says("3D000").await, "upstream"), // no such database
+    let local = "127.0.0.1";
+    for (host, username, port, expected) in [
+        (local, "calma", nobody, "transient"),
+        ("nowhere.invalid", "calma", nobody, "transient"),
+        // Settings that cannot work are not tried again.
+        (local, "", nobody, "validation"),
+        ("not a host", "calma", nobody, "validation"),
+        (
+            local,
+            "calma",
+            postgres_that_says("57P03").await,
+            "transient",
+        ), // starting up
+        (
+            local,
+            "calma",
+            postgres_that_says("53300").await,
+            "transient",
+        ), // too many connections
+        (
+            local,
+            "calma",
+            postgres_that_says("28P01").await,
+            "authentication",
+        ),
+        (
+            local,
+            "calma",
+            postgres_that_says("3D000").await,
+            "upstream",
+        ), // no such database
     ] {
-        let (class, summary) = class_of_a_sync_from(port).await;
-        assert_eq!(class, expected, "{summary}");
+        let (class, summary) = class_of_a_sync_from(host, username, port).await;
+        assert_eq!(class, expected, "{host}: {summary}");
         assert!(!summary.contains("not-the-password"));
     }
 }

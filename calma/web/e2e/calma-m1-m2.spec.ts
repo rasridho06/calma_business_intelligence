@@ -802,6 +802,17 @@ test.describe.serial("Calma Spec 01B process tracking", () => {
       await history.getByRole("button", { name: "Changes" }).click();
       await expect(history.locator("details")).toHaveCount(4);
 
+      // The filter of the full list is hidden for one object and must not apply.
+      await history.getByRole("button", { name: "Show all activity" }).click();
+      const all = page.getByRole("region", { name: "Activity", exact: true });
+      await all.getByLabel("Changed object").selectOption({ label: "Connector" });
+      await all.getByRole("button", { name: "Runs", exact: true }).click();
+      const scheduled = all.locator("details").filter({ hasText: "Schedule nightly" });
+      await scheduled.locator("summary").click();
+      await scheduled.getByRole("button", { name: "nightly" }).click();
+      await history.getByRole("button", { name: "Changes" }).click();
+      await expect(history.locator("details")).toHaveCount(4);
+
       await page.getByRole("button", { name: "Schedules", exact: true }).click();
       await card.getByRole("button", { name: "Delete" }).click();
       await card.getByRole("button", { name: "Confirm delete" }).click();

@@ -356,6 +356,8 @@ export function ActivityPanel({
   };
 
   const targetId = target?.id ?? "";
+  // Its select is shown only for the full list.
+  const changedType = target === null ? targetType : "";
   const from = target?.during?.createdAt ?? "";
   const to = target?.during?.finishedAt ?? "";
   const load = useCallback(
@@ -376,7 +378,7 @@ export function ActivityPanel({
           setFires(append(page.items));
           setNextCursor(page.nextCursor);
         } else {
-          const page = await listChanges({ targetId, targetType: target === null ? targetType : "", cursor });
+          const page = await listChanges({ targetId, targetType: changedType, cursor });
           if (request !== latest.current) return;
           setChanges(append(page.items));
           setNextCursor(page.nextCursor);
@@ -387,7 +389,7 @@ export function ActivityPanel({
         if (request === latest.current) setLoading(false);
       }
     },
-    [view, targetId, from, to, status, targetType],
+    [view, targetId, from, to, status, changedType],
   );
 
   useEffect(() => {

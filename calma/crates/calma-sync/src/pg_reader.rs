@@ -86,8 +86,12 @@ pub fn bind_cursor_params<'q>(
 
 pub(crate) fn map_engine_error(err: EngineError) -> SyncError {
     match err {
-        EngineError::HostNotAllowed(msg) => SyncError::Validation(msg),
-        EngineError::Connection(msg) => SyncError::Connection(msg),
+        EngineError::HostNotAllowed(msg) | EngineError::InvalidConfig(msg) => {
+            SyncError::Validation(msg)
+        }
+        EngineError::Connection(msg) | EngineError::HostUnresolved(msg) => {
+            SyncError::Connection(msg)
+        }
         EngineError::Authentication(msg) => SyncError::Authentication(msg),
         EngineError::NotReadOnly(msg) => SyncError::Validation(msg),
         EngineError::TableNotQueryable(msg) => SyncError::Validation(msg),

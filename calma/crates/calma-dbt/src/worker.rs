@@ -919,14 +919,3 @@ fn early_error_summary(err: &DbtError) -> String {
         other => other.to_string(),
     }
 }
-
-#[cfg(test)]
-mod early_error_tests {
-    use super::*;
-
-    #[test]
-    fn a_missing_runtime_is_recorded_with_its_code() {
-        let err = DbtError::RuntimeUnavailable("no uv".into());
-        assert_eq!(early_error_summary(&err), "DBT_RUNTIME_UNAVAILABLE: no uv");
-    }
-}

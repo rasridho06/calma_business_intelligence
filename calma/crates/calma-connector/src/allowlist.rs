@@ -51,7 +51,7 @@ pub async fn ensure_host_allowed(
     let addresses = tokio::net::lookup_host((host, port))
         .await
         .map_err(|_| {
-            EngineError::Connection("the connector host could not be resolved".to_string())
+            EngineError::HostUnresolved("the connector host could not be resolved".to_string())
         })?
         .map(|address| address.ip())
         .collect::<Vec<IpAddr>>();
