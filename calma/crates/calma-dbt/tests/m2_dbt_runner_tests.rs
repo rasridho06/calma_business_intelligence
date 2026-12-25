@@ -23,6 +23,7 @@ fn test_app_config(data_dir: PathBuf) -> AppConfig {
         port: 8080,
         master_key: [0x11; 32],
         host_allowlist: None,
+        alert_host_allowlist: None,
         bootstrap_token: None,
         allowed_origins: vec![],
         session_ttl_secs: 3600,

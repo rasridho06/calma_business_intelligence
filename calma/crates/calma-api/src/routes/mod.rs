@@ -1,6 +1,7 @@
 //! The `/api/v1` routes of the Calma control plane.
 
 pub mod activity;
+pub mod alerts;
 pub mod auth;
 pub mod connectors;
 pub mod contracts;
@@ -75,6 +76,19 @@ pub fn build_api_router(state: AppState) -> Router {
     let admin_routes = Router::new()
         .route("/v1/users", get(users::list_users).post(users::create_user))
         .route("/v1/users/{id}", patch(users::update_user))
+        .route(
+            "/v1/alert-destinations",
+            get(alerts::list_destinations).post(alerts::create_destination),
+        )
+        .route(
+            "/v1/alert-destinations/{id}",
+            patch(alerts::update_destination).delete(alerts::delete_destination),
+        )
+        .route(
+            "/v1/alert-destinations/{id}/test",
+            post(alerts::test_destination),
+        )
+        .route("/v1/alert-deliveries", get(alerts::list_deliveries))
         .route(
             "/v1/connectors/{id}/tables/{table_id}",
             patch(connectors::toggle_table_queryable),

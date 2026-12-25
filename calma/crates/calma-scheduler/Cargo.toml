@@ -3,14 +3,19 @@ name = "calma-scheduler"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Calma scheduler: decides when to add sync and dbt runs to their queues (Calma Spec 03)."
+description = "Calma scheduler: adds due sync and dbt runs to their queues and sends alerts (Calma Spec 03)."
 
 [dependencies]
 calma-core = { workspace = true }
 calma-store = { workspace = true }
 
+base64 = { workspace = true }
 croner = { workspace = true }
+futures-util = { workspace = true }
+hmac = { workspace = true }
 jiff = { workspace = true }
+reqwest = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 

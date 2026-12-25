@@ -74,8 +74,12 @@ pub struct HostAllowlist {
 
 impl HostAllowlist {
     pub fn parse(raw: &str) -> Result<Self, String> {
+        Self::parse_variable("CALMA_CONNECTOR_HOST_ALLOWLIST", raw)
+    }
+
+    fn parse_variable(variable: &str, raw: &str) -> Result<Self, String> {
         if raw.trim().is_empty() {
-            return Err("CALMA_CONNECTOR_HOST_ALLOWLIST must not be empty".to_string());
+            return Err(format!("{variable} must not be empty"));
         }
 
         let mut networks = Vec::new();
@@ -84,29 +88,27 @@ impl HostAllowlist {
         for part in raw.split(',') {
             let token = part.trim();
             if token.is_empty() {
-                return Err("CALMA_CONNECTOR_HOST_ALLOWLIST contains an empty entry".to_string());
+                return Err(format!("{variable} contains an empty entry"));
             }
 
             if token.contains('/') {
-                let net = token.parse::<IpNet>().map_err(|_| {
-                    format!("CALMA_CONNECTOR_HOST_ALLOWLIST contains invalid CIDR entry '{token}'")
-                })?;
+                let net = token
+                    .parse::<IpNet>()
+                    .map_err(|_| format!("{variable} contains invalid CIDR entry '{token}'"))?;
                 networks.push(net);
             } else if let Ok(ip) = token.parse::<IpAddr>() {
                 networks.push(IpNet::from(ip));
             } else {
                 let host = token.to_ascii_lowercase();
                 if !is_valid_hostname(&host) {
-                    return Err(format!(
-                        "CALMA_CONNECTOR_HOST_ALLOWLIST contains invalid host entry '{token}'"
-                    ));
+                    return Err(format!("{variable} contains invalid host entry '{token}'"));
                 }
                 hosts.push(host);
             }
         }
 
         if networks.is_empty() && hosts.is_empty() {
-            return Err("CALMA_CONNECTOR_HOST_ALLOWLIST must not be empty".to_string());
+            return Err(format!("{variable} must not be empty"));
         }
 
         Ok(Self { networks, hosts })
@@ -159,6 +161,9 @@ pub struct AppConfig {
     pub port: u16,
     pub master_key: [u8; 32],
     pub host_allowlist: Option<HostAllowlist>,
+    /// Alert destinations that may have a private address or use plain HTTP
+    /// (`Spec 03 FR-17`). Unset means none, in every mode.
+    pub alert_host_allowlist: Option<HostAllowlist>,
     pub allowed_origins: Vec<String>,
     pub session_ttl_secs: u64,
     pub bootstrap_token: Option<SecretString>,
@@ -187,6 +192,7 @@ impl fmt::Debug for AppConfig {
             .field("port", &self.port)
             .field("master_key", &"[REDACTED]")
             .field("host_allowlist", &self.host_allowlist)
+            .field("alert_host_allowlist", &self.alert_host_allowlist)
             .field("allowed_origins", &self.allowed_origins)
             .field("session_ttl_secs", &self.session_ttl_secs)
             .field("bootstrap_token", &self.bootstrap_token)
@@ -266,6 +272,12 @@ impl AppConfig {
             }
         };
 
+        let alert_host_allowlist = env
+            .get("CALMA_ALERT_HOST_ALLOWLIST")
+            .filter(|raw| !raw.trim().is_empty())
+            .map(|raw| HostAllowlist::parse_variable("CALMA_ALERT_HOST_ALLOWLIST", raw))
+            .transpose()?;
+
         let allowed_origins = env
             .get("CALMA_ALLOWED_ORIGINS")
             .map(|raw| {
@@ -336,6 +348,7 @@ impl AppConfig {
             port,
             master_key,
             host_allowlist,
+            alert_host_allowlist,
             allowed_origins,
             session_ttl_secs,
             bootstrap_token,

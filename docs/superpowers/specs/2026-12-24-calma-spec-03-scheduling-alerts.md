@@ -82,9 +82,10 @@ Approval of this spec also approves these choices:
 ### Alerts
 - FR-13: `admin` MUST be able to manage up to 10 alert destinations of type `webhook` or `slack`. URLs and signing secrets MUST be encrypted with the existing `SecretCipher` and MUST NOT be returned by the API. A `slack` URL MUST have the host `hooks.slack.com`. Changes MUST write an audit event with the name and host only; like events about users, they are not part of Activity. `POST /api/v1/alert-destinations/{id}/test` MUST send a test message.
 - FR-14: Calma MUST create alerts for a schedule with `alertsEnabled` (default `true`) when: a fire ends as `failed` and the previous finished fire did not, or there is none (`failed`); fires keep failing and 24 hours passed since the last `failed` or `still_failing` alert (`still_failing`); a fire succeeds after a failure (`recovered`); or a fire is open longer than the optional `lateAfterMinutes` (`late`, once per fire). Statuses `missed`, `skipped_overlap`, and `cancelled` MUST NOT create alerts or count as finished.
+  The 24 hours count per destination, so one that was added during a failure gets its first alert with the next failed fire. "Run now" of a schedule creates a fire and therefore alerts like any other.
 - FR-15: Alert rows MUST be created in the same transaction as the status change that causes them, one per enabled destination, unique on fire, event, and destination.
-- FR-16: Delivery MUST use a 15-second timeout and at most 6 attempts, after 0 s, 5 s, 5 min, 30 min, 2 h, and 5 h. HTTP 2xx is success; every other status, including redirects, is a failure. `Retry-After` MUST be respected up to 1 hour. Webhooks MUST be signed as defined by Standard Webhooks (`webhook-id`, `webhook-timestamp`, `webhook-signature`, HMAC-SHA256), with the same ID on every attempt.
-- FR-17: Before each attempt, Calma MUST resolve the destination host, reject it if any address is not a public one, connect only to the checked addresses, use no proxy, and never follow redirects. Not public are private, loopback, link-local, multicast, unspecified, and reserved addresses, `100.64.0.0/10`, IPv6 unique local addresses, and IPv6 addresses that contain such an IPv4 address (IPv4-mapped and `64:ff9b::/96`). `CALMA_ALERT_HOST_ALLOWLIST` MAY permit named hosts or networks. Destinations MUST use HTTPS unless their host is on that list. Response bodies MUST NOT be stored or shown.
+- FR-16: Delivery MUST use a 15-second timeout and at most 6 attempts, after 0 s, 5 s, 5 min, 30 min, 2 h, and 5 h, each counted from the end of the attempt before it. HTTP 2xx is success; every other status, including redirects, is a failure. `Retry-After` MUST be respected up to 1 hour. Webhooks MUST be signed as defined by Standard Webhooks (`webhook-id`, `webhook-timestamp`, `webhook-signature`, HMAC-SHA256), with the same ID on every attempt.
+- FR-17: Before each attempt, Calma MUST resolve the destination host, reject it if any address is not a public one, connect only to the checked addresses, use no proxy, and never follow redirects. Not public are private, loopback, link-local, multicast, unspecified, and reserved addresses, `100.64.0.0/10`, IPv6 unique local addresses, and IPv6 addresses that contain such an IPv4 address (IPv4-mapped and `64:ff9b::/96`). `CALMA_ALERT_HOST_ALLOWLIST` MAY permit named hosts or networks. Destinations MUST use HTTPS unless their host, as written in the URL, is on that list. Response bodies MUST NOT be stored or shown.
 
 ### UI
 - FR-18: The SPA MUST provide a Schedules screen for `admin` and `editor`: create, edit, pause, resume, delete, run now, and the next five occurrences in the schedule's time zone and in UTC. Each schedule MUST link to its history in Activity.
@@ -262,8 +263,8 @@ interface ScheduleInput {
     select?: string;
     exclude?: string;
   } | null;
-  alertsEnabled?: boolean; // default true; from M2
-  lateAfterMinutes?: number | null; // 1–1440; from M2
+  alertsEnabled?: boolean; // default true
+  lateAfterMinutes?: number | null; // 1–1440
   paused?: boolean; // default false
   ownerId?: string; // default: the creator
 }
@@ -294,7 +295,7 @@ interface AlertDestinationInput {
   name: string;
   type: "webhook" | "slack";
   url?: string; // write-only; required on create
-  signingSecret?: string; // write-only; required on create for webhook, 24–64 random bytes, base64
+  signingSecret?: string; // write-only; required on create for webhook, 24–64 random bytes, base64, also with the prefix "whsec_"
   enabled?: boolean;
 }
 
@@ -310,6 +311,7 @@ interface AlertDeliveryDto {
   id: string;
   destinationId: string;
   fireId: string;
+  scheduleName: string;
   event: AlertEvent;
   status: "pending" | "sent" | "failed";
   attempts: number;
@@ -323,12 +325,14 @@ type AlertEvent = "failed" | "still_failing" | "recovered" | "late";
 interface AlertPayload {
   type: `schedule.${AlertEvent}` | "test";
   timestamp: string;
+  // Empty for a test message.
   data: {
     scheduleId: string;
     scheduleName: string;
     fireId: string;
     scheduledFor: string;
     status: string;
+    errorCode: "RUN_FAILED" | "TARGET_BUSY" | null;
     failedRuns: { kind: string; runId: string; targetName: string; error: string }[];
   };
 }
@@ -415,6 +419,7 @@ Times are RFC 3339 UTC text, as in the existing tables.
 | `attempts`, `next_attempt_at` | INTEGER, TEXT | Used by the delivery loop |
 | `last_error` | TEXT | Null; no URL, address, or response body |
 | `created_at` | TEXT | Not null |
+| `finished_at` | TEXT | Null while pending; start of the 90 days of `NFR-5` |
 
 ---
 

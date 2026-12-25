@@ -1031,6 +1031,15 @@ pub enum RunKind {
     Dbt,
 }
 
+impl RunKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RunKind::Sync => "sync",
+            RunKind::Dbt => "dbt",
+        }
+    }
+}
+
 /// Which runs to return, newest first. `before` is the last row of the
 /// previous page.
 #[derive(Debug, Clone, Default)]
@@ -1114,6 +1123,9 @@ pub struct Schedule {
     pub timezone: String,
     pub targets: ScheduleTargets,
     pub paused: bool,
+    pub alerts_enabled: bool,
+    /// Minutes until an open fire counts as late, 1–1440.
+    pub late_after_minutes: Option<i64>,
     /// `None` while paused.
     pub next_fire_at: Option<String>,
     pub owner_id: String,
@@ -1159,4 +1171,56 @@ pub struct FireRunRow {
     pub attempt: i64,
     pub status: String,
     pub error_summary: Option<String>,
+}
+
+/// One row of `alert_destinations` (`Spec 03 FR-13`).
+#[derive(Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct AlertDestination {
+    pub id: String,
+    pub name: String,
+    /// `webhook` or `slack`.
+    #[sqlx(rename = "type")]
+    pub kind: String,
+    pub url_ciphertext: Vec<u8>,
+    pub url_nonce: Vec<u8>,
+    pub secret_ciphertext: Option<Vec<u8>>,
+    pub secret_nonce: Option<Vec<u8>>,
+    pub url_host: String,
+    pub enabled: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// One alert for one destination, without its content.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct AlertDelivery {
+    pub id: String,
+    pub destination_id: String,
+    pub destination_name: String,
+    pub fire_id: String,
+    pub schedule_name: String,
+    pub event: String,
+    pub status: String,
+    pub attempts: i64,
+    pub last_error: Option<String>,
+    pub created_at: String,
+}
+
+/// An alert that this process must send now.
+#[derive(Clone)]
+pub struct DueAlert {
+    pub id: String,
+    /// The exact body of every attempt.
+    pub payload_json: String,
+    /// Counts from 1.
+    pub attempt: i64,
+    pub destination: AlertDestination,
+}
+
+/// How an attempt to send an alert ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlertResult {
+    Sent,
+    Retry { error: String, at: String },
+    Failed { error: String },
 }

@@ -102,6 +102,14 @@ fn prod_rejects_missing_empty_or_malformed_allowlist() {
             "for {bad:?}, got: {err}"
         );
     }
+
+    // `Spec 03 FR-17`: optional, but a wrong value names its own variable.
+    let mut env = base_prod_env();
+    let config = AppConfig::from_env_map(&env).unwrap();
+    assert!(config.alert_host_allowlist.is_none());
+    env.insert("CALMA_ALERT_HOST_ALLOWLIST".into(), "10.0.0.1/99".into());
+    let err = AppConfig::from_env_map(&env).unwrap_err();
+    assert!(err.contains("CALMA_ALERT_HOST_ALLOWLIST"), "got: {err}");
 }
 
 #[test]

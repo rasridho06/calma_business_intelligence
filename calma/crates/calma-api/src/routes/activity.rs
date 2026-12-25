@@ -287,13 +287,6 @@ struct FireRunDto {
     error_summary: Option<String>,
 }
 
-fn kind_name(kind: RunKind) -> &'static str {
-    match kind {
-        RunKind::Sync => "sync",
-        RunKind::Dbt => "dbt",
-    }
-}
-
 impl From<FireRow> for FireDto {
     fn from(row: FireRow) -> Self {
         Self {
@@ -312,7 +305,7 @@ impl From<FireRow> for FireDto {
                 .runs
                 .into_iter()
                 .map(|run| FireRunDto {
-                    kind: kind_name(run.kind),
+                    kind: run.kind.as_str(),
                     run_id: run.id,
                     target_id: run.target_id,
                     target_name: run.target_name,
@@ -404,7 +397,7 @@ impl RunDto {
         };
         Ok(Self {
             id: row.id,
-            kind: kind_name(row.kind),
+            kind: row.kind.as_str(),
             process: ProcessDto {
                 id: row.process_id,
                 name: row.process_name,

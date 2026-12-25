@@ -27,10 +27,10 @@ import type { StructuredError } from "./SyncPipelinesPanel";
 
 const TIME_ZONES = [...new Set(["UTC", ...Intl.supportedValuesOf("timeZone")])];
 
-const fieldClass =
+export const fieldClass =
   "w-full min-w-0 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 shadow-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-200";
-const labelClass = "text-xs font-medium text-slate-700";
-const buttonClass =
+export const labelClass = "text-xs font-medium text-slate-700";
+export const buttonClass =
   "rounded-md border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60";
 
 interface Draft {
@@ -44,6 +44,9 @@ interface Draft {
   dbtCommand: "run" | "test" | "build";
   dbtSelect: string;
   dbtExclude: string;
+  alertsEnabled: boolean;
+  /** Empty means no limit. */
+  lateAfterMinutes: string;
 }
 
 function emptyDraft(user: UserDto): Draft {
@@ -58,6 +61,8 @@ function emptyDraft(user: UserDto): Draft {
     dbtCommand: "build",
     dbtSelect: "",
     dbtExclude: "",
+    alertsEnabled: true,
+    lateAfterMinutes: "",
   };
 }
 
@@ -73,6 +78,8 @@ function toDraft(schedule: ScheduleDto): Draft {
     dbtCommand: schedule.dbt?.command ?? "build",
     dbtSelect: schedule.dbt?.select ?? "",
     dbtExclude: schedule.dbt?.exclude ?? "",
+    alertsEnabled: schedule.alertsEnabled,
+    lateAfterMinutes: String(schedule.lateAfterMinutes ?? ""),
   };
 }
 
@@ -93,6 +100,8 @@ function toInput(draft: Draft): ScheduleInput {
             select: draft.dbtSelect.trim() || null,
             exclude: draft.dbtExclude.trim() || null,
           },
+    alertsEnabled: draft.alertsEnabled,
+    lateAfterMinutes: draft.lateAfterMinutes === "" ? null : Number(draft.lateAfterMinutes),
   };
 }
 
@@ -447,6 +456,33 @@ export function SchedulesPanel({
             </div>
           </div>
 
+          <div className="flex flex-wrap items-end gap-x-6 gap-y-3">
+            <label className="flex items-center gap-2 py-1.5 text-sm text-slate-800">
+              <input
+                type="checkbox"
+                checked={draft.alertsEnabled}
+                onChange={(e) => change({ alertsEnabled: e.target.checked })}
+              />
+              Send alerts
+            </label>
+            {draft.alertsEnabled && (
+              <div className="flex flex-col gap-1">
+                <label htmlFor="schedule-late" className={labelClass}>
+                  Also when still running after (minutes, optional)
+                </label>
+                <input
+                  id="schedule-late"
+                  type="number"
+                  min={1}
+                  max={1440}
+                  value={draft.lateAfterMinutes}
+                  onChange={(e) => change({ lateAfterMinutes: e.target.value })}
+                  className={fieldClass}
+                />
+              </div>
+            )}
+          </div>
+
           {saveError !== null && <ErrorAlert error={saveError} />}
           <div className="flex gap-2">
             <button
@@ -511,6 +547,11 @@ export function SchedulesPanel({
                     {s.paused && (
                       <span className="rounded-full bg-amber-50 px-2 py-0.5 font-semibold text-amber-800 ring-1 ring-amber-200">
                         Paused
+                      </span>
+                    )}
+                    {!s.alertsEnabled && (
+                      <span className="rounded-full bg-slate-100 px-2 py-0.5 font-semibold text-slate-700 ring-1 ring-slate-200">
+                        Alerts off
                       </span>
                     )}
                   </div>

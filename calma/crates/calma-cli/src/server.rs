@@ -14,7 +14,7 @@ use calma_api::{build_api_router, hash_bootstrap_token, AppState};
 use calma_auth::{hash_password, normalize_email, LoginRateLimiter};
 use calma_core::{AppConfig, SecretCipher};
 use calma_dbt::{DbtWorker, DbtWorkerConfig};
-use calma_scheduler::Scheduler;
+use calma_scheduler::{AlertSender, AlertWorker, Scheduler};
 use calma_store::{SqliteStore, User, UserRepo, UserRole};
 use calma_sync::{SyncWorker, WorkerConfig};
 use rand::{rngs::OsRng, RngCore};
@@ -103,8 +103,13 @@ fn spawn_workers(config: &AppConfig, store: &SqliteStore) -> WorkerTask {
     let (worker_tx, sync_rx) = tokio::sync::watch::channel(false);
     let dbt_rx = worker_tx.subscribe();
     let scheduler_rx = worker_tx.subscribe();
+    let alerts_rx = worker_tx.subscribe();
     let scheduler = Scheduler::new(Arc::new(store.clone()));
     let cipher = Arc::new(SecretCipher::from_key_bytes(config.master_key));
+    let alert_worker = AlertWorker::new(
+        Arc::new(store.clone()),
+        AlertSender::new(cipher.clone(), config.alert_host_allowlist.clone()),
+    );
     let sync_worker = SyncWorker::new(
         Arc::new(store.clone()),
         Arc::clone(&cipher),
@@ -134,7 +139,11 @@ fn spawn_workers(config: &AppConfig, store: &SqliteStore) -> WorkerTask {
             scheduler.run(scheduler_rx).await;
             Ok(())
         };
-        tokio::try_join!(sync_fut, dbt_fut, scheduler_fut)?;
+        let alerts_fut = async {
+            alert_worker.run(alerts_rx).await;
+            Ok(())
+        };
+        tokio::try_join!(sync_fut, dbt_fut, scheduler_fut, alerts_fut)?;
         Ok(())
     });
     (worker_tx, handle)

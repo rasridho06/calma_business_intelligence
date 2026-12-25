@@ -10,8 +10,8 @@ there is no separate frontend server, no external service dependency and no
 runtime dependency on Node.js. Spec 02 adds dbt projects and data contracts
 (section 8d); only *running* dbt needs Python.
 
-This document is the operator/developer guide for Spec 01 (Milestones M1–M4)
-and Spec 02 (Milestones M1–M2). Spec 02 M3 (lineage, impact analysis and the
+This document is the operator/developer guide for Spec 01 (Milestones M1–M4),
+Spec 02 (Milestones M1–M2), and Spec 03. Spec 02 M3 (lineage, impact analysis and the
 dbt view in the SPA) is planned but **not implemented**.
 
 ---
@@ -77,6 +77,7 @@ calma: backup written to '/var/backups/calma-2026-12-20.db'
 | `CALMA_ENV` | no | `development` | `development`/`test` or `production`. In `production` the master key and the host allowlist are mandatory and the process exits before it binds the port. |
 | `CALMA_MASTER_KEY` | in `production` | — | The 32-byte root secret: **base64** or **64-character hex**. Generate one with `openssl rand -hex 32`. |
 | `CALMA_CONNECTOR_HOST_ALLOWLIST` | in `production` | — | Comma-separated list of the hosts a connector may point at: an **IP address**, a **CIDR block** or a **hostname**. Must be non-empty in production. |
+| `CALMA_ALERT_HOST_ALLOWLIST` | no | empty | Hosts, IP addresses, or CIDR blocks that an alert destination may use although they are private or have no HTTPS. Same format as the connector allowlist (see section 8e). |
 | `CALMA_ALLOWED_ORIGINS` | no | empty | Comma-separated list of extra origins accepted by the CSRF guard (see section 3). |
 | `CALMA_DATA_DIR` | no | `./data` | The directory that holds `calma.db` (and the development `master.key`). Resolved to an absolute path at startup. |
 | `CALMA_BOOTSTRAP_TOKEN` | no | — | The one-time token of the first-run bootstrap. When set, it is **never printed**; when unset, the server prints a generated token once. |
@@ -358,8 +359,8 @@ where `_calma_version UInt64` stores the monotonic `sync_runs.run_seq` and
 
 * `calma serve --role all` (default) runs the HTTP API, embedded SPA, and
   `SyncWorker` in one process.
-* `calma serve --role worker` runs the workers and the scheduler (no HTTP port
-  bound).
+* `calma serve --role worker` runs the workers, the scheduler, and the alert
+  delivery (no HTTP port bound).
 * `calma serve --role api` serves only the HTTP API and SPA.
 
 `SyncWorker` (`calma/crates/calma-sync/src/worker.rs`) claims queued jobs
@@ -538,7 +539,7 @@ redacted) and the parsed results are kept.
 
 ---
 
-## 8e. Schedules (Spec 03, Milestone M1)
+## 8e. Schedules and alerts (Spec 03)
 
 A schedule starts up to 50 sync pipelines and then, when **all** of them
 succeeded, one `dbt run`, `test`, or `build`. `admin` and `editor` manage
@@ -563,10 +564,47 @@ schedules in the **Schedules** tab or with `/api/v1/schedules`.
 * **Deleting:** a pipeline or project that a schedule uses cannot be deleted
   (`409` with `scheduleIds`). A deleted schedule keeps its history.
 
+### Alerts
+
+An `admin` adds up to 10 destinations in the **Alerts** tab or with
+`/api/v1/alert-destinations`. Every destination gets a message when a schedule
+
+* starts to fail (`failed`), and again every 24 hours while it keeps failing
+  (`still_failing`),
+* works again after a failure (`recovered`),
+* still runs after its own limit in minutes (`late`, optional).
+
+Alerts can be turned off per schedule. Runs outside a schedule send none.
+
+**Slack:** create an incoming webhook in Slack and paste its URL.
+
+**Webhook:** Calma sends JSON with `type`, `timestamp`, and `data`, signed as in
+[Standard Webhooks](https://www.standardwebhooks.com/). The receiver checks
+`webhook-signature` with the signing secret (24 to 64 random bytes in base64, for
+example from `openssl rand -base64 32`). A message can arrive twice; it then has
+the same `webhook-id`.
+
+**Delivery:** any answer other than `2xx` within 15 seconds counts as a failure.
+Calma tries 6 times within about 8 hours and respects `Retry-After` up to one
+hour. The **Alerts** tab shows the result for 90 days.
+
+**Allowed hosts:** a destination needs HTTPS and a public address. Calma checks
+every address of the host before each attempt, does not follow redirects, and
+uses no proxy. To send to a private host, put it on the list:
+
+```console
+$ export CALMA_ALERT_HOST_ALLOWLIST="alerts.internal,10.30.0.0/16"
+```
+
+Plain `http://` works only if the host **as written in the URL** is on the list.
+In a setup with separate processes, set the variable for both the API and the
+worker.
+
+URLs and signing secrets are encrypted with `CALMA_MASTER_KEY` and never shown
+again. After a key change, enter them again.
+
 ### Known limits
 
-* **Calma does not send alerts yet** (Milestone M2). Look at the **Schedules**
-  tab or `GET /activity/fires?status=failed`.
 * Calma cannot report that it is down itself. Let an external monitor call
   `GET /api/v1/health` of the API. A process with `--role worker` has no HTTP
   port, so watch that process with your service manager.
