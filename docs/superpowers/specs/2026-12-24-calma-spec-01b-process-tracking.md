@@ -2,7 +2,7 @@
 
 - **Author:** rasridho06 (with Claude)
 - **Date:** 2026-12-24
-- **Status:** Approved (2026-12-24, including decisions D1–D4)
+- **Status:** Approved (2026-12-24, including decisions D1–D4; `FR-14` added 2026-12-25)
 - **Reviewers:** rasridho06
 - **Amends:** `docs/superpowers/specs/2026-12-19-calma-spec-01-foundation-vertical-slice-v2.md` (`FR-6`, `FR-11`) and `docs/superpowers/specs/2026-12-22-calma-spec-02-dbt-lineage.md` (`FR-1`)
 - **Blocks:** `docs/superpowers/specs/2026-12-24-calma-spec-03-scheduling-alerts.md`
@@ -24,7 +24,7 @@ This comes before scheduling because schedules, new sync directions, and new dat
 | Milestone | Scope | FRs | Exit Gate (ACs) |
 |---|---|---|---|
 | **M1 — Record** | Migration, description and owner, complete change history, runs that survive deletion, what each run used | FR-1 to FR-10 | AC-1 to AC-8 |
-| **M2 — Show** | Activity API and screen | FR-11 to FR-13 | AC-9 to AC-11 |
+| **M2 — Show** | Activity API and screen | FR-11 to FR-14 | AC-9 to AC-12 |
 
 ### Owner Decisions
 
@@ -63,6 +63,7 @@ In this spec a **process** is a sync pipeline or a `dbt` project. A **tracked ob
 - FR-11: `GET /api/v1/activity/changes` and `GET /api/v1/activity/runs` MUST return changes and runs of all processes, newest first, including deleted ones, with filters by process, user, and time, and with paging that neither repeats nor skips a row when new rows arrive. Runs MUST also be filterable by status and MUST show who started them. Only `admin` and `editor` MUST have access. Events about users and sign-in MUST NOT be returned.
 - FR-12: The SPA MUST provide an Activity screen for `admin` and `editor` with a Runs view and a Changes view. A run MUST show its process, status, start time, duration, row counts, user, error, added columns, and the definition it used. A change MUST show each field before and after. Deleted processes MUST be marked "Deleted" in text.
 - FR-13: The pipeline form MUST offer description and owner, and each pipeline MUST link to its own activity.
+- FR-14: `GET /api/v1/owners` MUST return the ID and name of every enabled `admin` and `editor`, so that an `editor` can choose an owner. It MUST NOT return email addresses, and only `admin` and `editor` MUST have access.
 
 ---
 
@@ -75,6 +76,18 @@ In this spec a **process** is a sync pipeline or a `dbt` project. A **tracked ob
 - NFR-5: **Direction-neutral record:** Field names and values in the history MUST NOT assume PostgreSQL as source or ClickHouse as target. Adding a direction or a database MUST NOT need a migration of the history.
 - NFR-6: **Accessibility:** The Activity screen MUST be usable with the keyboard alone, and status and change type MUST be text, not only colour.
 - NFR-7: **Dependencies:** This spec MUST NOT add a crate or an npm package.
+
+### Measured
+
+2026-12-25, commit `ebc1349`, release build, AMD Ryzen 5 5600U with a local NVMe disk, 100,000 runs and 100,000 events, three rounds of `ac_11_speed` in `calma-api/tests/spec01b_api_tests.rs`:
+
+| Requirement | Limit | Result (p95) |
+|---|---|---|
+| NFR-2, 23 filters and pages, 100 reads each | 200 ms | Slowest: 144 ms (changes of one object that has few events). Without a filter: 3 ms |
+| NFR-3, editing a pipeline, 500 with and 500 without the event | 5 ms more | 0.0 to 3.7 ms more; median 0.1 to 0.2 ms more |
+| NFR-3, starting a run, 500 against the statements used before this spec | 5 ms more | -2.3 to 3.1 ms more; median 1.1 to 1.4 ms more |
+
+The spread comes with the disk: both sides of each comparison vary between rounds.
 
 ---
 
@@ -135,6 +148,11 @@ In this spec a **process** is a sync pipeline or a `dbt` project. A **tracked ob
 - **When** the pages are read 100 times per filter and 500 pipeline updates are made with and without recording
 - **Then** the limits of `NFR-2` and `NFR-3` hold, and `Cargo.lock` and `package-lock.json` list no new package.
 
+### AC-12: Choosing an Owner (FR-14)
+- **Given** an `admin`, an enabled and a disabled `editor`, and a `viewer`
+- **When** each enabled user requests the owners
+- **Then** the `admin` and the `editor` receive exactly the `admin` and the enabled `editor`, with ID and name and no email address, and the `viewer` receives HTTP `403`.
+
 ---
 
 ## Edge Cases
@@ -156,6 +174,7 @@ All routes are under `/api/v1`, need `admin` or `editor`, are registered in the 
 
 - `GET /api/v1/activity/changes?targetType=&targetId=&userId=&from=&to=&cursor=&limit=50` → `Page<ChangeDto>`
 - `GET /api/v1/activity/runs?kind=&processId=&status=&userId=&from=&to=&cursor=&limit=50` → `Page<RunDto>`
+- `GET /api/v1/owners` → `UserRef[]`
 - `POST` and `PATCH` on `/api/v1/sync-pipelines` and `/api/v1/dbt-projects` also accept `ProcessDocs`
 - `SyncPipelineDto` and `DbtProjectDto` also return `ProcessDocsDto`
 - `DELETE` routes keep their path, status codes, and `409` rules; only their effect changes (`FR-7`, `FR-8`)

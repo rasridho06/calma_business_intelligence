@@ -6,9 +6,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use calma_core::{ApiError, ErrorCode};
+use serde_json::json;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row, Sqlite, SqlitePool};
 
+use crate::history::{self, Tx};
 use crate::models::{
     compute_tree_content_hash, AssetBlobRecord, AssetChangeHistoryRow, AssetChangeSummary,
     AssetKind, AuditEvent, ChangeAction, ConnectorRecord, ContractCheckRunRecord,
@@ -31,7 +33,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 const MAX_CONNECTIONS: u32 = 5;
 
 /// Maps a `sqlx` error onto the Calma error envelope.
-fn db_error(err: sqlx::Error) -> ApiError {
+pub(crate) fn db_error(err: sqlx::Error) -> ApiError {
     match &err {
         sqlx::Error::RowNotFound => ApiError::new(404, ErrorCode::NotFound, "record not found"),
         sqlx::Error::Database(db) if db.is_unique_violation() => {
@@ -79,6 +81,15 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
+    /// Starts a transaction that holds the write lock from the beginning, so
+    /// what it reads cannot change before it writes.
+    async fn begin_write(&self) -> Result<Tx<'static>, ApiError> {
+        self.pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_error)
+    }
+
     /// Opens (creating it if needed) the SQLite database at `db_path` and runs
     /// the embedded migrations.
     pub async fn connect(db_path: &Path) -> Result<Self, ApiError> {
@@ -214,6 +225,45 @@ fn audit_event_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<AuditEvent, sql
         details_json: row.try_get("details_json")?,
         created_at: row.try_get("created_at")?,
     })
+}
+
+/// Reads an object that is not deleted. Works on the pool and in a transaction.
+async fn live_connector<'e>(
+    db: impl sqlx::Executor<'e, Database = Sqlite>,
+    id: &str,
+) -> Result<Option<ConnectorRecord>, ApiError> {
+    let row = sqlx::query("SELECT * FROM connectors WHERE id = ? AND deleted_at IS NULL")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .map_err(db_error)?;
+    row.map(|row| connector_from_row(&row).map_err(db_error))
+        .transpose()
+}
+
+async fn live_pipeline<'e>(
+    db: impl sqlx::Executor<'e, Database = Sqlite>,
+    id: &str,
+) -> Result<Option<SyncPipeline>, ApiError> {
+    let row = sqlx::query("SELECT * FROM sync_pipelines WHERE id = ? AND deleted_at IS NULL")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .map_err(db_error)?;
+    row.map(|row| sync_pipeline_from_row(&row).map_err(db_error))
+        .transpose()
+}
+
+async fn live_project<'e>(
+    db: impl sqlx::Executor<'e, Database = Sqlite>,
+    id: &str,
+) -> Result<Option<DbtProjectRecord>, ApiError> {
+    let row = sqlx::query("SELECT * FROM dbt_projects WHERE id = ? AND deleted_at IS NULL")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .map_err(db_error)?;
+    row.as_ref().map(dbt_project_from_row).transpose()
 }
 
 fn connector_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ConnectorRecord, sqlx::Error> {
@@ -478,6 +528,7 @@ impl AuditRepo for SqliteStore {
 #[async_trait]
 impl ConnectorRepo for SqliteStore {
     async fn create_connector(&self, connector: &ConnectorRecord) -> Result<(), ApiError> {
+        let mut tx = self.begin_write().await?;
         sqlx::query(
             "INSERT INTO connectors (
                  id, name, type, host, port, database_name, schema_name, username,
@@ -503,35 +554,29 @@ impl ConnectorRepo for SqliteStore {
         .bind(&connector.created_by)
         .bind(&connector.created_at)
         .bind(&connector.updated_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_error)?;
 
-        Ok(())
+        history::record(
+            &mut tx,
+            &connector.created_by,
+            "connector.create",
+            "connector",
+            &connector.id,
+            history::full(history::connector_definition(connector)),
+        )
+        .await?;
+        tx.commit().await.map_err(db_error)
     }
 
     async fn get_connector(&self, id: &str) -> Result<Option<ConnectorRecord>, ApiError> {
-        let row = sqlx::query(
-            "SELECT id, name, type, host, port, database_name, schema_name, username,
-                    password_ciphertext, password_nonce, key_id, tls, status, last_error,
-                    last_tested_at, created_by, created_at, updated_at
-             FROM connectors WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_error)?;
-
-        row.map(|row| connector_from_row(&row).map_err(db_error))
-            .transpose()
+        live_connector(&self.pool, id).await
     }
 
     async fn list_connectors(&self) -> Result<Vec<ConnectorRecord>, ApiError> {
         let rows = sqlx::query(
-            "SELECT id, name, type, host, port, database_name, schema_name, username,
-                    password_ciphertext, password_nonce, key_id, tls, status, last_error,
-                    last_tested_at, created_by, created_at, updated_at
-             FROM connectors ORDER BY created_at, id",
+            "SELECT * FROM connectors WHERE deleted_at IS NULL ORDER BY created_at, id",
         )
         .fetch_all(&self.pool)
         .await
@@ -542,13 +587,22 @@ impl ConnectorRepo for SqliteStore {
             .collect()
     }
 
-    async fn update_connector(&self, connector: &ConnectorRecord) -> Result<(), ApiError> {
-        let result = sqlx::query(
+    async fn update_connector(
+        &self,
+        connector: &ConnectorRecord,
+        actor_id: &str,
+    ) -> Result<(), ApiError> {
+        let mut tx = self.begin_write().await?;
+        let Some(before) = live_connector(&mut *tx, &connector.id).await? else {
+            return Err(connector_not_found(&connector.id));
+        };
+
+        sqlx::query(
             "UPDATE connectors
              SET name = ?, type = ?, host = ?, port = ?, database_name = ?, schema_name = ?,
                  username = ?, password_ciphertext = ?, password_nonce = ?, key_id = ?, tls = ?,
-                 status = ?, last_error = ?, last_tested_at = ?, updated_at = ?
-             WHERE id = ?",
+                 updated_at = ?
+             WHERE id = ? AND deleted_at IS NULL",
         )
         .bind(&connector.name)
         .bind(&connector.connector_type)
@@ -561,34 +615,174 @@ impl ConnectorRepo for SqliteStore {
         .bind(&connector.password_nonce)
         .bind(&connector.key_id)
         .bind(connector.tls)
-        .bind(&connector.status)
-        .bind(&connector.last_error)
-        .bind(&connector.last_tested_at)
         .bind(&connector.updated_at)
         .bind(&connector.id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_error)?;
 
-        if result.rows_affected() == 0 {
-            return Err(ApiError::new(
-                404,
-                ErrorCode::NotFound,
-                format!("connector not found: {}", connector.id),
-            ));
+        let changes = history::changes(
+            &history::connector_definition(&before),
+            &history::connector_definition(connector),
+        );
+        let password_changed = before.password_ciphertext != connector.password_ciphertext;
+        if !changes.is_empty() || password_changed {
+            history::record(
+                &mut tx,
+                actor_id,
+                "connector.update",
+                "connector",
+                &connector.id,
+                json!({
+                    "name": connector.name,
+                    "changes": changes,
+                    "passwordChanged": password_changed,
+                }),
+            )
+            .await?;
         }
+        tx.commit().await.map_err(db_error)
+    }
 
+    async fn set_connector_status(
+        &self,
+        id: &str,
+        last_error: Option<&str>,
+        tested_at: &str,
+    ) -> Result<(), ApiError> {
+        let result = sqlx::query(
+            "UPDATE connectors
+             SET status = ?, last_error = ?, last_tested_at = ?, updated_at = ?
+             WHERE id = ? AND deleted_at IS NULL",
+        )
+        .bind(if last_error.is_some() {
+            "error"
+        } else {
+            "connected"
+        })
+        .bind(last_error)
+        .bind(tested_at)
+        .bind(tested_at)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_error)?;
+        if result.rows_affected() == 0 {
+            return Err(connector_not_found(id));
+        }
         Ok(())
     }
 
-    async fn delete_connector(&self, id: &str) -> Result<bool, ApiError> {
-        let result = sqlx::query("DELETE FROM connectors WHERE id = ?")
+    async fn delete_connector(&self, id: &str, actor_id: &str) -> Result<bool, ApiError> {
+        let mut tx = self.begin_write().await?;
+        let Some(connector) = live_connector(&mut *tx, id).await? else {
+            return Ok(false);
+        };
+
+        // The row stays, so the foreign keys no longer protect live references.
+        let used: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sync_pipelines
+                           WHERE (source_connector_id = ?1 OR target_connector_id = ?1)
+                             AND deleted_at IS NULL)
+                 OR EXISTS(SELECT 1 FROM dbt_projects
+                           WHERE target_connector_id = ?1 AND deleted_at IS NULL)
+                 OR EXISTS(SELECT 1 FROM datasets WHERE connector_id = ?1)",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        if used {
+            return Err(ApiError::new(
+                409,
+                ErrorCode::Conflict,
+                "connector is still referenced by sync pipelines, datasets, or dbt projects",
+            ));
+        }
+
+        sqlx::query("DELETE FROM data_source_tables WHERE connector_id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_error)?;
+        sqlx::query(
+            "UPDATE connectors
+             SET password_ciphertext = NULL, password_nonce = NULL, key_id = NULL
+             WHERE id = ?",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        history::mark_deleted(&mut tx, "connectors", id).await?;
+        history::record(
+            &mut tx,
+            actor_id,
+            "connector.delete",
+            "connector",
+            id,
+            history::full(history::connector_definition(&connector)),
+        )
+        .await?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(true)
+    }
 
-        Ok(result.rows_affected() > 0)
+    async fn register_uploaded_table(
+        &self,
+        table: &DiscoveredTable,
+        actor_id: &str,
+    ) -> Result<Option<String>, ApiError> {
+        let mut tx = self.begin_write().await?;
+        let Some(connector) = live_connector(&mut *tx, &table.connector_id).await? else {
+            return Err(connector_not_found(&table.connector_id));
+        };
+
+        let replaced: Option<(Option<String>, Option<i64>)> = sqlx::query_as(
+            "DELETE FROM data_source_tables
+             WHERE connector_id = ? AND schema_name = ? AND name = ?
+             RETURNING file_path, row_count",
+        )
+        .bind(&table.connector_id)
+        .bind(&table.schema_name)
+        .bind(&table.name)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        let (old_path, old_rows) = replaced.unwrap_or_default();
+        insert_discovered_table(&mut tx, &table.connector_id, table).await?;
+
+        sqlx::query(
+            "UPDATE connectors
+             SET status = 'connected', last_error = NULL, last_tested_at = ?1, updated_at = ?1
+             WHERE id = ?2",
+        )
+        .bind(&table.updated_at)
+        .bind(&table.connector_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+
+        history::record(
+            &mut tx,
+            actor_id,
+            "connector.upload",
+            "connector",
+            &table.connector_id,
+            json!({
+                "name": connector.name,
+                "tableName": table.name,
+                "rowCount": table.row_count,
+                "changes": [history::change(
+                    format!("{}.{}.rowCount", table.schema_name, table.name),
+                    json!(old_rows),
+                    json!(table.row_count),
+                )],
+            }),
+        )
+        .await?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(old_path)
     }
 
     async fn replace_discovered_tables(
@@ -596,7 +790,8 @@ impl ConnectorRepo for SqliteStore {
         connector_id: &str,
         tables: &[DiscoveredTable],
     ) -> Result<(), ApiError> {
-        let mut transaction = self.pool.begin().await.map_err(db_error)?;
+        let mut transaction = self.begin_write().await?;
+        history::ensure_connector_live(&mut transaction, connector_id).await?;
 
         sqlx::query("DELETE FROM data_source_tables WHERE connector_id = ?")
             .bind(connector_id)
@@ -605,33 +800,7 @@ impl ConnectorRepo for SqliteStore {
             .map_err(db_error)?;
 
         for table in tables {
-            let columns_json = serde_json::to_string(&table.columns).map_err(|err| {
-                ApiError::new(
-                    500,
-                    ErrorCode::InternalError,
-                    format!("the discovered columns could not be serialized: {err}"),
-                )
-            })?;
-
-            sqlx::query(
-                "INSERT INTO data_source_tables (
-                     id, connector_id, schema_name, name, table_type, file_path,
-                     is_queryable, row_count, columns_json, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&table.id)
-            .bind(connector_id)
-            .bind(&table.schema_name)
-            .bind(&table.name)
-            .bind(&table.table_type)
-            .bind(&table.file_path)
-            .bind(table.is_queryable)
-            .bind(table.row_count)
-            .bind(columns_json)
-            .bind(&table.updated_at)
-            .execute(&mut *transaction)
-            .await
-            .map_err(db_error)?;
+            insert_discovered_table(&mut transaction, connector_id, table).await?;
         }
 
         transaction.commit().await.map_err(db_error)
@@ -660,18 +829,100 @@ impl ConnectorRepo for SqliteStore {
 
     async fn set_table_queryable(
         &self,
+        connector_id: &str,
         table_id: &str,
         is_queryable: bool,
+        actor_id: &str,
     ) -> Result<bool, ApiError> {
-        let result = sqlx::query("UPDATE data_source_tables SET is_queryable = ? WHERE id = ?")
+        let mut tx = self.begin_write().await?;
+        let table: Option<(String, String, bool)> = sqlx::query_as(
+            "SELECT c.name, t.schema_name || '.' || t.name, t.is_queryable
+             FROM data_source_tables t
+             JOIN connectors c ON c.id = t.connector_id AND c.deleted_at IS NULL
+             WHERE t.id = ? AND t.connector_id = ?",
+        )
+        .bind(table_id)
+        .bind(connector_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        let Some((connector_name, table_name, before)) = table else {
+            return Ok(false);
+        };
+        if before == is_queryable {
+            return Ok(true);
+        }
+
+        sqlx::query("UPDATE data_source_tables SET is_queryable = ? WHERE id = ?")
             .bind(is_queryable)
             .bind(table_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_error)?;
-
-        Ok(result.rows_affected() > 0)
+        history::record(
+            &mut tx,
+            actor_id,
+            "connector.table.toggle",
+            "data_source_table",
+            table_id,
+            json!({
+                "name": connector_name,
+                "connectorId": connector_id,
+                "isQueryable": is_queryable,
+                "changes": [history::change(
+                    format!("{table_name}.isQueryable"),
+                    json!(before),
+                    json!(is_queryable),
+                )],
+            }),
+        )
+        .await?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(true)
     }
+}
+
+fn connector_not_found(id: &str) -> ApiError {
+    ApiError::new(
+        404,
+        ErrorCode::NotFound,
+        format!("connector not found: {id}"),
+    )
+}
+
+async fn insert_discovered_table(
+    tx: &mut Tx<'_>,
+    connector_id: &str,
+    table: &DiscoveredTable,
+) -> Result<(), ApiError> {
+    let columns_json = serde_json::to_string(&table.columns).map_err(|err| {
+        ApiError::new(
+            500,
+            ErrorCode::InternalError,
+            format!("the discovered columns could not be serialized: {err}"),
+        )
+    })?;
+
+    sqlx::query(
+        "INSERT INTO data_source_tables (
+             id, connector_id, schema_name, name, table_type, file_path,
+             is_queryable, row_count, columns_json, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&table.id)
+    .bind(connector_id)
+    .bind(&table.schema_name)
+    .bind(&table.name)
+    .bind(&table.table_type)
+    .bind(&table.file_path)
+    .bind(table.is_queryable)
+    .bind(table.row_count)
+    .bind(columns_json)
+    .bind(&table.updated_at)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    Ok(())
 }
 
 /// Reads a `data_source_tables` row into its model.
@@ -782,6 +1033,8 @@ fn sync_pipeline_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<SyncPipeline,
         cursor_safety_lag_seconds: row.try_get("cursor_safety_lag_seconds")?,
         exclude_columns: serde_json::from_str(&exclude_columns_json)
             .map_err(|err| sqlx::Error::Decode(Box::new(err)))?,
+        description: row.try_get("description")?,
+        owner_id: row.try_get("owner_id")?,
         created_by: row.try_get("created_by")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
@@ -818,14 +1071,18 @@ impl SyncRepo for SqliteStore {
         let exclude_columns_json =
             encode_string_list(&pipeline.exclude_columns, "exclude_columns")?;
 
+        let mut tx = self.begin_write().await?;
+        history::ensure_connector_live(&mut tx, &pipeline.source_connector_id).await?;
+        history::ensure_connector_live(&mut tx, &pipeline.target_connector_id).await?;
         sqlx::query(
             "INSERT INTO sync_pipelines (
                  id, name, source_connector_id, source_schema, source_table,
                  target_connector_id, target_database, target_table, primary_key_json, mode,
                  cursor_column, cursor_type, last_cursor_value, schema_policy,
                  target_schema_snapshot_json, batch_size, cursor_lookback_seconds,
-                 cursor_safety_lag_seconds, exclude_columns_json, created_by, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 cursor_safety_lag_seconds, exclude_columns_json, created_by, created_at, updated_at,
+                 description, owner_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&pipeline.id)
         .bind(&pipeline.name)
@@ -849,41 +1106,32 @@ impl SyncRepo for SqliteStore {
         .bind(&pipeline.created_by)
         .bind(&pipeline.created_at)
         .bind(&pipeline.updated_at)
-        .execute(&self.pool)
+        .bind(&pipeline.description)
+        .bind(&pipeline.owner_id)
+        .execute(&mut *tx)
         .await
         .map_err(db_error)?;
 
-        Ok(())
+        let definition = history::pipeline_definition(&mut tx, pipeline).await?;
+        history::record(
+            &mut tx,
+            &pipeline.created_by,
+            "sync_pipeline.create",
+            "sync_pipeline",
+            &pipeline.id,
+            history::full(definition),
+        )
+        .await?;
+        tx.commit().await.map_err(db_error)
     }
 
     async fn get_sync_pipeline(&self, id: &str) -> Result<Option<SyncPipeline>, ApiError> {
-        let row = sqlx::query(
-            "SELECT id, name, source_connector_id, source_schema, source_table,
-                    target_connector_id, target_database, target_table, primary_key_json, mode,
-                    cursor_column, cursor_type, last_cursor_value, schema_policy,
-                    target_schema_snapshot_json, batch_size, cursor_lookback_seconds,
-                    cursor_safety_lag_seconds, exclude_columns_json, created_by, created_at,
-                    updated_at
-             FROM sync_pipelines WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_error)?;
-
-        row.map(|row| sync_pipeline_from_row(&row).map_err(db_error))
-            .transpose()
+        live_pipeline(&self.pool, id).await
     }
 
     async fn list_sync_pipelines(&self) -> Result<Vec<SyncPipeline>, ApiError> {
         let rows = sqlx::query(
-            "SELECT id, name, source_connector_id, source_schema, source_table,
-                    target_connector_id, target_database, target_table, primary_key_json, mode,
-                    cursor_column, cursor_type, last_cursor_value, schema_policy,
-                    target_schema_snapshot_json, batch_size, cursor_lookback_seconds,
-                    cursor_safety_lag_seconds, exclude_columns_json, created_by, created_at,
-                    updated_at
-             FROM sync_pipelines ORDER BY created_at, id",
+            "SELECT * FROM sync_pipelines WHERE deleted_at IS NULL ORDER BY created_at, id",
         )
         .fetch_all(&self.pool)
         .await
@@ -900,7 +1148,7 @@ impl SyncRepo for SqliteStore {
     ) -> Result<Vec<String>, ApiError> {
         sqlx::query_scalar::<_, String>(
             "SELECT id FROM sync_pipelines
-             WHERE source_connector_id = ? OR target_connector_id = ?
+             WHERE (source_connector_id = ? OR target_connector_id = ?) AND deleted_at IS NULL
              ORDER BY created_at, id",
         )
         .bind(connector_id)
@@ -910,7 +1158,11 @@ impl SyncRepo for SqliteStore {
         .map_err(db_error)
     }
 
-    async fn update_sync_pipeline(&self, pipeline: &SyncPipeline) -> Result<bool, ApiError> {
+    async fn update_sync_pipeline(
+        &self,
+        pipeline: &SyncPipeline,
+        actor_id: &str,
+    ) -> Result<bool, ApiError> {
         let primary_key_json = encode_string_list(&pipeline.primary_key, "primary_key")?;
         let exclude_columns_json =
             encode_string_list(&pipeline.exclude_columns, "exclude_columns")?;
@@ -939,15 +1191,21 @@ impl SyncRepo for SqliteStore {
             ));
         }
 
-        let result = sqlx::query(
+        let Some(before) = live_pipeline(&mut *tx, &pipeline.id).await? else {
+            return Ok(false);
+        };
+        history::ensure_connector_live(&mut tx, &pipeline.source_connector_id).await?;
+        history::ensure_connector_live(&mut tx, &pipeline.target_connector_id).await?;
+
+        sqlx::query(
             "UPDATE sync_pipelines
              SET name = ?, source_connector_id = ?, source_schema = ?, source_table = ?,
                  target_connector_id = ?, target_database = ?, target_table = ?,
                  primary_key_json = ?, mode = ?, cursor_column = ?, cursor_type = ?,
                  last_cursor_value = ?, schema_policy = ?, target_schema_snapshot_json = ?,
                  batch_size = ?, cursor_lookback_seconds = ?, cursor_safety_lag_seconds = ?,
-                 exclude_columns_json = ?, updated_at = ?
-             WHERE id = ?",
+                 exclude_columns_json = ?, description = ?, owner_id = ?, updated_at = ?
+             WHERE id = ? AND deleted_at IS NULL",
         )
         .bind(&pipeline.name)
         .bind(&pipeline.source_connector_id)
@@ -967,17 +1225,33 @@ impl SyncRepo for SqliteStore {
         .bind(pipeline.cursor_lookback_seconds)
         .bind(pipeline.cursor_safety_lag_seconds)
         .bind(exclude_columns_json)
+        .bind(&pipeline.description)
+        .bind(&pipeline.owner_id)
         .bind(&pipeline.updated_at)
         .bind(&pipeline.id)
         .execute(&mut *tx)
         .await
         .map_err(db_error)?;
 
+        let old = history::pipeline_definition(&mut tx, &before).await?;
+        let new = history::pipeline_definition(&mut tx, pipeline).await?;
+        let changes = history::changes(&old, &new);
+        if !changes.is_empty() {
+            history::record(
+                &mut tx,
+                actor_id,
+                "sync_pipeline.update",
+                "sync_pipeline",
+                &pipeline.id,
+                json!({ "name": pipeline.name, "changes": changes, "passwordChanged": false }),
+            )
+            .await?;
+        }
         tx.commit().await.map_err(db_error)?;
-        Ok(result.rows_affected() > 0)
+        Ok(true)
     }
 
-    async fn delete_sync_pipeline(&self, id: &str) -> Result<bool, ApiError> {
+    async fn delete_sync_pipeline(&self, id: &str, actor_id: &str) -> Result<bool, ApiError> {
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -1002,14 +1276,22 @@ impl SyncRepo for SqliteStore {
             ));
         }
 
-        let result = sqlx::query("DELETE FROM sync_pipelines WHERE id = ?")
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_error)?;
-
+        let Some(pipeline) = live_pipeline(&mut *tx, id).await? else {
+            return Ok(false);
+        };
+        let definition = history::pipeline_definition(&mut tx, &pipeline).await?;
+        history::mark_deleted(&mut tx, "sync_pipelines", id).await?;
+        history::record(
+            &mut tx,
+            actor_id,
+            "sync_pipeline.delete",
+            "sync_pipeline",
+            id,
+            history::full(definition),
+        )
+        .await?;
         tx.commit().await.map_err(db_error)?;
-        Ok(result.rows_affected() > 0)
+        Ok(true)
     }
 
     async fn enqueue_sync_run(
@@ -1026,20 +1308,21 @@ impl SyncRepo for SqliteStore {
             .await
             .map_err(db_error)?;
 
-        let cursor_row = sqlx::query("SELECT last_cursor_value FROM sync_pipelines WHERE id = ?")
-            .bind(pipeline_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_error)?;
-        let Some(cursor_row) = cursor_row else {
+        let Some(pipeline) = live_pipeline(&mut *tx, pipeline_id).await? else {
             return Err(ApiError::new(
                 404,
                 ErrorCode::NotFound,
                 format!("sync pipeline not found: {pipeline_id}"),
             ));
         };
-        let cursor_before: Option<String> =
-            cursor_row.try_get("last_cursor_value").map_err(db_error)?;
+        let settings = history::pipeline_definition(&mut tx, &pipeline).await?;
+        let definition_json = history::run_definition(
+            &mut tx,
+            Some(&pipeline.source_connector_id),
+            &pipeline.target_connector_id,
+            settings,
+        )
+        .await?;
 
         let next_seq: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(run_seq), 0) + 1 FROM sync_runs WHERE pipeline_id = ?",
@@ -1054,8 +1337,8 @@ impl SyncRepo for SqliteStore {
             "INSERT INTO sync_runs (
                  id, pipeline_id, run_seq, status, rows_read, rows_written, bytes_written,
                  rows_skipped_null_cursor, worker_id, heartbeat_at, cursor_before, cursor_after,
-                 error_summary, triggered_by, started_at, finished_at, created_at)
-             VALUES (?, ?, ?, 'queued', 0, 0, 0, 0, NULL, NULL, ?, NULL, NULL, ?, NULL, NULL, ?)
+                 error_summary, triggered_by, started_at, finished_at, created_at, definition_json)
+             VALUES (?, ?, ?, 'queued', 0, 0, 0, 0, NULL, NULL, ?, NULL, NULL, ?, NULL, NULL, ?, ?)
              RETURNING id, pipeline_id, run_seq, status, rows_read, rows_written,
                        bytes_written, rows_skipped_null_cursor, worker_id, heartbeat_at,
                        cursor_before, cursor_after, error_summary, triggered_by, started_at,
@@ -1064,9 +1347,10 @@ impl SyncRepo for SqliteStore {
         .bind(&run_id)
         .bind(pipeline_id)
         .bind(next_seq)
-        .bind(cursor_before)
+        .bind(&pipeline.last_cursor_value)
         .bind(triggered_by)
         .bind(now)
+        .bind(definition_json)
         .fetch_one(&mut *tx)
         .await
         .map_err(|err| match &err {
@@ -1240,7 +1524,7 @@ impl SyncRepo for SqliteStore {
                  SET last_cursor_value = COALESCE(?, last_cursor_value),
                      target_schema_snapshot_json = COALESCE(?, target_schema_snapshot_json),
                      updated_at = ?
-                 WHERE id = ?",
+                 WHERE id = ? AND deleted_at IS NULL",
             )
             .bind(&completion.cursor_after)
             .bind(&completion.target_schema_snapshot_json)
@@ -1252,6 +1536,27 @@ impl SyncRepo for SqliteStore {
         }
 
         tx.commit().await.map_err(db_error)
+    }
+
+    async fn record_added_column(
+        &self,
+        run_id: &str,
+        name: &str,
+        column_type: &str,
+    ) -> Result<(), ApiError> {
+        sqlx::query(
+            "UPDATE sync_runs
+             SET added_columns_json =
+                 json_insert(added_columns_json, '$[#]', json_object('name', ?, 'type', ?))
+             WHERE id = ?",
+        )
+        .bind(name)
+        .bind(column_type)
+        .bind(run_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_error)?;
+        Ok(())
     }
 
     async fn get_sync_run(&self, run_id: &str) -> Result<Option<SyncRun>, ApiError> {
@@ -2513,6 +2818,8 @@ fn dbt_project_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<DbtProjectRecor
         allow_network_packages: allow_net != 0,
         last_manifest_hash: row.try_get("last_manifest_hash").map_err(db_error)?,
         last_manifest_at: row.try_get("last_manifest_at").map_err(db_error)?,
+        description: row.try_get("description").map_err(db_error)?,
+        owner_id: row.try_get("owner_id").map_err(db_error)?,
         created_by: row.try_get("created_by").map_err(db_error)?,
         created_at: row.try_get("created_at").map_err(db_error)?,
         updated_at: row.try_get("updated_at").map_err(db_error)?,
@@ -2634,6 +2941,14 @@ fn dbt_run_node_result_from_row(
     })
 }
 
+async fn project_run_definition(
+    tx: &mut Tx<'_>,
+    project: &DbtProjectRecord,
+) -> Result<String, ApiError> {
+    let settings = history::project_definition(tx, project).await?;
+    history::run_definition(tx, None, &project.target_connector_id, settings).await
+}
+
 async fn ensure_no_active_dbt_run(
     tx: &mut sqlx::Transaction<'_, Sqlite>,
     project_id: &str,
@@ -2658,13 +2973,15 @@ async fn ensure_no_active_dbt_run(
 #[async_trait]
 impl DbtRepo for SqliteStore {
     async fn create_dbt_project(&self, project: &DbtProjectRecord) -> Result<(), ApiError> {
+        let mut tx = self.begin_write().await?;
+        history::ensure_connector_live(&mut tx, &project.target_connector_id).await?;
         sqlx::query(
             "INSERT INTO dbt_projects (
                 id, name, source_mode, local_path, bundle_hash, dbt_project_name,
                 target_connector_id, target_schema, threads, timeout_secs,
                 allow_network_packages, last_manifest_hash, last_manifest_at,
-                created_by, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                created_by, created_at, updated_at, description, owner_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&project.id)
         .bind(&project.name)
@@ -2682,26 +2999,36 @@ impl DbtRepo for SqliteStore {
         .bind(&project.created_by)
         .bind(&project.created_at)
         .bind(&project.updated_at)
-        .execute(&self.pool)
+        .bind(&project.description)
+        .bind(&project.owner_id)
+        .execute(&mut *tx)
         .await
         .map_err(db_error)?;
-        Ok(())
+
+        let definition = history::project_definition(&mut tx, project).await?;
+        history::record(
+            &mut tx,
+            &project.created_by,
+            "dbt_project.create",
+            "dbt_project",
+            &project.id,
+            history::full(definition),
+        )
+        .await?;
+        tx.commit().await.map_err(db_error)
     }
 
     async fn get_dbt_project(&self, id: &str) -> Result<Option<DbtProjectRecord>, ApiError> {
-        let row = sqlx::query("SELECT * FROM dbt_projects WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(db_error)?;
-        row.as_ref().map(dbt_project_from_row).transpose()
+        live_project(&self.pool, id).await
     }
 
     async fn list_dbt_projects(&self) -> Result<Vec<DbtProjectRecord>, ApiError> {
-        let rows = sqlx::query("SELECT * FROM dbt_projects ORDER BY created_at ASC, id ASC")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_error)?;
+        let rows = sqlx::query(
+            "SELECT * FROM dbt_projects WHERE deleted_at IS NULL ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)?;
         rows.iter().map(dbt_project_from_row).collect()
     }
 
@@ -2709,14 +3036,15 @@ impl DbtRepo for SqliteStore {
         let rows = sqlx::query(
             "SELECT
                 p.*,
-                COALESCE(c.connector_type, 'unknown') AS target_connector_type,
+                COALESCE(c.type, 'unknown') AS target_connector_type,
                 (SELECT COUNT(*) FROM dbt_nodes n WHERE n.project_id = p.id) AS node_count,
                 (SELECT r.status FROM dbt_runs r
                  WHERE r.project_id = p.id
                  ORDER BY r.run_seq DESC
                  LIMIT 1) AS last_run_status
              FROM dbt_projects p
-             LEFT JOIN connectors c ON c.id = p.target_connector_id
+             LEFT JOIN connectors c ON c.id = p.target_connector_id AND c.deleted_at IS NULL
+             WHERE p.deleted_at IS NULL
              ORDER BY p.created_at ASC, p.id ASC",
         )
         .fetch_all(&self.pool)
@@ -2735,21 +3063,30 @@ impl DbtRepo for SqliteStore {
         Ok(out)
     }
 
-    async fn update_dbt_project(&self, project: &DbtProjectRecord) -> Result<bool, ApiError> {
+    async fn update_dbt_project(
+        &self,
+        project: &DbtProjectRecord,
+        actor_id: &str,
+    ) -> Result<bool, ApiError> {
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(db_error)?;
         ensure_no_active_dbt_run(&mut tx, &project.id).await?;
+        let Some(before) = live_project(&mut *tx, &project.id).await? else {
+            return Ok(false);
+        };
+        history::ensure_connector_live(&mut tx, &project.target_connector_id).await?;
 
-        let result = sqlx::query(
+        sqlx::query(
             "UPDATE dbt_projects
              SET name = ?, source_mode = ?, local_path = ?, bundle_hash = ?,
                  dbt_project_name = ?, target_connector_id = ?, target_schema = ?,
                  threads = ?, timeout_secs = ?, allow_network_packages = ?,
-                 last_manifest_hash = ?, last_manifest_at = ?, updated_at = ?
-             WHERE id = ?",
+                 last_manifest_hash = ?, last_manifest_at = ?, description = ?, owner_id = ?,
+                 updated_at = ?
+             WHERE id = ? AND deleted_at IS NULL",
         )
         .bind(&project.name)
         .bind(project.source_mode.as_str())
@@ -2763,17 +3100,88 @@ impl DbtRepo for SqliteStore {
         .bind(i64::from(project.allow_network_packages))
         .bind(&project.last_manifest_hash)
         .bind(&project.last_manifest_at)
+        .bind(&project.description)
+        .bind(&project.owner_id)
         .bind(&project.updated_at)
         .bind(&project.id)
         .execute(&mut *tx)
         .await
         .map_err(db_error)?;
 
+        let old = history::project_definition(&mut tx, &before).await?;
+        let new = history::project_definition(&mut tx, project).await?;
+        let changes = history::changes(&old, &new);
+        if !changes.is_empty() {
+            history::record(
+                &mut tx,
+                actor_id,
+                "dbt_project.update",
+                "dbt_project",
+                &project.id,
+                json!({ "name": project.name, "changes": changes, "passwordChanged": false }),
+            )
+            .await?;
+        }
         tx.commit().await.map_err(db_error)?;
-        Ok(result.rows_affected() > 0)
+        Ok(true)
     }
 
-    async fn delete_dbt_project(&self, id: &str) -> Result<bool, ApiError> {
+    async fn record_dbt_bundle_upload(
+        &self,
+        project_id: &str,
+        bundle_hash: &str,
+        dbt_project_name: &str,
+        mut details: serde_json::Value,
+        actor_id: &str,
+    ) -> Result<bool, ApiError> {
+        let mut tx = self.begin_write().await?;
+        ensure_no_active_dbt_run(&mut tx, project_id).await?;
+        let Some(before) = live_project(&mut *tx, project_id).await? else {
+            return Ok(false);
+        };
+        sqlx::query(
+            "UPDATE dbt_projects
+             SET bundle_hash = ?, dbt_project_name = ?,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE id = ? AND deleted_at IS NULL",
+        )
+        .bind(bundle_hash)
+        .bind(dbt_project_name)
+        .bind(project_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+
+        // The hash is listed even if it is the same: the upload itself is the event.
+        let mut changes = vec![history::change(
+            "bundleHash",
+            json!(before.bundle_hash),
+            json!(bundle_hash),
+        )];
+        if before.dbt_project_name.as_deref() != Some(dbt_project_name) {
+            changes.push(history::change(
+                "dbtProjectName",
+                json!(before.dbt_project_name),
+                json!(dbt_project_name),
+            ));
+        }
+        details["name"] = json!(before.name);
+        details["bundleHash"] = json!(bundle_hash);
+        details["changes"] = json!(changes);
+        history::record(
+            &mut tx,
+            actor_id,
+            "dbt_project.upload_bundle",
+            "dbt_project",
+            project_id,
+            details,
+        )
+        .await?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(true)
+    }
+
+    async fn delete_dbt_project(&self, id: &str, actor_id: &str) -> Result<bool, ApiError> {
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -2781,14 +3189,27 @@ impl DbtRepo for SqliteStore {
             .map_err(db_error)?;
         ensure_no_active_dbt_run(&mut tx, id).await?;
 
-        let result = sqlx::query("DELETE FROM dbt_projects WHERE id = ?")
+        let Some(project) = live_project(&mut *tx, id).await? else {
+            return Ok(false);
+        };
+        let definition = history::project_definition(&mut tx, &project).await?;
+        sqlx::query("DELETE FROM dbt_nodes WHERE project_id = ?")
             .bind(id)
             .execute(&mut *tx)
             .await
             .map_err(db_error)?;
-
+        history::mark_deleted(&mut tx, "dbt_projects", id).await?;
+        history::record(
+            &mut tx,
+            actor_id,
+            "dbt_project.delete",
+            "dbt_project",
+            id,
+            history::full(definition),
+        )
+        .await?;
         tx.commit().await.map_err(db_error)?;
-        Ok(result.rows_affected() > 0)
+        Ok(true)
     }
 
     async fn list_dbt_projects_for_connector(
@@ -2796,7 +3217,8 @@ impl DbtRepo for SqliteStore {
         connector_id: &str,
     ) -> Result<Vec<String>, ApiError> {
         sqlx::query_scalar::<_, String>(
-            "SELECT id FROM dbt_projects WHERE target_connector_id = ? ORDER BY id ASC",
+            "SELECT id FROM dbt_projects
+             WHERE target_connector_id = ? AND deleted_at IS NULL ORDER BY id ASC",
         )
         .bind(connector_id)
         .fetch_all(&self.pool)
@@ -2827,6 +3249,7 @@ impl DbtRepo for SqliteStore {
         &self,
         project_id: &str,
         manifest_hash: &str,
+        schema_version: &str,
         imported_at: &str,
         triggered_by: &str,
         nodes: &[DbtNodeRecord],
@@ -2839,19 +3262,20 @@ impl DbtRepo for SqliteStore {
             .await
             .map_err(db_error)?;
 
-        let exists: Option<i64> =
-            sqlx::query_scalar("SELECT timeout_secs FROM dbt_projects WHERE id = ?")
-                .bind(project_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db_error)?;
-        let Some(timeout_secs) = exists else {
+        let Some(project) = live_project(&mut *tx, project_id).await? else {
             return Err(ApiError::new(
                 404,
                 ErrorCode::NotFound,
                 "dbt project not found",
             ));
         };
+        let definition_json = project_run_definition(&mut tx, &project).await?;
+        let old_node_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM dbt_nodes WHERE project_id = ?")
+                .bind(project_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_error)?;
 
         ensure_no_active_dbt_run(&mut tx, project_id).await?;
 
@@ -2875,7 +3299,7 @@ impl DbtRepo for SqliteStore {
             select_expr: None,
             exclude_expr: None,
             full_refresh: false,
-            timeout_secs,
+            timeout_secs: project.timeout_secs,
             status: DbtRunStatus::Success,
             cancel_requested: false,
             worker_id: None,
@@ -2898,8 +3322,8 @@ impl DbtRepo for SqliteStore {
                 full_refresh, timeout_secs, status, cancel_requested,
                 worker_id, heartbeat_at, models_succeeded, models_failed,
                 tests_passed, tests_failed, log_tail, error_summary,
-                triggered_by, started_at, finished_at, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                triggered_by, started_at, finished_at, created_at, definition_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&run.id)
         .bind(&run.project_id)
@@ -2923,6 +3347,7 @@ impl DbtRepo for SqliteStore {
         .bind(&run.started_at)
         .bind(&run.finished_at)
         .bind(&run.created_at)
+        .bind(definition_json)
         .execute(&mut *tx)
         .await
         .map_err(db_error)?;
@@ -3033,7 +3458,7 @@ impl DbtRepo for SqliteStore {
         sqlx::query(
             "UPDATE dbt_projects
              SET last_manifest_hash = ?, last_manifest_at = ?, updated_at = ?
-             WHERE id = ?",
+             WHERE id = ? AND deleted_at IS NULL",
         )
         .bind(manifest_hash)
         .bind(imported_at)
@@ -3042,6 +3467,26 @@ impl DbtRepo for SqliteStore {
         .execute(&mut *tx)
         .await
         .map_err(db_error)?;
+
+        history::record(
+            &mut tx,
+            triggered_by,
+            "dbt_project.import_artifacts",
+            "dbt_project",
+            project_id,
+            json!({
+                "name": project.name,
+                "runId": run_id,
+                "schemaVersion": schema_version,
+                "nodeCount": nodes.len(),
+                "changes": [history::change(
+                    "nodeCount",
+                    json!(old_node_count),
+                    json!(nodes.len()),
+                )],
+            }),
+        )
+        .await?;
 
         tx.commit().await.map_err(db_error)?;
         Ok(run)
@@ -3170,11 +3615,14 @@ impl DbtRepo for SqliteStore {
         &self,
         run_id: &str,
     ) -> Result<Option<(DbtRunRecord, Vec<DbtRunNodeResultRecord>)>, ApiError> {
-        let row = sqlx::query("SELECT * FROM dbt_runs WHERE id = ?")
-            .bind(run_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(db_error)?;
+        let row = sqlx::query(
+            "SELECT * FROM dbt_runs WHERE id = ? AND project_id IN
+                 (SELECT id FROM dbt_projects WHERE deleted_at IS NULL)",
+        )
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_error)?;
         let Some(row) = row else {
             return Ok(None);
         };
@@ -3200,18 +3648,14 @@ impl DbtRepo for SqliteStore {
             .await
             .map_err(db_error)?;
 
-        let exists: Option<String> = sqlx::query_scalar("SELECT id FROM dbt_projects WHERE id = ?")
-            .bind(&req.project_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_error)?;
-        if exists.is_none() {
+        let Some(project) = live_project(&mut *tx, &req.project_id).await? else {
             return Err(ApiError::new(
                 404,
                 ErrorCode::NotFound,
                 "dbt project not found",
             ));
-        }
+        };
+        let definition_json = project_run_definition(&mut tx, &project).await?;
 
         ensure_no_active_dbt_run(&mut tx, &req.project_id).await?;
 
@@ -3254,8 +3698,8 @@ impl DbtRepo for SqliteStore {
                 full_refresh, timeout_secs, status, cancel_requested,
                 worker_id, heartbeat_at, models_succeeded, models_failed,
                 tests_passed, tests_failed, log_tail, error_summary,
-                triggered_by, started_at, finished_at, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                triggered_by, started_at, finished_at, created_at, definition_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&run.id)
         .bind(&run.project_id)
@@ -3279,6 +3723,7 @@ impl DbtRepo for SqliteStore {
         .bind(&run.started_at)
         .bind(&run.finished_at)
         .bind(&run.created_at)
+        .bind(definition_json)
         .execute(&mut *tx)
         .await;
 
@@ -3393,11 +3838,14 @@ impl DbtRepo for SqliteStore {
             .await
             .map_err(db_error)?;
 
-        let row = sqlx::query("SELECT * FROM dbt_runs WHERE id = ?")
-            .bind(run_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_error)?;
+        let row = sqlx::query(
+            "SELECT * FROM dbt_runs WHERE id = ? AND project_id IN
+                 (SELECT id FROM dbt_projects WHERE deleted_at IS NULL)",
+        )
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_error)?;
         let Some(row) = row else {
             return Err(ApiError::new(404, ErrorCode::NotFound, "dbt run not found"));
         };
@@ -3626,7 +4074,7 @@ impl DbtRepo for SqliteStore {
             sqlx::query(
                 "UPDATE dbt_projects
                  SET last_manifest_hash = ?, last_manifest_at = ?, updated_at = ?
-                 WHERE id = ?",
+                 WHERE id = ? AND deleted_at IS NULL",
             )
             .bind(&snapshot.manifest_hash)
             .bind(&snapshot.updated_at)

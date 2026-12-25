@@ -285,6 +285,8 @@ impl TestEnv {
             cursor_lookback_seconds,
             cursor_safety_lag_seconds: 0,
             exclude_columns: Vec::new(),
+            description: String::new(),
+            owner_id: "editor-1".to_string(),
             created_by: "editor-1".to_string(),
             created_at: now.clone(),
             updated_at: now,
@@ -645,7 +647,7 @@ async fn ac_8_ec_6_ec_14_real_pg16_to_ch24_8_incremental_full_snapshot_empty_and
     full_pipeline.updated_at = now_millis();
     assert!(env
         .store
-        .update_sync_pipeline(&full_pipeline)
+        .update_sync_pipeline(&full_pipeline, &full_pipeline.created_by)
         .await
         .expect("switch to full_snapshot"));
 
@@ -1351,4 +1353,123 @@ async fn nfr_3_million_row_streaming_sync_rss_bound() {
     );
 
     env.store.close().await;
+}
+
+/// Spec 01B AC-7: a run knows what it ran and which columns it added, also
+/// when it fails afterwards.
+#[tokio::test]
+#[ignore = "requires Docker engine; executed by the CI container-tests job"]
+async fn spec01b_ac_07_runs_record_their_definition_and_added_columns() {
+    let env = setup_env().await;
+    let mut pg = env.pg_connect().await;
+    let exec = env.executor();
+
+    sqlx::query("CREATE TABLE public.tracked (id INT PRIMARY KEY)")
+        .execute(&mut pg)
+        .await
+        .expect("create source");
+    sqlx::query("INSERT INTO public.tracked VALUES (1)")
+        .execute(&mut pg)
+        .await
+        .expect("seed source");
+    let pipeline = env.make_pipeline(
+        "tracked",
+        "tracked",
+        CH_DB,
+        "tracked",
+        SyncMode::Incremental,
+        Some("id"),
+        Some(CursorType::Int64),
+        None,
+        SchemaPolicy::AutoAddNullable,
+        1_000,
+        0,
+    );
+    env.store.create_sync_pipeline(&pipeline).await.unwrap();
+
+    let first = env.enqueue_and_claim(&pipeline.id, "w").await;
+    exec.execute_run(&first).await.expect("first run");
+
+    let mut edited = env
+        .store
+        .get_sync_pipeline(&pipeline.id)
+        .await
+        .unwrap()
+        .unwrap();
+    edited.batch_size = 500;
+    env.store
+        .update_sync_pipeline(&edited, "editor-1")
+        .await
+        .unwrap();
+
+    sqlx::raw_sql(
+        "ALTER TABLE public.tracked ADD COLUMN note TEXT;
+         INSERT INTO public.tracked VALUES (2, 'two');",
+    )
+    .execute(&mut pg)
+    .await
+    .expect("add note");
+    let second = env.enqueue_and_claim(&pipeline.id, "w").await;
+    exec.execute_run(&second).await.expect("second run");
+
+    // The column can be added, but no row satisfies the constraint.
+    sqlx::raw_sql(
+        "ALTER TABLE public.tracked ADD COLUMN extra TEXT;
+         INSERT INTO public.tracked VALUES (3, 'three', 'x');",
+    )
+    .execute(&mut pg)
+    .await
+    .expect("add extra");
+    env.ch_exec("ALTER TABLE `analytics`.`tracked` ADD CONSTRAINT no_rows CHECK id < 0")
+        .await;
+    let third = env.enqueue_and_claim(&pipeline.id, "w").await;
+    exec.execute_run(&third)
+        .await
+        .expect_err("the target must reject the rows");
+    // A retry finds the column in place, so it did not add it.
+    let fourth = env.enqueue_and_claim(&pipeline.id, "w").await;
+    exec.execute_run(&fourth)
+        .await
+        .expect_err("the target still rejects the rows");
+
+    let mut seen = Vec::new();
+    for run in [&first, &second, &third, &fourth] {
+        let (status, definition, added): (String, String, String) = sqlx::query_as(
+            "SELECT status, definition_json, added_columns_json FROM sync_runs WHERE id = ?",
+        )
+        .bind(&run.id)
+        .fetch_one(env.store.pool())
+        .await
+        .unwrap();
+        let definition: serde_json::Value = serde_json::from_str(&definition).unwrap();
+        assert_eq!(definition["source"]["connectorName"], env.pg_connector.name);
+        assert_eq!(definition["source"]["connectorType"], "postgres");
+        assert_eq!(definition["target"]["connectorName"], env.ch_connector.name);
+        assert_eq!(definition["target"]["connectorType"], "clickhouse");
+        seen.push((status, definition["settings"]["batchSize"].clone(), added));
+    }
+    let row = |status: &str, batch: i64, added: &str| {
+        (
+            status.to_string(),
+            serde_json::json!(batch),
+            added.to_string(),
+        )
+    };
+    assert_eq!(
+        seen,
+        vec![
+            row("success", 1_000, "[]"),
+            row(
+                "success",
+                500,
+                r#"[{"name":"note","type":"Nullable(String)"}]"#
+            ),
+            row(
+                "failed",
+                500,
+                r#"[{"name":"extra","type":"Nullable(String)"}]"#
+            ),
+            row("failed", 500, "[]"),
+        ]
+    );
 }

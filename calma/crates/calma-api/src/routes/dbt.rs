@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::middleware::{require_role, validation, AuthUser, ValidJson};
+use crate::routes::activity::{find_owner, owner_ref, user_refs, validate_docs, UserRef};
 use crate::state::{now_rfc3339, AppState};
 use crate::{ApiFailure, ApiResult};
 
@@ -34,6 +35,8 @@ pub struct CreateDbtProjectRequest {
     pub threads: Option<i64>,
     pub timeout_secs: Option<i64>,
     pub allow_network_packages: Option<bool>,
+    pub description: Option<String>,
+    pub owner_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -46,6 +49,8 @@ pub struct UpdateDbtProjectRequest {
     pub threads: Option<i64>,
     pub timeout_secs: Option<i64>,
     pub allow_network_packages: Option<bool>,
+    pub description: Option<String>,
+    pub owner_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -63,6 +68,8 @@ pub struct DbtProjectDto {
     pub threads: i64,
     pub timeout_secs: i64,
     pub allow_network_packages: bool,
+    pub description: String,
+    pub owner: UserRef,
     pub node_count: usize,
     pub last_manifest_at: Option<String>,
     pub last_run_status: Option<String>,
@@ -188,12 +195,22 @@ async fn to_project_dto(
         threads: project.threads,
         timeout_secs: project.timeout_secs,
         allow_network_packages: project.allow_network_packages,
+        description: project.description.clone(),
+        owner: owner_ref(state, &project.owner_id).await?,
         node_count,
         last_manifest_at: project.last_manifest_at.clone(),
         last_run_status,
         created_at: project.created_at.clone(),
         updated_at: project.updated_at.clone(),
     })
+}
+
+fn project_not_found() -> ApiFailure {
+    ApiFailure::from(ApiError::new(
+        404,
+        ErrorCode::NotFound,
+        "dbt project not found",
+    ))
 }
 
 async fn validate_target_connector(
@@ -276,8 +293,8 @@ async fn validate_local_project_dir_async(
     .map_err(|e| ApiFailure::from(e.into_api_error()))
 }
 
-impl From<DbtProjectSummary> for DbtProjectDto {
-    fn from(s: DbtProjectSummary) -> Self {
+impl DbtProjectDto {
+    fn from_summary(s: DbtProjectSummary, owner: UserRef) -> Self {
         Self {
             id: s.project.id,
             name: s.project.name,
@@ -291,6 +308,8 @@ impl From<DbtProjectSummary> for DbtProjectDto {
             threads: s.project.threads,
             timeout_secs: s.project.timeout_secs,
             allow_network_packages: s.project.allow_network_packages,
+            description: s.project.description,
+            owner,
             node_count: s.node_count.max(0) as usize,
             last_manifest_at: s.project.last_manifest_at,
             last_run_status: s.last_run_status,
@@ -311,7 +330,21 @@ pub async fn list_dbt_projects(
         .list_dbt_project_summaries()
         .await
         .map_err(ApiFailure::from)?;
-    let dtos: Vec<DbtProjectDto> = summaries.into_iter().map(DbtProjectDto::from).collect();
+    let owners = user_refs(
+        &state,
+        summaries
+            .iter()
+            .map(|s| s.project.owner_id.as_str())
+            .collect(),
+    )
+    .await?;
+    let dtos: Vec<DbtProjectDto> = summaries
+        .into_iter()
+        .map(|s| {
+            let owner = find_owner(&owners, &s.project.owner_id);
+            DbtProjectDto::from_summary(s, owner)
+        })
+        .collect();
     Ok(Json(serde_json::json!({ "projects": dtos })))
 }
 
@@ -371,6 +404,10 @@ pub async fn create_dbt_project(
         }
     };
 
+    let description = req.description.unwrap_or_default();
+    let owner_id = req.owner_id.unwrap_or_else(|| auth.user.id.clone());
+    validate_docs(&state, &description, &owner_id, &auth.user.id).await?;
+
     let _ws_guard = state.lock_workspace_write().await;
     let _conn_ty = validate_target_connector(&state, &req.target_connector_id).await?;
 
@@ -389,6 +426,8 @@ pub async fn create_dbt_project(
         allow_network_packages,
         last_manifest_hash: None,
         last_manifest_at: None,
+        description,
+        owner_id,
         created_by: auth.user.id.clone(),
         created_at: now.clone(),
         updated_at: now,
@@ -399,20 +438,6 @@ pub async fn create_dbt_project(
         .create_dbt_project(&record)
         .await
         .map_err(ApiFailure::from)?;
-
-    crate::routes::auth::insert_audit(
-        &state,
-        Some(&auth.user.id),
-        "dbt_project.create",
-        "dbt_project",
-        Some(&record.id),
-        Some(serde_json::json!({
-            "name": record.name,
-            "sourceMode": record.source_mode.as_str(),
-            "targetConnectorId": record.target_connector_id,
-        })),
-    )
-    .await?;
 
     let dto = to_project_dto(&state, &record).await?;
     Ok((StatusCode::CREATED, Json(dto)))
@@ -430,13 +455,7 @@ pub async fn get_dbt_project(
         .get_dbt_project(&id)
         .await
         .map_err(ApiFailure::from)?
-        .ok_or_else(|| {
-            ApiFailure::from(ApiError::new(
-                404,
-                ErrorCode::NotFound,
-                "dbt project not found",
-            ))
-        })?;
+        .ok_or_else(project_not_found)?;
     Ok(Json(to_project_dto(&state, &project).await?))
 }
 
@@ -489,13 +508,7 @@ pub async fn update_dbt_project(
         .get_dbt_project(&id)
         .await
         .map_err(ApiFailure::from)?
-        .ok_or_else(|| {
-            ApiFailure::from(ApiError::new(
-                404,
-                ErrorCode::NotFound,
-                "dbt project not found",
-            ))
-        })?;
+        .ok_or_else(project_not_found)?;
 
     if let Some(name) = req.name {
         let trimmed = name.trim().to_string();
@@ -534,27 +547,35 @@ pub async fn update_dbt_project(
         record.allow_network_packages = allow_net;
     }
 
+    let current_owner = record.owner_id.clone();
+    if let Some(description) = req.description {
+        record.description = description;
+    }
+    if let Some(owner_id) = req.owner_id {
+        record.owner_id = owner_id;
+    }
+    validate_docs(
+        &state,
+        &record.description,
+        &record.owner_id,
+        &current_owner,
+    )
+    .await?;
+
     if let Some(validated) = validated_local_update {
         record.local_path = Some(validated.canonical_dir.display().to_string());
         record.dbt_project_name = Some(validated.dbt_project_name);
     }
 
     record.updated_at = now_rfc3339();
-    state
+    let updated = state
         .store()
-        .update_dbt_project(&record)
+        .update_dbt_project(&record, &auth.user.id)
         .await
         .map_err(ApiFailure::from)?;
-
-    crate::routes::auth::insert_audit(
-        &state,
-        Some(&auth.user.id),
-        "dbt_project.update",
-        "dbt_project",
-        Some(&record.id),
-        Some(serde_json::json!({ "targetSchema": record.target_schema })),
-    )
-    .await?;
+    if !updated {
+        return Err(project_not_found());
+    }
 
     Ok(Json(to_project_dto(&state, &record).await?))
 }
@@ -568,7 +589,7 @@ pub async fn delete_dbt_project(
     require_role(auth.user.role, &[UserRole::Admin, UserRole::Editor])?;
     let deleted = state
         .store()
-        .delete_dbt_project(&id)
+        .delete_dbt_project(&id, &auth.user.id)
         .await
         .map_err(ApiFailure::from)?;
     if !deleted {
@@ -585,16 +606,6 @@ pub async fn delete_dbt_project(
         .join("projects")
         .join(&id);
     let _ = tokio::fs::remove_dir_all(&proj_dir).await;
-
-    crate::routes::auth::insert_audit(
-        &state,
-        Some(&auth.user.id),
-        "dbt_project.delete",
-        "dbt_project",
-        Some(&id),
-        None,
-    )
-    .await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -613,13 +624,7 @@ pub async fn upload_dbt_bundle(
         .get_dbt_project(&id)
         .await
         .map_err(ApiFailure::from)?
-        .ok_or_else(|| {
-            ApiFailure::from(ApiError::new(
-                404,
-                ErrorCode::NotFound,
-                "dbt project not found",
-            ))
-        })?;
+        .ok_or_else(project_not_found)?;
     if project.source_mode != DbtSourceMode::ManagedBundle {
         return Err(validation(
             "bundle upload is only supported for managed_bundle dbt projects",
@@ -659,18 +664,12 @@ pub async fn upload_dbt_bundle(
     // The body can take long to arrive: re-read and re-check under the lock that
     // PATCH and run enqueue also take, then swap the source tree.
     let _ws_guard = state.lock_workspace_write().await;
-    let mut project = state
+    state
         .store()
         .get_dbt_project(&id)
         .await
         .map_err(ApiFailure::from)?
-        .ok_or_else(|| {
-            ApiFailure::from(ApiError::new(
-                404,
-                ErrorCode::NotFound,
-                "dbt project not found",
-            ))
-        })?;
+        .ok_or_else(project_not_found)?;
     if state
         .store()
         .has_active_dbt_run(&id)
@@ -704,28 +703,29 @@ pub async fn upload_dbt_bundle(
     })?
     .map_err(|e| ApiFailure::from(e.into_api_error()))?;
 
-    project.bundle_hash = Some(info.bundle_hash);
-    project.dbt_project_name = Some(info.dbt_project_name);
-    project.updated_at = now_rfc3339();
-    state
+    let recorded = state
         .store()
-        .update_dbt_project(&project)
+        .record_dbt_bundle_upload(
+            &id,
+            &info.bundle_hash,
+            &info.dbt_project_name,
+            serde_json::json!({
+                "fileCount": info.file_count,
+                "strippedProfilesYml": info.stripped_profiles_yml,
+            }),
+            &auth.user.id,
+        )
         .await
         .map_err(ApiFailure::from)?;
-
-    crate::routes::auth::insert_audit(
-        &state,
-        Some(&auth.user.id),
-        "dbt_project.upload_bundle",
-        "dbt_project",
-        Some(&project.id),
-        Some(serde_json::json!({
-            "bundleHash": project.bundle_hash,
-            "fileCount": info.file_count,
-            "strippedProfilesYml": info.stripped_profiles_yml,
-        })),
-    )
-    .await?;
+    if !recorded {
+        return Err(project_not_found());
+    }
+    let project = state
+        .store()
+        .get_dbt_project(&id)
+        .await
+        .map_err(ApiFailure::from)?
+        .ok_or_else(project_not_found)?;
 
     Ok(Json(to_project_dto(&state, &project).await?))
 }
@@ -744,13 +744,7 @@ pub async fn import_dbt_artifacts(
         .get_dbt_project(&id)
         .await
         .map_err(ApiFailure::from)?
-        .ok_or_else(|| {
-            ApiFailure::from(ApiError::new(
-                404,
-                ErrorCode::NotFound,
-                "dbt project not found",
-            ))
-        })?;
+        .ok_or_else(project_not_found)?;
 
     let mut manifest_bytes: Option<Vec<u8>> = None;
     let mut run_results_bytes: Option<Vec<u8>> = None;
@@ -834,6 +828,7 @@ pub async fn import_dbt_artifacts(
         .record_artifact_import_snapshot(
             &id,
             &parsed_manifest.manifest_hash,
+            &parsed_manifest.schema_version,
             &now,
             &auth.user.id,
             &parsed_manifest.nodes,
@@ -842,20 +837,6 @@ pub async fn import_dbt_artifacts(
         )
         .await
         .map_err(ApiFailure::from)?;
-
-    crate::routes::auth::insert_audit(
-        &state,
-        Some(&auth.user.id),
-        "dbt_project.import_artifacts",
-        "dbt_project",
-        Some(&id),
-        Some(serde_json::json!({
-            "runId": run.id,
-            "schemaVersion": parsed_manifest.schema_version,
-            "nodeCount": parsed_manifest.nodes.len(),
-        })),
-    )
-    .await?;
 
     Ok(Json(DbtRunSummaryDto::from(&run)))
 }
@@ -1035,13 +1016,7 @@ pub async fn trigger_dbt_run(
         .get_dbt_project(&id)
         .await
         .map_err(ApiFailure::from)?
-        .ok_or_else(|| {
-            ApiFailure::from(ApiError::new(
-                404,
-                ErrorCode::NotFound,
-                "dbt project not found",
-            ))
-        })?;
+        .ok_or_else(project_not_found)?;
 
     if project.source_mode == DbtSourceMode::ManagedBundle && project.bundle_hash.is_none() {
         return Err(validation(
@@ -1331,6 +1306,8 @@ mod tests {
                 allow_network_packages: false,
                 last_manifest_hash: None,
                 last_manifest_at: None,
+                description: String::new(),
+                owner_id: "u1".into(),
                 created_by: "u1".into(),
                 created_at: now.clone(),
                 updated_at: now,

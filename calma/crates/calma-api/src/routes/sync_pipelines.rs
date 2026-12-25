@@ -22,6 +22,7 @@ use tokio::time::{sleep, Instant};
 use uuid::Uuid;
 
 use crate::middleware::{require_role, validation, AuthUser, ValidJson};
+use crate::routes::activity::{find_owner, owner_ref, user_refs, validate_docs, UserRef};
 use crate::state::{now_rfc3339, AppState};
 use crate::{ApiFailure, ApiResult};
 
@@ -63,6 +64,8 @@ pub struct CreateSyncPipelineRequest {
     pub cursor_lookback_seconds: Option<i64>,
     pub cursor_safety_lag_seconds: Option<i64>,
     pub exclude_columns: Option<Vec<String>>,
+    pub description: Option<String>,
+    pub owner_id: Option<String>,
 }
 
 /// Request body of `PATCH /api/v1/sync-pipelines/:id`.
@@ -85,6 +88,8 @@ pub struct UpdateSyncPipelineRequest {
     pub cursor_lookback_seconds: Option<i64>,
     pub cursor_safety_lag_seconds: Option<i64>,
     pub exclude_columns: Option<Vec<String>>,
+    pub description: Option<String>,
+    pub owner_id: Option<String>,
 }
 
 /// Public representation of a sync pipeline.
@@ -110,13 +115,15 @@ pub struct SyncPipelineDto {
     pub cursor_safety_lag_seconds: i64,
     pub exclude_columns: Vec<String>,
     pub deletes_propagated: bool,
+    pub description: String,
+    pub owner: UserRef,
     pub created_by: String,
     pub created_at: String,
     pub updated_at: String,
 }
 
-impl From<&SyncPipeline> for SyncPipelineDto {
-    fn from(p: &SyncPipeline) -> Self {
+impl SyncPipelineDto {
+    fn new(p: &SyncPipeline, owner: UserRef) -> Self {
         Self {
             id: p.id.clone(),
             name: p.name.clone(),
@@ -137,6 +144,8 @@ impl From<&SyncPipeline> for SyncPipelineDto {
             cursor_safety_lag_seconds: p.cursor_safety_lag_seconds,
             exclude_columns: p.exclude_columns.clone(),
             deletes_propagated: p.mode == SyncMode::FullSnapshot,
+            description: p.description.clone(),
+            owner,
             created_by: p.created_by.clone(),
             created_at: p.created_at.clone(),
             updated_at: p.updated_at.clone(),
@@ -232,7 +241,17 @@ pub async fn list_sync_pipelines(
         .await
         .map_err(ApiFailure::from)?;
 
-    Ok(Json(pipelines.iter().map(SyncPipelineDto::from).collect()))
+    let owners = user_refs(
+        &state,
+        pipelines.iter().map(|p| p.owner_id.as_str()).collect(),
+    )
+    .await?;
+    Ok(Json(
+        pipelines
+            .iter()
+            .map(|p| SyncPipelineDto::new(p, find_owner(&owners, &p.owner_id)))
+            .collect(),
+    ))
 }
 
 /// `POST /api/v1/sync-pipelines` (`admin` or `editor`).
@@ -281,12 +300,21 @@ pub async fn create_sync_pipeline(
         cursor_lookback_seconds,
         cursor_safety_lag_seconds,
         exclude_columns,
+        description: req.description.unwrap_or_default(),
+        owner_id: req.owner_id.unwrap_or_else(|| auth.user.id.clone()),
         created_by: auth.user.id.clone(),
         created_at: now.clone(),
         updated_at: now,
     };
 
     validate_pipeline_fields(&pipeline)?;
+    validate_docs(
+        &state,
+        &pipeline.description,
+        &pipeline.owner_id,
+        &auth.user.id,
+    )
+    .await?;
     let (source, target) = load_and_check_connectors(
         &state,
         &pipeline.source_connector_id,
@@ -301,20 +329,11 @@ pub async fn create_sync_pipeline(
         .await
         .map_err(ApiFailure::from)?;
 
-    crate::routes::auth::insert_audit(
-        &state,
-        Some(&auth.user.id),
-        "sync_pipeline.create",
-        "sync_pipeline",
-        Some(&pipeline.id),
-        Some(serde_json::json!({
-            "mode": pipeline.mode.as_str(),
-            "schemaPolicy": pipeline.schema_policy.as_str(),
-        })),
-    )
-    .await?;
-
-    Ok((StatusCode::CREATED, Json(SyncPipelineDto::from(&pipeline))))
+    let owner = owner_ref(&state, &pipeline.owner_id).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(SyncPipelineDto::new(&pipeline, owner)),
+    ))
 }
 
 /// `GET /api/v1/sync-pipelines/:id` (`admin` or `editor`).
@@ -334,8 +353,9 @@ pub async fn get_sync_pipeline(
 
     let (columns, warnings) = build_column_preview(&state, &pipeline).await?;
 
+    let owner = owner_ref(&state, &pipeline.owner_id).await?;
     Ok(Json(SyncPipelineDetailDto {
-        pipeline: SyncPipelineDto::from(&pipeline),
+        pipeline: SyncPipelineDto::new(&pipeline, owner),
         columns,
         warnings,
     }))
@@ -446,6 +466,12 @@ pub async fn update_sync_pipeline(
     if let Some(exclude_columns) = req.exclude_columns {
         updated.exclude_columns = exclude_columns;
     }
+    if let Some(description) = req.description {
+        updated.description = description;
+    }
+    if let Some(owner_id) = req.owner_id {
+        updated.owner_id = owner_id;
+    }
 
     // Reset stale cursor/schema state whenever structural source, target, PK,
     // excluded columns, mode, or cursor identity fields change.
@@ -477,6 +503,13 @@ pub async fn update_sync_pipeline(
     updated.updated_at = now_rfc3339();
 
     validate_pipeline_fields(&updated)?;
+    validate_docs(
+        &state,
+        &updated.description,
+        &updated.owner_id,
+        &existing.owner_id,
+    )
+    .await?;
 
     let check_source = updated.source_connector_id != existing.source_connector_id
         || updated.source_schema != existing.source_schema
@@ -510,27 +543,15 @@ pub async fn update_sync_pipeline(
     // Active-run guard is enforced atomically inside SyncRepo::update_sync_pipeline.
     let ok = state
         .store()
-        .update_sync_pipeline(&updated)
+        .update_sync_pipeline(&updated, &auth.user.id)
         .await
         .map_err(ApiFailure::from)?;
     if !ok {
         return Err(not_found_pipeline());
     }
 
-    crate::routes::auth::insert_audit(
-        &state,
-        Some(&auth.user.id),
-        "sync_pipeline.update",
-        "sync_pipeline",
-        Some(&updated.id),
-        Some(serde_json::json!({
-            "mode": updated.mode.as_str(),
-            "schemaPolicy": updated.schema_policy.as_str(),
-        })),
-    )
-    .await?;
-
-    Ok(Json(SyncPipelineDto::from(&updated)))
+    let owner = owner_ref(&state, &updated.owner_id).await?;
+    Ok(Json(SyncPipelineDto::new(&updated, owner)))
 }
 
 /// `DELETE /api/v1/sync-pipelines/:id` (`admin` or `editor`).
@@ -544,22 +565,12 @@ pub async fn delete_sync_pipeline(
     // Active-run guard is enforced atomically inside SyncRepo::delete_sync_pipeline.
     let deleted = state
         .store()
-        .delete_sync_pipeline(&id)
+        .delete_sync_pipeline(&id, &auth.user.id)
         .await
         .map_err(ApiFailure::from)?;
     if !deleted {
         return Err(not_found_pipeline());
     }
-
-    crate::routes::auth::insert_audit(
-        &state,
-        Some(&auth.user.id),
-        "sync_pipeline.delete",
-        "sync_pipeline",
-        Some(&id),
-        None,
-    )
-    .await?;
 
     Ok(StatusCode::NO_CONTENT)
 }

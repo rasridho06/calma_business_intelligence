@@ -12,6 +12,7 @@ import {
   me,
 } from "./api";
 import type {
+  ActivityTarget,
   BootstrapPayload,
   ConnectorDto,
   HealthDto,
@@ -19,6 +20,7 @@ import type {
   UserRole,
   UserRoleValue,
 } from "./api";
+import { ActivityPanel } from "./ActivityPanel";
 import { BiStudioPanel } from "./BiStudioPanel";
 import { ConnectorsPanel } from "./ConnectorsPanel";
 import { PublishedDashboardsView } from "./PublishedDashboardsView";
@@ -420,8 +422,9 @@ export function App(): React.JSX.Element {
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [signOutError, setSignOutError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<
-    "dashboards" | "bi" | "connectors" | "query" | "pipelines" | "users"
+    "dashboards" | "bi" | "connectors" | "query" | "pipelines" | "activity" | "users"
   >("connectors");
+  const [activityTarget, setActivityTarget] = useState<ActivityTarget | null>(null);
   const [connectors, setConnectors] = useState<ConnectorDto[]>([]);
   const [connectorsLoading, setConnectorsLoading] = useState(false);
   const [connectorsError, setConnectorsError] = useState<string | null>(null);
@@ -708,6 +711,20 @@ export function App(): React.JSX.Element {
                   >
                     Sync Pipelines
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActivityTarget(null);
+                      setActiveTab("activity");
+                    }}
+                    className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
+                      activeTab === "activity"
+                        ? "bg-indigo-600 text-white"
+                        : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                    }`}
+                  >
+                    Activity
+                  </button>
                   {user.role === "admin" && (
                     <button
                       type="button"
@@ -743,7 +760,19 @@ export function App(): React.JSX.Element {
           />
         )}
         {canWrite && activeTab === "query" && <QueryConsole connectors={connectors} />}
-        {canWrite && activeTab === "pipelines" && <SyncPipelinesPanel connectors={connectors} />}
+        {canWrite && activeTab === "pipelines" && (
+          <SyncPipelinesPanel
+            user={user}
+            connectors={connectors}
+            onShowActivity={(target) => {
+              setActivityTarget(target);
+              setActiveTab("activity");
+            }}
+          />
+        )}
+        {canWrite && activeTab === "activity" && (
+          <ActivityPanel target={activityTarget} onClearTarget={() => setActivityTarget(null)} />
+        )}
         {user.role === "admin" && activeTab === "users" && <UsersPanel user={user} />}
       </main>
     </div>

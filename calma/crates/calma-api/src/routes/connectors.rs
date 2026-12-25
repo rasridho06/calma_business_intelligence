@@ -296,16 +296,6 @@ pub async fn create_connector(
         .await
         .map_err(ApiFailure::from)?;
 
-    crate::routes::auth::insert_audit(
-        &state,
-        Some(&auth.user.id),
-        "connector.create",
-        "connector",
-        Some(&record.id),
-        Some(serde_json::json!({ "type": connector_type })),
-    )
-    .await?;
-
     Ok((StatusCode::CREATED, Json(ConnectorDto::from(&record))))
 }
 
@@ -377,19 +367,9 @@ pub async fn update_connector(
     record.updated_at = now_rfc3339();
     state
         .store()
-        .update_connector(&record)
+        .update_connector(&record, &auth.user.id)
         .await
         .map_err(ApiFailure::from)?;
-
-    crate::routes::auth::insert_audit(
-        &state,
-        Some(&auth.user.id),
-        "connector.update",
-        "connector",
-        Some(&record.id),
-        Some(serde_json::json!({ "type": record.connector_type })),
-    )
-    .await?;
 
     let tables = state
         .store()
@@ -445,7 +425,7 @@ pub async fn delete_connector(
 
     let deleted = state
         .store()
-        .delete_connector(&id)
+        .delete_connector(&id, &auth.user.id)
         .await
         .map_err(ApiFailure::from)?;
     if !deleted {
@@ -460,16 +440,6 @@ pub async fn delete_connector(
 
     let parquet_dir = state.config().data_dir.join("parquet").join(&id);
     let _ = tokio::fs::remove_dir_all(&parquet_dir).await;
-
-    crate::routes::auth::insert_audit(
-        &state,
-        Some(&auth.user.id),
-        "connector.delete",
-        "connector",
-        Some(&id),
-        None,
-    )
-    .await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -633,7 +603,7 @@ pub async fn upload_connector_file(
     };
 
     // Resolve existing connector or prepare a new `local_file` connector.
-    let (mut record, is_new_connector) = match connector_id {
+    let (record, is_new_connector) = match connector_id {
         Some(existing_id) => {
             let existing = state
                 .store()
@@ -723,28 +693,19 @@ pub async fn upload_connector_file(
         }
     }
 
-    let mut tables = state
+    let replaced_path = match state
         .store()
-        .list_discovered_tables(&record.id)
+        .register_uploaded_table(&new_table, &auth.user.id)
         .await
-        .map_err(ApiFailure::from)?;
-
-    let mut replaced_path: Option<String> = None;
-    if let Some(existing) = tables
-        .iter_mut()
-        .find(|t| t.schema_name == new_table.schema_name && t.name == new_table.name)
     {
-        replaced_path = existing.file_path.clone();
-        *existing = new_table.clone();
-    } else {
-        tables.push(new_table.clone());
-    }
-
-    state
-        .store()
-        .replace_discovered_tables(&record.id, &tables)
-        .await
-        .map_err(ApiFailure::from)?;
+        Ok(replaced_path) => replaced_path,
+        Err(err) => {
+            if let Some(p) = new_table.file_path.as_deref() {
+                let _ = tokio::fs::remove_file(p).await;
+            }
+            return Err(ApiFailure::from(err));
+        }
+    };
 
     if let Some(old_path) = replaced_path {
         if Some(old_path.as_str()) != new_table.file_path.as_deref() {
@@ -752,31 +713,16 @@ pub async fn upload_connector_file(
         }
     }
 
-    if !is_new_connector {
-        let now = now_rfc3339();
-        record.status = "connected".to_string();
-        record.last_error = None;
-        record.last_tested_at = Some(now.clone());
-        record.updated_at = now;
+    let record = if is_new_connector {
+        record
+    } else {
         state
             .store()
-            .update_connector(&record)
+            .get_connector(&record.id)
             .await
-            .map_err(ApiFailure::from)?;
-    }
-
-    crate::routes::auth::insert_audit(
-        &state,
-        Some(&auth.user.id),
-        "connector.upload",
-        "connector",
-        Some(&record.id),
-        Some(serde_json::json!({
-            "tableName": new_table.name,
-            "rowCount": new_table.row_count,
-        })),
-    )
-    .await?;
+            .map_err(ApiFailure::from)?
+            .unwrap_or(record)
+    };
 
     let persisted_tables = state
         .store()
@@ -824,7 +770,7 @@ pub async fn test_connector(
 ) -> ApiResult<Json<TestConnectorResponse>> {
     require_role(auth.user.role, &[UserRole::Admin, UserRole::Editor])?;
 
-    let mut connector = state
+    let connector = state
         .store()
         .get_connector(&id)
         .await
@@ -874,13 +820,9 @@ pub async fn test_connector(
                 .await
                 .map_err(ApiFailure::from)?;
 
-            connector.status = "connected".to_string();
-            connector.last_error = None;
-            connector.last_tested_at = Some(now.clone());
-            connector.updated_at = now;
             state
                 .store()
-                .update_connector(&connector)
+                .set_connector_status(&connector.id, None, &now)
                 .await
                 .map_err(ApiFailure::from)?;
 
@@ -931,13 +873,9 @@ pub async fn test_connector(
                 }
             };
 
-            connector.status = "error".to_string();
-            connector.last_error = Some(message.clone());
-            connector.last_tested_at = Some(now.clone());
-            connector.updated_at = now;
             state
                 .store()
-                .update_connector(&connector)
+                .set_connector_status(&connector.id, Some(&message), &now)
                 .await
                 .map_err(ApiFailure::from)?;
 
@@ -970,45 +908,18 @@ pub async fn toggle_table_queryable(
 ) -> ApiResult<Json<ToggleTableResponse>> {
     require_role(auth.user.role, &[UserRole::Admin])?;
 
-    let tables = state
-        .store()
-        .list_discovered_tables(&connector_id)
-        .await
-        .map_err(ApiFailure::from)?;
-
-    if !tables.iter().any(|t| t.id == table_id) {
-        return Err(ApiFailure::from(ApiError::new(
-            404,
-            ErrorCode::NotFound,
-            "discovered table not found for connector",
-        )));
-    }
-
     let updated = state
         .store()
-        .set_table_queryable(&table_id, body.0.is_queryable)
+        .set_table_queryable(&connector_id, &table_id, body.0.is_queryable, &auth.user.id)
         .await
         .map_err(ApiFailure::from)?;
     if !updated {
         return Err(ApiFailure::from(ApiError::new(
             404,
             ErrorCode::NotFound,
-            "discovered table not found",
+            "discovered table not found for connector",
         )));
     }
-
-    crate::routes::auth::insert_audit(
-        &state,
-        Some(&auth.user.id),
-        "connector.table.toggle",
-        "data_source_table",
-        Some(&table_id),
-        Some(serde_json::json!({
-            "connectorId": connector_id,
-            "isQueryable": body.0.is_queryable
-        })),
-    )
-    .await?;
 
     Ok(Json(ToggleTableResponse {
         id: table_id,

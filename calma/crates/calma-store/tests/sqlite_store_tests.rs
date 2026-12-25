@@ -394,7 +394,7 @@ async fn discovered_tables_are_replaced_listed_and_toggled() {
 
     // The toggle flips the flag (FR-10).
     assert!(store
-        .set_table_queryable("table-1", false)
+        .set_table_queryable("conn-1", "table-1", false, "user-1")
         .await
         .expect("the toggle must succeed"));
     let listed = store.list_discovered_tables("conn-1").await.unwrap();
@@ -402,7 +402,7 @@ async fn discovered_tables_are_replaced_listed_and_toggled() {
 
     // An unknown table is reported, not silently ignored.
     assert!(!store
-        .set_table_queryable("table-does-not-exist", true)
+        .set_table_queryable("conn-1", "table-does-not-exist", true, "user-1")
         .await
         .unwrap());
 
