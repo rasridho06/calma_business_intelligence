@@ -3,7 +3,8 @@
 use std::path::Path;
 
 use calma_store::{
-    ConnectorRepo, DbtCommand, DbtRepo, DiscoveredTable, NewDbtRun, SqliteStore, SyncRepo,
+    ActivityRepo, ConnectorRepo, DbtCommand, DbtRepo, DiscoveredTable, NewDbtRun, RunFilter,
+    ScheduleRepo, SqliteStore, SyncRepo,
 };
 use serde_json::{json, Value};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -13,15 +14,15 @@ use tempfile::TempDir;
 const T0: &str = "2026-12-20T00:00:00.000Z";
 const MIGRATION: &str = include_str!("../migrations/0005_spec01b_process_tracking.sql");
 
-/// Creates a database exactly as the previous release left it: the first four
-/// migrations, one pipeline and one `dbt` project with runs, and audit events.
-async fn previous_release(db: &Path) {
+/// Creates a database as a release before migration `next` left it: one pipeline
+/// and one `dbt` project with runs, and audit events.
+async fn previous_release(db: &Path, next: &str) {
     let old = TempDir::new().unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
     for entry in std::fs::read_dir(source).unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_str().unwrap().to_string();
-        if name.as_str() < "0005" {
+        if name.as_str() < next {
             std::fs::copy(&path, old.path().join(name)).unwrap();
         }
     }
@@ -78,7 +79,7 @@ async fn count(pool: &SqlitePool, sql: &'static str) -> i64 {
 async fn upgraded() -> (TempDir, SqliteStore) {
     let dir = TempDir::new().unwrap();
     let db = dir.path().join("calma.db");
-    previous_release(&db).await;
+    previous_release(&db, "0005").await;
     let store = SqliteStore::connect(&db).await.expect("upgrade must work");
     (dir, store)
 }
@@ -117,6 +118,38 @@ async fn ac_08_upgrade_keeps_everything() {
     }
 }
 
+/// Spec 03 AC-9 / NFR-6: the same for the release with Spec 01B.
+#[tokio::test]
+async fn spec_03_upgrade_keeps_every_run() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("calma.db");
+    previous_release(&db, "0006").await;
+    let store = SqliteStore::connect(&db).await.expect("upgrade must work");
+    let runs = store
+        .list_runs(&RunFilter {
+            limit: 10,
+            ..RunFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(runs.len(), 3);
+    assert!(runs.iter().all(|run| run.schedule.is_none()));
+    assert!(store.list_schedules().await.unwrap().is_empty());
+    let run = store.enqueue_sync_run("p1", "ann", T0).await.unwrap();
+    assert_eq!(run.run_seq, 3);
+
+    let statements: String = include_str!("../migrations/0006_spec03_schedules.sql")
+        .lines()
+        .filter(|line| !line.starts_with("--"))
+        .collect();
+    for forbidden in ["DROP", "RENAME", "UPDATE ", "DELETE FROM"] {
+        assert!(
+            !statements.to_uppercase().contains(forbidden),
+            "{forbidden}"
+        );
+    }
+}
+
 /// FR-6: the history is append-only.
 #[test]
 fn no_code_changes_or_deletes_audit_events() {
@@ -124,6 +157,7 @@ fn no_code_changes_or_deletes_audit_events() {
         include_str!("../src/sqlite.rs"),
         include_str!("../src/history.rs"),
         include_str!("../src/activity.rs"),
+        include_str!("../src/schedule.rs"),
     ] {
         assert!(!source.contains("UPDATE audit_events"));
         assert!(!source.contains("DELETE FROM audit_events"));

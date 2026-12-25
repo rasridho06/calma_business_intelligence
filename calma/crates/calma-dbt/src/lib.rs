@@ -14,8 +14,8 @@ pub use artifacts::{
     parse_manifest_json, parse_run_results_json, ParsedManifest, MAX_ARTIFACT_BYTES,
 };
 pub use bundle::{
-    extract_dbt_bundle, extract_dbt_bundle_with_limits, ExtractedBundleInfo, MAX_BUNDLE_FILES,
-    MAX_BUNDLE_UNCOMPRESSED_BYTES,
+    stage_dbt_bundle, stage_dbt_bundle_with_limits, ExtractedBundleInfo, StagedBundle,
+    MAX_BUNDLE_FILES, MAX_BUNDLE_UNCOMPRESSED_BYTES,
 };
 pub use contracts::{
     build_dbt_model_relation_sql, evaluate_dbt_model_contract, evaluate_sql_contract,

@@ -8,6 +8,7 @@ pub mod dashboards;
 pub mod dbt;
 pub mod health;
 pub mod query;
+pub mod schedules;
 pub mod sync_pipelines;
 pub mod users;
 pub mod vcs;
@@ -101,6 +102,19 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/v1/owners", get(activity::list_owners))
         .route("/v1/activity/changes", get(activity::list_changes))
         .route("/v1/activity/runs", get(activity::list_runs))
+        .route("/v1/activity/fires", get(activity::list_fires))
+        .route(
+            "/v1/schedules",
+            get(schedules::list_schedules).post(schedules::create_schedule),
+        )
+        .route("/v1/schedules/preview", post(schedules::preview_schedule))
+        .route(
+            "/v1/schedules/{id}",
+            get(schedules::get_schedule)
+                .patch(schedules::update_schedule)
+                .delete(schedules::delete_schedule),
+        )
+        .route("/v1/schedules/{id}/run", post(schedules::run_schedule))
         .route(
             "/v1/sync-pipelines",
             get(sync_pipelines::list_sync_pipelines).post(sync_pipelines::create_sync_pipeline),

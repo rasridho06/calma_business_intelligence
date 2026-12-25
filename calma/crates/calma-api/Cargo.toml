@@ -22,6 +22,8 @@ calma-connector = { workspace = true }
 calma-sync = { workspace = true }
 calma-bi = { workspace = true }
 calma-dbt = { workspace = true }
+calma-scheduler = { workspace = true }
+jiff = { workspace = true }
 
 [dev-dependencies]
 futures-util = { workspace = true }

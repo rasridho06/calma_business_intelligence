@@ -1050,3 +1050,211 @@ async fn ac_07_and_ec_04_real_dbt_postgres_timeout_and_failing_test_artifacts() 
     let _ = shutdown_tx.send(true);
     let _ = worker_handle.await;
 }
+
+/// Spec 03 AC-3 / NFR-1: a schedule with the real clock runs two syncs from
+/// PostgreSQL to ClickHouse and then `dbt build` on both target tables.
+#[tokio::test]
+#[ignore = "requires Docker (Postgres 16 + ClickHouse 24.8) and dbt-core runtime"]
+async fn spec03_ac_03_schedule_runs_syncs_and_then_dbt() {
+    let secret = "SchedulePgPass!7";
+    let pg = GenericImage::new("postgres", "16-alpine")
+        .with_exposed_port(5432.tcp())
+        .with_wait_for(WaitFor::message_on_stderr(
+            "database system is ready to accept connections",
+        ))
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", secret)
+        .with_env_var("POSTGRES_DB", "shop")
+        .start()
+        .await
+        .expect("start postgres:16-alpine");
+    let pg_port = pg.get_host_port_ipv4(5432).await.unwrap();
+    let dsn = format!("postgres://postgres:{secret}@127.0.0.1:{pg_port}/shop");
+    let mut pool = None;
+    for _ in 0..40 {
+        if let Ok(p) = PgPoolOptions::new().max_connections(2).connect(&dsn).await {
+            pool = Some(p);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let pool = pool.expect("connect postgres");
+    sqlx::raw_sql(
+        "CREATE TABLE customers (id BIGINT PRIMARY KEY, city TEXT NOT NULL);
+         CREATE TABLE orders (id BIGINT PRIMARY KEY, customer_id BIGINT NOT NULL, amount BIGINT NOT NULL);
+         INSERT INTO customers VALUES (1, 'Jakarta'), (2, 'Bandung');
+         INSERT INTO orders VALUES (1, 1, 100), (2, 1, 250), (3, 2, 400);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let ch = ClickHouse::default()
+        .with_tag("24.8")
+        .with_env_var("CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "1")
+        .start()
+        .await
+        .expect("start clickhouse:24.8");
+    let ch_port = ch.get_host_port_ipv4(8123).await.unwrap();
+    let ch_url = format!("http://127.0.0.1:{ch_port}/");
+    let http = reqwest::Client::new();
+    let mut created = false;
+    for _ in 0..40 {
+        created = http
+            .post(&ch_url)
+            .body("CREATE DATABASE IF NOT EXISTS analytics")
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success());
+        if created {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    assert!(created, "ClickHouse must create the target database");
+
+    let (dir, router, shutdown_tx, dbt_worker) = build_test_router_with_worker().await;
+    let store = std::sync::Arc::new(
+        SqliteStore::connect(&dir.path().join("calma.db"))
+            .await
+            .unwrap(),
+    );
+    let mut key = [0; 32];
+    hex::decode_to_slice(MASTER_KEY_HEX, &mut key).unwrap();
+    let sync_worker = calma_sync::SyncWorker::new(
+        store.clone(),
+        std::sync::Arc::new(SecretCipher::from_key_bytes(key)),
+        None,
+        calma_sync::WorkerConfig::default(),
+    );
+    let (sync_stop, scheduler_stop) = (shutdown_tx.subscribe(), shutdown_tx.subscribe());
+    let sync_worker = tokio::spawn(async move { sync_worker.run(sync_stop).await });
+    let scheduler = calma_scheduler::Scheduler::new(store.clone());
+    let scheduler = tokio::spawn(scheduler.run(scheduler_stop));
+
+    let admin = bootstrap_admin_cookie(&router).await;
+    let post = |uri: &'static str, body: Value| {
+        let (router, admin) = (router.clone(), admin.clone());
+        async move {
+            let (st, _, body) = json_req(&router, "POST", uri, Some(&admin), Some(body)).await;
+            assert!(st.is_success(), "{uri}: {st} {body}");
+            body["id"].as_str().unwrap().to_string()
+        }
+    };
+    let source = post(
+        "/api/v1/connectors",
+        json!({
+            "name": "shop", "type": "postgres", "host": "127.0.0.1", "port": pg_port,
+            "database": "shop", "username": "postgres", "password": secret,
+        }),
+    )
+    .await;
+    let target = post(
+        "/api/v1/connectors",
+        json!({
+            "name": "warehouse", "type": "clickhouse", "host": "127.0.0.1", "port": ch_port,
+            "database": "analytics", "username": "default", "password": "",
+        }),
+    )
+    .await;
+    let mut pipelines = Vec::new();
+    for table in ["customers", "orders"] {
+        pipelines.push(
+            post(
+                "/api/v1/sync-pipelines",
+                json!({
+                    "name": table, "sourceConnectorId": source, "sourceSchema": "public",
+                    "sourceTable": table, "targetConnectorId": target,
+                    "targetDatabase": "analytics", "targetTable": table, "primaryKey": ["id"],
+                    "mode": "full_snapshot", "schemaPolicy": "pause_and_warn",
+                }),
+            )
+            .await,
+        );
+    }
+    let project = post(
+        "/api/v1/dbt-projects",
+        json!({
+            "name": "shop", "sourceMode": "managed_bundle", "targetConnectorId": target,
+            "targetSchema": "analytics",
+        }),
+    )
+    .await;
+    let bundle = build_zip_bundle(&[
+        (
+            "dbt_project.yml",
+            b"name: 'shop'\nversion: '1.0.0'\nprofile: 'shop'\nmodel-paths: ['models']\n",
+        ),
+        (
+            "models/revenue_by_city.sql",
+            b"{{ config(materialized='table', order_by='city') }}\nselect c.city as city, sum(o.amount) as revenue from analytics.orders o join analytics.customers c on c.id = o.customer_id group by c.city\n",
+        ),
+    ]);
+    upload_bundle_zip(&router, &project, &admin, &bundle).await;
+    let schedule = post(
+        "/api/v1/schedules",
+        json!({
+            "name": "every minute", "cron": "* * * * *", "timezone": "Asia/Jakarta",
+            "syncPipelineIds": pipelines,
+            "dbt": { "projectId": project, "command": "build" },
+        }),
+    )
+    .await;
+
+    let fires_uri = format!("/api/v1/activity/fires?scheduleId={schedule}");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+    let fire = loop {
+        let (_, _, page) = json_req(&router, "GET", &fires_uri, Some(&admin), None).await;
+        // The oldest fire. A slow run makes the next minute an overlap.
+        if let Some(fire) = page["items"].as_array().unwrap().last() {
+            if fire["status"] != "open" {
+                break fire.clone();
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no result: {page}");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    };
+    assert_eq!(fire["status"], "success", "{fire}");
+    assert_eq!(fire["trigger"], "cron");
+    let kinds: Vec<_> = fire["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|run| run["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["sync", "sync", "dbt"], "{fire}");
+
+    let (_, _, runs) = json_req(&router, "GET", "/api/v1/activity/runs", Some(&admin), None).await;
+    let runs: Vec<_> = runs["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|run| run["schedule"]["fireId"] == fire["id"])
+        .collect();
+    assert_eq!(runs.len(), 3);
+    let time = |value: &Value| value.as_str().unwrap().parse::<jiff::Timestamp>().unwrap();
+    let dbt = runs.iter().find(|run| run["kind"] == "dbt").unwrap();
+    for run in &runs {
+        assert_eq!(run["startedBy"]["name"], "Admin", "{run}");
+        if run["kind"] == "sync" {
+            assert!(time(&run["finishedAt"]) <= time(&dbt["createdAt"]), "{run}");
+            let delay = time(&run["createdAt"]).duration_since(time(&fire["scheduledFor"]));
+            assert!(delay.as_secs() < 10, "NFR-1: {delay:?}");
+        }
+    }
+    let revenue = http
+        .post(&ch_url)
+        .body("SELECT city, revenue FROM analytics.revenue_by_city ORDER BY city FORMAT CSV")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(revenue, "\"Bandung\",400\n\"Jakarta\",350\n");
+
+    shutdown_tx.send(true).unwrap();
+    scheduler.await.unwrap();
+    sync_worker.await.unwrap().unwrap();
+    dbt_worker.await.unwrap();
+}

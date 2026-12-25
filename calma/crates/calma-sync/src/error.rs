@@ -3,6 +3,7 @@
 use std::fmt;
 
 use calma_core::{ApiError, ErrorCode};
+use calma_store::SyncErrorClass;
 use serde::{Deserialize, Serialize};
 
 use crate::schema::DriftReport;
@@ -51,6 +52,23 @@ impl fmt::Display for SyncError {
 }
 
 impl std::error::Error for SyncError {}
+
+impl SyncError {
+    /// What the scheduler needs to know to decide about a retry
+    /// (`Spec 03 FR-11`).
+    pub fn class(&self) -> SyncErrorClass {
+        match self {
+            SyncError::Validation(_) | SyncError::UnsupportedColumns(_) => {
+                SyncErrorClass::Validation
+            }
+            SyncError::SchemaDrift(_) => SyncErrorClass::SchemaDrift,
+            SyncError::Connection(_) => SyncErrorClass::Transient,
+            SyncError::Authentication(_) => SyncErrorClass::Authentication,
+            SyncError::Upstream(_) => SyncErrorClass::Upstream,
+            SyncError::Store(_) => SyncErrorClass::Store,
+        }
+    }
+}
 
 impl From<SyncError> for ApiError {
     fn from(err: SyncError) -> Self {

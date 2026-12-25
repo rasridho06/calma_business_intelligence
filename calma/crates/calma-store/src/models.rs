@@ -266,6 +266,35 @@ impl FromStr for SchemaPolicy {
     }
 }
 
+/// Why a sync run failed (`Spec 03 FR-11`). Only `Transient` and `WorkerLost`
+/// are worth a retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncErrorClass {
+    /// Lost or refused connections, timeouts, and an overloaded server.
+    Transient,
+    Authentication,
+    Validation,
+    SchemaDrift,
+    Upstream,
+    Store,
+    WorkerLost,
+}
+
+impl SyncErrorClass {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SyncErrorClass::Transient => "transient",
+            SyncErrorClass::Authentication => "authentication",
+            SyncErrorClass::Validation => "validation",
+            SyncErrorClass::SchemaDrift => "schema_drift",
+            SyncErrorClass::Upstream => "upstream",
+            SyncErrorClass::Store => "store",
+            SyncErrorClass::WorkerLost => "worker_lost",
+        }
+    }
+}
+
 /// Lifecycle state stored in `sync_runs.status` (`FR-12`, `FR-19`, `AC-9`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -381,6 +410,7 @@ pub struct SyncRunCompletion {
     pub rows_skipped_null_cursor: i64,
     pub cursor_after: Option<String>,
     pub error_summary: Option<String>,
+    pub error_class: Option<SyncErrorClass>,
     pub target_schema_snapshot_json: Option<String>,
     pub finished_at: String,
 }
@@ -1042,4 +1072,91 @@ pub struct RunRow {
     pub models_failed: i64,
     pub tests_passed: i64,
     pub tests_failed: i64,
+    /// The schedule that started the run (`Spec 03 FR-19`).
+    pub schedule: Option<RunSchedule>,
+}
+
+/// The schedule behind a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunSchedule {
+    pub id: String,
+    pub name: String,
+    pub deleted: bool,
+    pub fire_id: String,
+    pub attempt: i64,
+}
+
+/// The `dbt` command that a schedule runs after its syncs (`Spec 03 FR-1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleDbtTarget {
+    pub project_id: String,
+    pub command: DbtCommand,
+    pub select: Option<String>,
+    pub exclude: Option<String>,
+}
+
+/// What a schedule runs. A fire keeps a copy as `targets_json` (`Spec 03 EC-5`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleTargets {
+    pub sync_pipeline_ids: Vec<String>,
+    pub dbt: Option<ScheduleDbtTarget>,
+}
+
+/// One row of `schedules` with its targets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Schedule {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub cron: String,
+    pub timezone: String,
+    pub targets: ScheduleTargets,
+    pub paused: bool,
+    /// `None` while paused.
+    pub next_fire_at: Option<String>,
+    pub owner_id: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Which fires to return, newest first.
+#[derive(Debug, Clone, Default)]
+pub struct FireFilter {
+    pub schedule_id: Option<String>,
+    pub status: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub before: Option<(String, String)>,
+    pub limit: i64,
+}
+
+/// One time a schedule was due or started by hand (`Spec 03 FR-19`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FireRow {
+    pub id: String,
+    pub schedule_id: String,
+    pub schedule_name: String,
+    pub schedule_deleted: bool,
+    pub scheduled_for: String,
+    pub trigger_kind: String,
+    pub started_by: ActivityUser,
+    pub status: String,
+    pub error_code: Option<String>,
+    pub runs: Vec<FireRunRow>,
+    pub created_at: String,
+    pub finished_at: Option<String>,
+}
+
+/// One run that a fire started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FireRunRow {
+    pub kind: RunKind,
+    pub id: String,
+    pub target_id: String,
+    pub target_name: String,
+    pub attempt: i64,
+    pub status: String,
+    pub error_summary: Option<String>,
 }

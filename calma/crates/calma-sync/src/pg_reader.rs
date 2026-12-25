@@ -86,12 +86,16 @@ pub fn bind_cursor_params<'q>(
 
 pub(crate) fn map_engine_error(err: EngineError) -> SyncError {
     match err {
-        EngineError::HostNotAllowed(msg) => SyncError::Validation(msg),
-        EngineError::Connection(msg) => SyncError::Connection(msg),
+        EngineError::HostNotAllowed(msg) | EngineError::InvalidConfig(msg) => {
+            SyncError::Validation(msg)
+        }
+        EngineError::Connection(msg) | EngineError::HostUnresolved(msg) => {
+            SyncError::Connection(msg)
+        }
         EngineError::Authentication(msg) => SyncError::Authentication(msg),
         EngineError::NotReadOnly(msg) => SyncError::Validation(msg),
         EngineError::TableNotQueryable(msg) => SyncError::Validation(msg),
-        EngineError::Timeout => SyncError::Upstream("PostgreSQL request timed out".to_string()),
+        EngineError::Timeout => SyncError::Connection("PostgreSQL request timed out".to_string()),
         EngineError::ByteLimitExceeded => {
             SyncError::Upstream("PostgreSQL response exceeded byte limit".to_string())
         }
@@ -246,7 +250,7 @@ pub(crate) async fn introspect_pg_table_on_conn(
         Ok(columns)
     })
     .await
-    .map_err(|_| SyncError::Upstream("PostgreSQL schema introspection timed out".to_string()))?
+    .map_err(|_| SyncError::Connection("PostgreSQL schema introspection timed out".to_string()))?
 }
 
 /// Introspect a PostgreSQL table's column metadata from `pg_catalog`.

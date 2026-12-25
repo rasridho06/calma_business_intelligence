@@ -7,8 +7,8 @@ use axum::extract::{Query, State};
 use axum::Json;
 use calma_core::{ApiError, ErrorCode};
 use calma_store::{
-    ActivityRepo, ActivityUser, ChangeFilter, ChangeRow, RunFilter, RunKind, RunRow, UserRepo,
-    UserRole,
+    ActivityRepo, ActivityUser, ChangeFilter, ChangeRow, FireFilter, FireRow, RunFilter, RunKind,
+    RunRow, UserRepo, UserRole,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -167,6 +167,17 @@ pub struct RunsQuery {
     limit: Option<i64>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FiresQuery {
+    schedule_id: Option<String>,
+    status: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+    cursor: Option<String>,
+    limit: Option<i64>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TargetDto {
@@ -234,6 +245,86 @@ pub struct RunDto {
     definition: Value,
     sync: Option<SyncFiguresDto>,
     dbt: Option<DbtFiguresDto>,
+    schedule: Option<RunScheduleDto>,
+}
+
+/// The schedule that started a run (`Spec 03 FR-19`).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RunScheduleDto {
+    id: String,
+    name: String,
+    deleted: bool,
+    fire_id: String,
+    attempt: i64,
+}
+
+/// One time a schedule was due or started by hand (`ScheduleFireDto`).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FireDto {
+    id: String,
+    schedule: ProcessDto,
+    scheduled_for: String,
+    trigger: String,
+    started_by: UserRef,
+    status: String,
+    error_code: Option<String>,
+    runs: Vec<FireRunDto>,
+    created_at: String,
+    finished_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FireRunDto {
+    kind: &'static str,
+    run_id: String,
+    target_id: String,
+    target_name: String,
+    attempt: i64,
+    status: String,
+    error_summary: Option<String>,
+}
+
+fn kind_name(kind: RunKind) -> &'static str {
+    match kind {
+        RunKind::Sync => "sync",
+        RunKind::Dbt => "dbt",
+    }
+}
+
+impl From<FireRow> for FireDto {
+    fn from(row: FireRow) -> Self {
+        Self {
+            id: row.id,
+            schedule: ProcessDto {
+                id: row.schedule_id,
+                name: row.schedule_name,
+                deleted: row.schedule_deleted,
+            },
+            scheduled_for: row.scheduled_for,
+            trigger: row.trigger_kind,
+            started_by: row.started_by.into(),
+            status: row.status,
+            error_code: row.error_code,
+            runs: row
+                .runs
+                .into_iter()
+                .map(|run| FireRunDto {
+                    kind: kind_name(run.kind),
+                    run_id: run.id,
+                    target_id: run.target_id,
+                    target_name: run.target_name,
+                    attempt: run.attempt,
+                    status: run.status,
+                    error_summary: run.error_summary,
+                })
+                .collect(),
+            created_at: row.created_at,
+            finished_at: row.finished_at,
+        }
+    }
 }
 
 impl From<ActivityUser> for UserRef {
@@ -313,7 +404,7 @@ impl RunDto {
         };
         Ok(Self {
             id: row.id,
-            kind: if sync.is_some() { "sync" } else { "dbt" },
+            kind: kind_name(row.kind),
             process: ProcessDto {
                 id: row.process_id,
                 name: row.process_name,
@@ -329,6 +420,13 @@ impl RunDto {
             definition,
             sync,
             dbt,
+            schedule: row.schedule.map(|s| RunScheduleDto {
+                id: s.id,
+                name: s.name,
+                deleted: s.deleted,
+                fire_id: s.fire_id,
+                attempt: s.attempt,
+            }),
         })
     }
 }
@@ -405,7 +503,7 @@ pub async fn list_changes(
             target_type: one_of(
                 query.target_type,
                 "targetType",
-                &["sync_pipeline", "dbt_project", "connector"],
+                &["sync_pipeline", "dbt_project", "schedule", "connector"],
             )?,
             target_id: given(query.target_id),
             user_id: given(query.user_id),
@@ -469,5 +567,44 @@ pub async fn list_runs(
         size,
         |row| format!("{}|{}", row.created_at, row.id),
         RunDto::new,
+    )
+}
+
+/// `GET /api/v1/activity/fires` (`Spec 03 FR-19`).
+pub async fn list_fires(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<FiresQuery>,
+) -> ApiResult<Json<Page<FireDto>>> {
+    require_role(auth.user.role, &[UserRole::Admin, UserRole::Editor])?;
+    let size = page_size(query.limit);
+    let rows = state
+        .store()
+        .list_fires(&FireFilter {
+            schedule_id: given(query.schedule_id),
+            status: one_of(
+                query.status,
+                "status",
+                &[
+                    "open",
+                    "success",
+                    "failed",
+                    "cancelled",
+                    "missed",
+                    "skipped_overlap",
+                ],
+            )?,
+            from: time(query.from, "from")?,
+            to: time(query.to, "to")?,
+            before: cursor(query.cursor)?,
+            limit: size as i64 + 1,
+        })
+        .await
+        .map_err(ApiFailure::from)?;
+    page(
+        rows,
+        size,
+        |row| format!("{}|{}", row.created_at, row.id),
+        |row| Ok(FireDto::from(row)),
     )
 }

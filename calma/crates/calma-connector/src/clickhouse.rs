@@ -84,10 +84,9 @@ pub fn resolve_port(connector: &ConnectorRecord) -> EngineResult<u16> {
         } else {
             DEFAULT_CLICKHOUSE_HTTP_PORT
         }),
-        Some(value) => u16::try_from(value)
-            .ok()
-            .filter(|&p| p > 0)
-            .ok_or_else(|| EngineError::Connection(format!("invalid ClickHouse port '{value}'"))),
+        Some(value) => u16::try_from(value).ok().filter(|&p| p > 0).ok_or_else(|| {
+            EngineError::InvalidConfig(format!("invalid ClickHouse port '{value}'"))
+        }),
     }
 }
 
@@ -226,13 +225,13 @@ fn build_auth_headers(username: Option<&str>, secret: &str) -> EngineResult<Head
     let mut headers = HeaderMap::new();
     if let Some(user) = username.filter(|u| !u.is_empty()) {
         let value = HeaderValue::from_str(user).map_err(|_| {
-            EngineError::Connection("invalid characters in ClickHouse username".to_string())
+            EngineError::InvalidConfig("invalid characters in ClickHouse username".to_string())
         })?;
         headers.insert("X-ClickHouse-User", value);
     }
     if !secret.is_empty() {
         let value = HeaderValue::from_str(secret).map_err(|_| {
-            EngineError::Connection("invalid characters in ClickHouse password".to_string())
+            EngineError::InvalidConfig("invalid characters in ClickHouse password".to_string())
         })?;
         headers.insert("X-ClickHouse-Key", value);
     }
@@ -269,11 +268,17 @@ pub fn map_http_error(status: reqwest::StatusCode, raw_body: &str, secret: &str)
             sanitized
         });
     }
-    EngineError::Upstream(if sanitized.is_empty() {
+    let message = if sanitized.is_empty() {
         format!("ClickHouse returned HTTP {}", status.as_u16())
     } else {
         sanitized
-    })
+    };
+    // A proxy without a server behind it, or an overloaded server: the same
+    // request can succeed later (`Spec 03 FR-11`).
+    if matches!(status.as_u16(), 502..=504) || upper.contains("TOO_MANY_SIMULTANEOUS_QUERIES") {
+        return EngineError::Connection(message);
+    }
+    EngineError::Upstream(message)
 }
 
 /// Decode an `ArrowStream` buffer into a [`QueryOutcome`] enforcing `caps`.
@@ -752,6 +757,21 @@ mod tests {
             "hunter2",
         );
         assert!(matches!(ro_err, EngineError::Upstream(_)));
+
+        for (status, body) in [
+            (503, ""),
+            (502, "bad gateway"),
+            (
+                500,
+                "Code: 202. DB::Exception: (TOO_MANY_SIMULTANEOUS_QUERIES)",
+            ),
+        ] {
+            let status = reqwest::StatusCode::from_u16(status).unwrap();
+            assert!(matches!(
+                map_http_error(status, body, ""),
+                EngineError::Connection(_)
+            ));
+        }
     }
 
     #[test]

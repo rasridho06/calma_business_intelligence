@@ -17,6 +17,7 @@ import type {
   ConnectorDto,
   CreateSyncPipelinePayload,
   CursorType,
+  ScheduleFireDto,
   SchemaPolicy,
   SyncMode,
   SyncPipelineDetailDto,
@@ -71,7 +72,7 @@ export function ErrorAlert({ error }: { error: StructuredError }): React.JSX.Ele
   );
 }
 
-type RunStatus = ActivityRunDto["status"];
+type RunStatus = ActivityRunDto["status"] | ScheduleFireDto["status"];
 
 export function RunStatusBadge({ status }: { status: RunStatus }): React.JSX.Element {
   const palette: Record<RunStatus, string> = {
@@ -81,6 +82,9 @@ export function RunStatusBadge({ status }: { status: RunStatus }): React.JSX.Ele
     failed: "bg-red-100 text-red-800 ring-red-300",
     cancelled: "bg-slate-100 text-slate-700 ring-slate-300",
     paused_schema_drift: "bg-amber-100 text-amber-800 ring-amber-300",
+    open: "bg-indigo-100 text-indigo-800 ring-indigo-300",
+    missed: "bg-amber-100 text-amber-800 ring-amber-300",
+    skipped_overlap: "bg-amber-100 text-amber-800 ring-amber-300",
   };
   return (
     <span
@@ -869,7 +873,7 @@ export function SyncPipelinesPanel({
                       </button>
                       <button
                         type="button"
-                        onClick={() => onShowActivity({ id: p.id, name: p.name })}
+                        onClick={() => onShowActivity({ id: p.id, name: p.name, kind: "process" })}
                         className="rounded-md border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
                       >
                         Activity

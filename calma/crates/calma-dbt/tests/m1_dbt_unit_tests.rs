@@ -5,8 +5,8 @@ use std::path::Path;
 
 use calma_core::ErrorCode;
 use calma_dbt::{
-    extract_dbt_bundle, parse_manifest_json, parse_run_results_json, validate_local_project_dir,
-    DbtError,
+    parse_manifest_json, parse_run_results_json, stage_dbt_bundle, validate_local_project_dir,
+    DbtError, ExtractedBundleInfo,
 };
 use calma_store::DbtResourceType;
 use flate2::write::GzEncoder;
@@ -39,6 +39,16 @@ fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         writer.finish().unwrap();
     }
     buf.into_inner()
+}
+
+fn extract_dbt_bundle(
+    bytes: &[u8],
+    hint: Option<&str>,
+    dest: &Path,
+) -> Result<ExtractedBundleInfo, DbtError> {
+    let staged = stage_dbt_bundle(bytes, hint, dest)?;
+    staged.install(dest)?;
+    Ok(staged.info.clone())
 }
 
 const DBT_PROJECT_YML: &[u8] = b"name: 'jaffle_shop'\nversion: '1.0.0'\nprofile: 'jaffle'\n";
@@ -658,7 +668,7 @@ async fn review_fixes_is_queryable_acl_trailing_comment_and_dir_entry_bomb() {
         materialize_uploaded_file, EngineContext, LocalFileEngine, SqlDialect, UploadFormat,
     };
     use calma_core::{QueryCaps, SecretString};
-    use calma_dbt::{evaluate_sql_contract, extract_dbt_bundle_with_limits};
+    use calma_dbt::{evaluate_sql_contract, stage_dbt_bundle_with_limits};
     use calma_store::ConnectorRecord;
 
     // 1. Important #7: Directory entries count toward MAX_BUNDLE_FILES (EC-3)
@@ -674,7 +684,7 @@ async fn review_fixes_is_queryable_acl_trailing_comment_and_dir_entry_bomb() {
         w.finish().unwrap();
     }
     let dir_dest = TempDir::new().unwrap();
-    let err = extract_dbt_bundle_with_limits(
+    let err = stage_dbt_bundle_with_limits(
         &dir_zip_buf.into_inner(),
         Some("dirs.zip"),
         &dir_dest.path().join("src"),
@@ -705,7 +715,7 @@ async fn review_fixes_is_queryable_acl_trailing_comment_and_dir_entry_bomb() {
         "expected to forge ZIP uncompressed size header"
     );
     let lying_dest = TempDir::new().unwrap();
-    let err = extract_dbt_bundle_with_limits(
+    let err = stage_dbt_bundle_with_limits(
         &lying_zip,
         Some("lying.zip"),
         &lying_dest.path().join("src"),
@@ -970,4 +980,34 @@ fn git_archive_tarball_with_pax_global_header_extracts() {
     let dir = TempDir::new().unwrap();
     let info = extract_dbt_bundle(&bytes, Some("p.tar.gz"), &dir.path().join("src")).unwrap();
     assert_eq!(info.file_count, 1);
+}
+
+#[test]
+fn a_new_bundle_replaces_the_old_files_and_a_failed_move_keeps_them() {
+    let parent = TempDir::new().unwrap();
+    let dest = parent.path().join("src");
+    let old = build_zip(&[
+        ("dbt_project.yml", DBT_PROJECT_YML),
+        ("models/old.sql", MODEL_SQL),
+    ]);
+    let new = build_zip(&[
+        ("dbt_project.yml", DBT_PROJECT_YML),
+        ("models/new.sql", MODEL_SQL),
+    ]);
+    extract_dbt_bundle(&old, None, &dest).unwrap();
+
+    let staged = stage_dbt_bundle(&new, None, &dest).unwrap();
+    assert!(
+        dest.join("models/old.sql").is_file(),
+        "unpacking changes nothing"
+    );
+    staged.install(&dest).unwrap();
+    assert!(dest.join("models/new.sql").is_file());
+    assert!(!dest.join("models/old.sql").exists());
+
+    // The unpacked files are gone after the first move, so a second one fails.
+    staged.install(&dest).unwrap_err();
+    assert!(dest.join("models/new.sql").is_file());
+    drop(staged);
+    assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 1);
 }

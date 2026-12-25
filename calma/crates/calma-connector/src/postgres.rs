@@ -53,7 +53,7 @@ impl PostgresEngine {
 pub fn validate_host(raw: Option<&str>) -> EngineResult<String> {
     let host = raw.map(str::trim).unwrap_or("");
     if host.is_empty() {
-        return Err(EngineError::Connection(
+        return Err(EngineError::InvalidConfig(
             "the connector host must not be empty".to_string(),
         ));
     }
@@ -82,7 +82,7 @@ pub fn validate_host(raw: Option<&str>) -> EngineResult<String> {
         });
 
     if !valid_hostname {
-        return Err(EngineError::Connection(format!(
+        return Err(EngineError::InvalidConfig(format!(
             "invalid PostgreSQL host '{normalized}'"
         )));
     }
@@ -94,10 +94,9 @@ pub fn validate_host(raw: Option<&str>) -> EngineResult<String> {
 pub fn resolve_port(port: Option<i64>) -> EngineResult<u16> {
     match port {
         None => Ok(DEFAULT_POSTGRES_PORT),
-        Some(value) => u16::try_from(value)
-            .ok()
-            .filter(|&p| p > 0)
-            .ok_or_else(|| EngineError::Connection(format!("invalid PostgreSQL port '{value}'"))),
+        Some(value) => u16::try_from(value).ok().filter(|&p| p > 0).ok_or_else(|| {
+            EngineError::InvalidConfig(format!("invalid PostgreSQL port '{value}'"))
+        }),
     }
 }
 
@@ -118,7 +117,7 @@ pub fn build_connect_options(
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .ok_or_else(|| {
-            EngineError::Connection("the PostgreSQL username is required".to_string())
+            EngineError::InvalidConfig("the PostgreSQL username is required".to_string())
         })?;
 
     let database = connector
@@ -182,6 +181,12 @@ pub fn map_pg_error(err: sqlx::Error, secret: &str) -> EngineError {
         let sanitized = sanitize_error_with_secret(db_err.message(), secret);
         if code == "28P01" || code == "28000" {
             return EngineError::Authentication(sanitized);
+        }
+        // The server is restarting or has no free connection: the same request
+        // can succeed later (`Spec 03 FR-11`).
+        if matches!(code.as_str(), "57P01" | "57P02" | "57P03" | "53300") || code.starts_with("08")
+        {
+            return EngineError::Connection(sanitized);
         }
         return EngineError::Upstream(sanitized);
     }

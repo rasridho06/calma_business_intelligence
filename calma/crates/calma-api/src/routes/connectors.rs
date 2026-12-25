@@ -846,11 +846,9 @@ pub async fn test_connector(
                 tables: discovered.iter().map(DiscoveredTableDto::from).collect(),
             }))
         }
-        Err(EngineError::HostNotAllowed(msg)) => {
+        Err(err @ (EngineError::HostNotAllowed(_) | EngineError::HostUnresolved(_))) => {
             // SSRF / allowlist failure rejects immediately with 400 VALIDATION_ERROR (`EC-13`).
-            Err(ApiFailure::from(
-                EngineError::HostNotAllowed(msg).into_api_error(),
-            ))
+            Err(ApiFailure::from(err.into_api_error()))
         }
         Err(EngineError::SecretDecryptionFailed) => Err(ApiFailure::from(
             EngineError::SecretDecryptionFailed.into_api_error(),
@@ -860,6 +858,7 @@ pub async fn test_connector(
             // returns HTTP 200 with `{ success: false, status: "error", tables: [] }` (`AC-5`).
             let message = match err {
                 EngineError::Connection(m)
+                | EngineError::InvalidConfig(m)
                 | EngineError::Authentication(m)
                 | EngineError::Upstream(m)
                 | EngineError::NotReadOnly(m)
@@ -868,7 +867,9 @@ pub async fn test_connector(
                 EngineError::ByteLimitExceeded => {
                     "schema discovery response exceeded the byte limit".to_string()
                 }
-                EngineError::HostNotAllowed(_) | EngineError::SecretDecryptionFailed => {
+                EngineError::HostNotAllowed(_)
+                | EngineError::HostUnresolved(_)
+                | EngineError::SecretDecryptionFailed => {
                     unreachable!()
                 }
             };

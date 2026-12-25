@@ -26,6 +26,35 @@ pub struct ExtractedBundleInfo {
     pub stripped_profiles_yml: bool,
 }
 
+/// A validated bundle in a temporary folder next to its destination. Dropping
+/// it removes that folder.
+#[derive(Debug)]
+pub struct StagedBundle {
+    pub info: ExtractedBundleInfo,
+    staging: tempfile::TempDir,
+    project_root: PathBuf,
+}
+
+impl StagedBundle {
+    /// Moves the project into place. The previous files move to the temporary
+    /// folder and come back if the move fails.
+    pub fn install(&self, dest_dir: &Path) -> Result<(), DbtError> {
+        let previous = self.staging.path().join("previous");
+        let replaces = dest_dir.exists();
+        if replaces {
+            fs::rename(dest_dir, &previous).map_err(|e| {
+                DbtError::Upstream(format!("failed to stage previous bundle backup: {e}"))
+            })?;
+        }
+        fs::rename(&self.project_root, dest_dir).map_err(|e| {
+            if replaces {
+                let _ = fs::rename(&previous, dest_dir);
+            }
+            DbtError::Upstream(format!("failed to commit extracted bundle dir: {e}"))
+        })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct DbtProjectYaml {
     name: Option<String>,
@@ -239,14 +268,14 @@ fn walk_and_hash_project(
     Ok(())
 }
 
-/// Validates and extracts a `.tar.gz` or `.zip` `dbt` bundle into `dest_dir`
-/// atomically using default Spec 02 ceilings (`250 MiB` uncompressed, `5,000` entries).
-pub fn extract_dbt_bundle(
+/// Validates a `.tar.gz` or `.zip` `dbt` bundle and unpacks it next to
+/// `dest_dir`, using the Spec 02 ceilings (`250 MiB` uncompressed, `5,000` entries).
+pub fn stage_dbt_bundle(
     archive_bytes: &[u8],
     file_name_hint: Option<&str>,
     dest_dir: &Path,
-) -> Result<ExtractedBundleInfo, DbtError> {
-    extract_dbt_bundle_with_limits(
+) -> Result<StagedBundle, DbtError> {
+    stage_dbt_bundle_with_limits(
         archive_bytes,
         file_name_hint,
         dest_dir,
@@ -255,14 +284,14 @@ pub fn extract_dbt_bundle(
     )
 }
 
-/// Same as [`extract_dbt_bundle`] with configurable ceilings (used by tests).
-pub fn extract_dbt_bundle_with_limits(
+/// Same as [`stage_dbt_bundle`] with configurable ceilings (used by tests).
+pub fn stage_dbt_bundle_with_limits(
     archive_bytes: &[u8],
     file_name_hint: Option<&str>,
     dest_dir: &Path,
     max_uncompressed_bytes: u64,
     max_files: usize,
-) -> Result<ExtractedBundleInfo, DbtError> {
+) -> Result<StagedBundle, DbtError> {
     let is_zip = detect_is_zip(archive_bytes, file_name_hint)?;
 
     let parent = dest_dir.parent().unwrap_or_else(|| Path::new("."));
@@ -271,6 +300,9 @@ pub fn extract_dbt_bundle_with_limits(
     let staging = tempfile::Builder::new()
         .prefix(".calma-dbt-stage-")
         .tempdir_in(parent)
+        .map_err(|e| DbtError::Upstream(format!("failed to create staging dir: {e}")))?;
+    let unpacked = staging.path().join("new");
+    fs::create_dir(&unpacked)
         .map_err(|e| DbtError::Upstream(format!("failed to create staging dir: {e}")))?;
 
     let mut total_bytes: u64 = 0;
@@ -309,7 +341,7 @@ pub fn extract_dbt_bundle_with_limits(
                 )));
             }
             if entry.is_dir() {
-                fs::create_dir_all(staging.path().join(&rel))
+                fs::create_dir_all(unpacked.join(&rel))
                     .map_err(|e| DbtError::Upstream(format!("failed to create dir: {e}")))?;
                 continue;
             }
@@ -317,7 +349,7 @@ pub fn extract_dbt_bundle_with_limits(
                 stripped_profiles_yml = true;
                 continue;
             }
-            let out_path = staging.path().join(&rel);
+            let out_path = unpacked.join(&rel);
             copy_bounded(entry, &out_path, &mut total_bytes, max_uncompressed_bytes)?;
         }
     } else {
@@ -355,7 +387,7 @@ pub fn extract_dbt_bundle_with_limits(
                 )));
             }
             if entry_type.is_dir() {
-                fs::create_dir_all(staging.path().join(&rel))
+                fs::create_dir_all(unpacked.join(&rel))
                     .map_err(|e| DbtError::Upstream(format!("failed to create dir: {e}")))?;
                 continue;
             }
@@ -363,12 +395,12 @@ pub fn extract_dbt_bundle_with_limits(
                 stripped_profiles_yml = true;
                 continue;
             }
-            let out_path = staging.path().join(&rel);
+            let out_path = unpacked.join(&rel);
             copy_bounded(entry, &out_path, &mut total_bytes, max_uncompressed_bytes)?;
         }
     }
 
-    let project_root = resolve_project_root(staging.path())?;
+    let project_root = resolve_project_root(&unpacked)?;
     let dbt_project_name = parse_dbt_project_name(&project_root)?;
 
     let mut hashes = BTreeMap::new();
@@ -388,28 +420,14 @@ pub fn extract_dbt_bundle_with_limits(
     }
     let bundle_hash = hex::encode(hasher.finalize());
 
-    if dest_dir.exists() {
-        let backup = parent.join(format!(".calma-dbt-bak-{}", uuid::Uuid::new_v4().simple()));
-        fs::rename(dest_dir, &backup).map_err(|e| {
-            DbtError::Upstream(format!("failed to stage previous bundle backup: {e}"))
-        })?;
-        if let Err(err) = fs::rename(&project_root, dest_dir) {
-            let _ = fs::rename(&backup, dest_dir);
-            return Err(DbtError::Upstream(format!(
-                "failed to commit extracted bundle dir: {err}"
-            )));
-        }
-        let _ = fs::remove_dir_all(&backup);
-    } else {
-        fs::rename(&project_root, dest_dir).map_err(|e| {
-            DbtError::Upstream(format!("failed to commit extracted bundle dir: {e}"))
-        })?;
-    }
-
-    Ok(ExtractedBundleInfo {
-        bundle_hash,
-        dbt_project_name,
-        file_count: hashes.len(),
-        stripped_profiles_yml,
+    Ok(StagedBundle {
+        info: ExtractedBundleInfo {
+            bundle_hash,
+            dbt_project_name,
+            file_count: hashes.len(),
+            stripped_profiles_yml,
+        },
+        staging,
+        project_root,
     })
 }
