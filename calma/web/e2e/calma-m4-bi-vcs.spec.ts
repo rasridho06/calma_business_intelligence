@@ -463,7 +463,8 @@ test.describe.serial("Calma Spec 01 M4 BI Studio & VCS E2E", () => {
 
     // Structural diff C1 -> C2 (defaults select previous -> HEAD).
     await page.getByRole("button", { name: "Compare commits" }).click();
-    const diffSection = page.locator("section", { hasText: "Structural diff" });
+    // `last()`: the BI Studio section around the drawer also has this text.
+    const diffSection = page.locator("section", { hasText: "Structural diff" }).last();
     await expect(diffSection.getByRole("cell", { name: "/title", exact: true })).toBeVisible();
     await expect(diffSection.getByRole("cell", { name: "Sales", exact: true })).toBeVisible();
     await expect(diffSection.getByRole("cell", { name: "Sales WIP", exact: true })).toBeVisible();
@@ -471,11 +472,11 @@ test.describe.serial("Calma Spec 01 M4 BI Studio & VCS E2E", () => {
     // Field blame on dashboard:sales.
     await page.getByLabel("Blame asset").selectOption("dashboard:sales");
     await page.getByRole("button", { name: "Inspect blame" }).click();
-    const blameSection = page.locator("section", { hasText: "Field blame" });
-    await expect(blameSection.getByRole("cell", { name: "/title", exact: true })).toBeVisible();
-    await expect(
-      blameSection.getByRole("cell", { name: "C2: rename dashboard to Sales WIP" }).first(),
-    ).toBeVisible();
+    const blameSection = page.locator("section", { hasText: "Field blame" }).last();
+    const titleBlame = blameSection.getByRole("row").filter({
+      has: page.getByRole("cell", { name: "/title", exact: true }),
+    });
+    await expect(titleBlame).toContainText("C2: rename dashboard to Sales WIP");
 
     // Partial rollback of dashboard:sales back to C1 -> creates immutable C3.
     await page.getByRole("checkbox", { name: "dashboard:sales" }).check();
