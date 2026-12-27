@@ -568,7 +568,7 @@ async fn dbt_worker_enforces_host_allowlist_toctou_local_path_and_reaps_stale_ru
 #[cfg(unix)]
 #[tokio::test]
 async fn m2_review_fixes_dropped_cancel_tx_does_not_deadlock_and_pg_defaults_match() {
-    use calma_dbt::merge_discovered_tables;
+    use calma_connector::merge_discovered_tables;
     use calma_store::DiscoveredTable;
 
     // 1. Critical #2: Dropping cancel_tx before subprocess finishes must NOT deadlock.

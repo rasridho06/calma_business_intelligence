@@ -25,6 +25,7 @@ import { AlertsPanel } from "./AlertsPanel";
 import { SchedulesPanel } from "./SchedulesPanel";
 import { BiStudioPanel } from "./BiStudioPanel";
 import { ConnectorsPanel } from "./ConnectorsPanel";
+import { LineagePanel } from "./LineagePanel";
 import { PublishedDashboardsView } from "./PublishedDashboardsView";
 import { QueryConsole } from "./QueryConsole";
 import { SyncPipelinesPanel } from "./SyncPipelinesPanel";
@@ -424,7 +425,7 @@ export function App(): React.JSX.Element {
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [signOutError, setSignOutError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<
-    "dashboards" | "bi" | "connectors" | "query" | "pipelines" | "schedules" | "activity" | "alerts" | "users"
+    "dashboards" | "bi" | "connectors" | "query" | "pipelines" | "schedules" | "lineage" | "activity" | "alerts" | "users"
   >("connectors");
   const [activityTarget, setActivityTarget] = useState<ActivityTarget | null>(null);
   const [connectors, setConnectors] = useState<ConnectorDto[]>([]);
@@ -731,6 +732,17 @@ export function App(): React.JSX.Element {
                   </button>
                   <button
                     type="button"
+                    onClick={() => setActiveTab("lineage")}
+                    className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
+                      activeTab === "lineage"
+                        ? "bg-indigo-600 text-white"
+                        : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                    }`}
+                  >
+                    Lineage
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => {
                       setActivityTarget(null);
                       setActiveTab("activity");
@@ -801,6 +813,7 @@ export function App(): React.JSX.Element {
         {canWrite && activeTab === "schedules" && (
           <SchedulesPanel user={user} onShowActivity={showActivity} />
         )}
+        {canWrite && activeTab === "lineage" && <LineagePanel />}
         {canWrite && activeTab === "activity" && (
           <ActivityPanel target={activityTarget} onTarget={setActivityTarget} />
         )}

@@ -461,6 +461,7 @@ interface ImpactAnalysisResponse {
     pinnedCommitId: string | null; // populated when a published dashboard is impacted via its pinned snapshot
     reason: string;
   }[];
+  truncated: boolean;              // true if maxDepth left out more assets
 }
 ```
 

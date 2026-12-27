@@ -948,4 +948,102 @@ test.describe.serial("Calma Spec 01B process tracking", () => {
       postgres.close();
     }
   });
+
+  test("Spec 02 M3a: the lineage map and its impact on a published dashboard", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    const api = `${server.baseUrl}/api/v1`;
+    const headers = { Origin: server.baseUrl };
+    const post = async (route: string, data: unknown) => {
+      const res = await page.request.post(`${api}${route}`, { headers, data });
+      expect(res.ok(), await res.text()).toBe(true);
+      return res.json();
+    };
+    await post("/auth/login", { email: "track-admin@calma.local", password: "TrackPass!2026" });
+    const connector = { host: "127.0.0.1", port: 1, database: "analytics", username: "calma" };
+    const source = await post("/connectors", {
+      ...connector,
+      name: "map source",
+      type: "postgres",
+      password: "not-used",
+    });
+    const target = await post("/connectors", {
+      ...connector,
+      name: "map target",
+      type: "clickhouse",
+      password: "not-used",
+    });
+    await post("/sync-pipelines", {
+      name: "map sync",
+      sourceConnectorId: source.id,
+      sourceSchema: "public",
+      sourceTable: "map_orders",
+      targetConnectorId: target.id,
+      targetDatabase: "analytics",
+      targetTable: "map_facts",
+      primaryKey: ["id"],
+      mode: "full_snapshot",
+      schemaPolicy: "pause_and_warn",
+    });
+    const workspace = await (await page.request.get(`${api}/workspace`)).json();
+    const create = (assetType: string, assetId: string, payload: unknown) => ({
+      assetType,
+      assetId,
+      action: "create",
+      payload,
+    });
+    const commit = await post("/commits", {
+      parentCommitId: workspace.headCommitId,
+      message: "map assets",
+      mutations: [
+        create("dataset", "map-ds", {
+          name: "Map dataset",
+          connectorId: target.id,
+          sql: "SELECT id FROM analytics.map_facts",
+        }),
+        create("chart", "map-ch", {
+          name: "Map chart",
+          datasetId: "map-ds",
+          chartType: "table",
+          metricIds: [],
+          dimensionColumns: ["id"],
+        }),
+        create("dashboard", "map-dash", {
+          title: "Map dashboard",
+          layout: [{ chartId: "map-ch", x: 0, y: 0, w: 6, h: 4 }],
+          filters: [],
+        }),
+      ],
+    });
+    await post("/dashboards/map-dash/publish", { commitId: commit.id });
+
+    await page.goto(server.baseUrl);
+    await page.getByRole("button", { name: "Lineage", exact: true }).click();
+    const map = page.getByRole("group", { name: "Lineage map" });
+    await expect(map.getByRole("button", { name: "Map dashboard Dashboard · published" })).toBeVisible();
+    await expect(map.locator("path").first()).toBeAttached();
+
+    await map.getByRole("button", { name: "map sync Sync pipeline" }).click();
+    const details = page.getByRole("region", { name: "Details of map sync" });
+    await expect(details).toContainText("Schedules: none");
+    await details.getByRole("button", { name: "Run impact analysis" }).click();
+    await expect(details.getByRole("status")).toContainText("affects 1 published dashboard and 3 other");
+    const row = details.getByRole("row").filter({ hasText: "Map dashboard" });
+    await expect(row).toContainText("critical");
+    await expect(row).toContainText(commit.id.slice(0, 8));
+
+    await details.getByRole("button", { name: "Show only connected objects" }).click();
+    await expect(map.getByRole("button")).toHaveCount(6);
+    await page.getByLabel("Show", { exact: true }).selectOption("upstream");
+    await expect(map.getByRole("button")).toHaveCount(2);
+    await map.getByRole("button", { name: "map_orders Source table" }).click();
+    await expect(page.getByRole("region", { name: "Details of map_orders" })).toContainText(
+      "Not in the table list.",
+    );
+    await assertNoHorizontalOverflow(page);
+    await page.getByRole("button", { name: "Show everything" }).click();
+    await expect(map.getByRole("button", { name: "Map dataset Dataset" })).toBeVisible();
+    await page.screenshot({ path: test.info().outputPath("lineage.png") });
+    expect(pageErrors).toEqual([]);
+  });
 });

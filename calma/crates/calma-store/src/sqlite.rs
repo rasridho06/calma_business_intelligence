@@ -4227,4 +4227,18 @@ impl ContractRepo for SqliteStore {
         .map_err(db_error)?;
         rows.iter().map(contract_check_run_from_row).collect()
     }
+
+    async fn latest_contract_checks(&self) -> Result<Vec<ContractCheckRunRecord>, ApiError> {
+        let rows = sqlx::query(
+            "SELECT c.* FROM contract_check_runs c
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM contract_check_runs n
+                 WHERE n.target_type = c.target_type AND n.target_id = c.target_id
+                   AND (n.checked_at, n.id) > (c.checked_at, c.id))",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)?;
+        rows.iter().map(contract_check_run_from_row).collect()
+    }
 }

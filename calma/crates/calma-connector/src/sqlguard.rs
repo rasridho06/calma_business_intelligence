@@ -73,6 +73,9 @@ impl SqlDialect {
 pub struct GuardPlan {
     /// IDs of resolved `data_source_tables` rows referenced by the query.
     pub referenced_table_ids: Vec<String>,
+    /// Every table that the query names, as `(schema, table)`, also one that
+    /// `known_tables` does not contain (`Spec 02 FR-10`).
+    pub referenced_tables: Vec<(Option<String>, String)>,
 }
 
 /// Why the SQL guard rejected a statement.
@@ -214,12 +217,14 @@ pub fn guard(
         known_tables,
         is_admin,
         referenced_table_ids: Vec::new(),
+        referenced_tables: Vec::new(),
     };
     let empty_ctes = HashSet::new();
     walk_query(root_query, &empty_ctes, &mut state)?;
 
     Ok(GuardPlan {
         referenced_table_ids: state.referenced_table_ids,
+        referenced_tables: state.referenced_tables,
     })
 }
 
@@ -315,6 +320,7 @@ struct WalkState<'a> {
     known_tables: &'a [DiscoveredTable],
     is_admin: bool,
     referenced_table_ids: Vec<String>,
+    referenced_tables: Vec<(Option<String>, String)>,
 }
 
 fn walk_query(
@@ -521,6 +527,10 @@ fn resolve_table_parts(
     let table_lower = table_name.to_ascii_lowercase();
     if schema_opt.is_none() && ctes.contains(&table_lower) {
         return Ok(());
+    }
+    let reference = (schema_opt.map(str::to_string), table_name.to_string());
+    if !state.referenced_tables.contains(&reference) {
+        state.referenced_tables.push(reference);
     }
 
     let matched = state.known_tables.iter().find(|t| {

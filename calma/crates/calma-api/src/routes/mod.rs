@@ -8,6 +8,7 @@ pub mod contracts;
 pub mod dashboards;
 pub mod dbt;
 pub mod health;
+pub mod lineage;
 pub mod query;
 pub mod schedules;
 pub mod sync_pipelines;
@@ -191,6 +192,8 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/v1/dbt-runs/{run_id}/cancel", post(dbt::cancel_dbt_run))
         .route("/v1/contracts/check", post(contracts::run_contract_check))
         .route("/v1/contracts/checks", get(contracts::list_contract_checks))
+        .route("/v1/lineage/graph", get(lineage::get_graph))
+        .route("/v1/lineage/impact", get(lineage::get_impact))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::middleware::guard_writer,
