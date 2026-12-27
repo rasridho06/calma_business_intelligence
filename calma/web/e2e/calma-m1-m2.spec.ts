@@ -973,7 +973,7 @@ test.describe.serial("Calma Spec 01B process tracking", () => {
       type: "clickhouse",
       password: "not-used",
     });
-    await post("/sync-pipelines", {
+    const mapSync = await post("/sync-pipelines", {
       name: "map sync",
       sourceConnectorId: source.id,
       sourceSchema: "public",
@@ -1031,6 +1031,17 @@ test.describe.serial("Calma Spec 01B process tracking", () => {
     const row = details.getByRole("row").filter({ hasText: "Map dashboard" });
     await expect(row).toContainText("critical");
     await expect(row).toContainText(commit.id.slice(0, 8));
+
+    // Refresh updates the open details and drops the older impact result.
+    await post("/schedules", {
+      name: "map nightly",
+      cron: "0 2 * * *",
+      timezone: "UTC",
+      syncPipelineIds: [mapSync.id],
+    });
+    await page.getByRole("button", { name: "Refresh" }).click();
+    await expect(details).toContainText("Schedules: map nightly");
+    await expect(details.getByRole("status")).toHaveCount(0);
 
     await details.getByRole("button", { name: "Show only connected objects" }).click();
     await expect(map.getByRole("button")).toHaveCount(6);

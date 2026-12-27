@@ -218,7 +218,7 @@ impl<'a> LineageBuilder<'a> {
                         ContractTargetType::DbtModel,
                         &target,
                         *has_contract || node.contract_enforced,
-                        None,
+                        Some(&node.updated_at),
                     );
                 }
                 // Tests and ephemeral models have no table.

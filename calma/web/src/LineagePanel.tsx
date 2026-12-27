@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import { getLineageGraph, getLineageImpact } from "./api";
 import type {
@@ -40,7 +40,7 @@ export function LineagePanel(): React.JSX.Element {
   const [focusId, setFocusId] = useState<string | null>(null);
   const [direction, setDirection] = useState<LineageDirection>("both");
   const [search, setSearch] = useState("");
-  const [selected, setSelected] = useState<LineageNodeDto | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [impact, setImpact] = useState<ImpactAnalysisDto | null>(null);
   const [impactError, setImpactError] = useState<StructuredError | null>(null);
   const [reload, setReload] = useState(0);
@@ -65,12 +65,13 @@ export function LineagePanel(): React.JSX.Element {
     };
   }, [focusId, direction, reload]);
 
-  const selectedId = selected?.id ?? null;
-  const select = useCallback((node: LineageNodeDto) => {
-    setSelected(node);
+  // Read from the newest graph, so the details do not go stale.
+  const selected = graph?.nodes.find((node) => node.id === selectedId) ?? null;
+
+  function clearImpact(): void {
     setImpact(null);
     setImpactError(null);
-  }, []);
+  }
 
   async function analyse(nodeId: string): Promise<void> {
     setImpactError(null);
@@ -160,7 +161,14 @@ export function LineagePanel(): React.JSX.Element {
             </button>
           </>
         )}
-        <button type="button" className={buttonClass} onClick={() => setReload((n) => n + 1)}>
+        <button
+          type="button"
+          className={buttonClass}
+          onClick={() => {
+            clearImpact();
+            setReload((n) => n + 1);
+          }}
+        >
           Refresh
         </button>
       </div>
@@ -224,7 +232,10 @@ export function LineagePanel(): React.JSX.Element {
                   type="button"
                   aria-pressed={node.id === selectedId}
                   title={node.qualifiedName}
-                  onClick={() => select(node)}
+                  onClick={() => {
+                    setSelectedId(node.id);
+                    clearImpact();
+                  }}
                   className={`absolute flex flex-col justify-center rounded-md border border-l-4 border-slate-300 bg-white px-2 text-left hover:bg-indigo-50 ${kind.tone} ${ring} ${
                     node.materializedInWarehouse ? "" : "border-dashed"
                   } ${matches(node) ? "" : "opacity-25"}`}

@@ -517,6 +517,36 @@ async fn a_contract_status_is_dropped_when_the_dataset_changes() {
     }
 }
 
+/// A check from before the last build says nothing about the model of today.
+#[tokio::test]
+async fn a_contract_status_of_a_rebuilt_dbt_model_is_unchecked() {
+    let env = Env::new().await;
+    let model = env.model("stg_orders");
+    sqlx::query("UPDATE dbt_nodes SET contract_enforced = 1 WHERE name = 'stg_orders'")
+        .execute(&env.app.pool)
+        .await
+        .unwrap();
+    for (id, at, expected) in [
+        ("before", "2020-01-01T00:00:00.000Z", "unchecked"),
+        ("after", "2999-01-01T00:00:00.000Z", "passed"),
+    ] {
+        sqlx::query(
+            "INSERT INTO contract_check_runs
+                 (id, target_type, target_id, passed, violations_json, elapsed_ms, checked_by, checked_at)
+             VALUES (?, 'dbt_model', ?, 1, '[]', 1, ?, ?)",
+        )
+        .bind(id)
+        .bind(format!("{}:model.shop.stg_orders", env.project))
+        .bind(&env.admin.id)
+        .bind(at)
+        .execute(&env.app.pool)
+        .await
+        .unwrap();
+        let graph = env.get("graph").await;
+        assert_eq!(node(&graph, &model)["contractStatus"], expected, "{id}");
+    }
+}
+
 /// NFR-2. A debug build is too slow for the limit, so only a release build checks it:
 /// `cargo test --release -p calma-api --test spec02_lineage_tests nfr_02 -- --nocapture`
 #[tokio::test]
