@@ -11,8 +11,8 @@ runtime dependency on Node.js. Spec 02 adds dbt projects and data contracts
 (section 8d); only *running* dbt needs Python.
 
 This document is the operator/developer guide for Spec 01 (Milestones M1–M4),
-Spec 02 (Milestones M1–M2), and Spec 03. Spec 02 M3 (lineage, impact analysis and the
-dbt view in the SPA) is planned but **not implemented**.
+Spec 02 (Milestones M1–M3a), and Spec 03. The dbt view in the SPA (M3b) and column
+lineage (M3c) are planned but **not implemented**.
 
 ---
 
@@ -328,6 +328,11 @@ pipeline.
 > `full_snapshot` sync (or use future CDC) when source deletes must be
 > reflected in ClickHouse.
 
+After a successful run, Calma reads the table list of the target connector again if
+the target table or one of its columns is missing there. The new table can then be
+queried without testing the connector. This works only for tables in the database of
+the connector. A failed refresh is logged and does not fail the run.
+
 Auto-created ClickHouse target tables use:
 
 ```sql
@@ -613,6 +618,32 @@ again. After a key change, enter them again.
   port, so watch that process with your service manager.
 * Each worker process runs one sync and one dbt run at a time. Schedules with the
   same time wait in the queue.
+
+---
+
+## 8f. Lineage and impact analysis (Spec 02 M3a)
+
+The **Lineage** tab (`admin` and `editor`) shows how data moves from source tables
+through sync pipelines and dbt to datasets, metrics, charts, and dashboards. Select an
+object to see the schedules that run it and what a change of it affects. Calma
+calculates the map from its own metadata on each request.
+
+| Endpoint (`/api/v1`) | Purpose |
+|---|---|
+| `GET /lineage/graph` | All nodes and edges. With `focusNodeId`: only what is connected to it, by `direction` (`upstream`, `downstream`, `both`) and `maxDepth` (1 to 25, default 10). |
+| `GET /lineage/impact?nodeId=…` | What the node affects, nearest first (`direction=upstream`: what it depends on). `truncated` is `true` if `maxDepth` cut something off. |
+
+The graph shows the current draft (`HEAD`). The impact analysis also checks the version
+that viewers see: a published dashboard is `critical` although its draft no longer uses
+the table.
+
+### Known limits
+
+* Tables only: columns are not traced yet.
+* A dashed table is not in the table list of its connector. It may not exist yet, or
+  the connector has not been tested since it was created.
+* Tables that a dataset reads through a table function (for example
+  `cluster(...)`) are not on the map.
 
 ---
 

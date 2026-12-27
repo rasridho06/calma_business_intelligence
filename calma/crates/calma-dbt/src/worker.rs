@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use calma_connector::{decrypt_secret, ensure_host_allowed, EngineContext, EngineRegistry};
+use calma_connector::{decrypt_secret, ensure_host_allowed, refresh_catalog};
 use calma_core::{AppConfig, SecretCipher};
 use calma_store::{
     ConnectorRepo, DbtCommand, DbtManifestSnapshot, DbtRepo, DbtRunCompletion, DbtRunRecord,
-    DbtRunStatus, DbtSourceMode, DiscoveredColumn, DiscoveredTable,
+    DbtRunStatus, DbtSourceMode,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use tokio::sync::{oneshot, watch};
@@ -761,8 +761,14 @@ where
             && (status == DbtRunStatus::Success
                 || (status == DbtRunStatus::Failed && any_model_succeeded))
         {
-            self.refresh_connector_catalog(&connector, secret, &finished_at)
-                .await;
+            refresh_catalog(
+                self.store.as_ref(),
+                &connector,
+                secret,
+                self.config.host_allowlist.as_ref(),
+                &finished_at,
+            )
+            .await;
         }
 
         self.store
@@ -781,54 +787,6 @@ where
 
         Ok((status, secret_plain))
     }
-
-    async fn refresh_connector_catalog(
-        &self,
-        connector: &calma_store::ConnectorRecord,
-        secret: calma_core::SecretString,
-        discovered_at: &str,
-    ) {
-        let registry = EngineRegistry::with_default_engines();
-        let Ok(engine) = registry.engine_for(&connector.connector_type) else {
-            return;
-        };
-        let ctx = EngineContext::new(connector, secret, self.config.host_allowlist.as_ref());
-        match engine.discover(&ctx).await {
-            Ok(tables) => {
-                let existing = match self.store.list_discovered_tables(&connector.id).await {
-                    Ok(rows) => rows,
-                    Err(err) => {
-                        tracing::warn!(
-                            connector_id = %connector.id,
-                            error = %err,
-                            "failed to load existing discovered tables before dbt catalog refresh"
-                        );
-                        return;
-                    }
-                };
-                let mapped =
-                    merge_discovered_tables(&connector.id, &existing, tables, discovered_at);
-                if let Err(err) = self
-                    .store
-                    .replace_discovered_tables(&connector.id, &mapped)
-                    .await
-                {
-                    tracing::warn!(
-                        connector_id = %connector.id,
-                        error = %err,
-                        "failed to persist post-dbt discovered tables"
-                    );
-                }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    connector_id = %connector.id,
-                    error = ?err,
-                    "failed to refresh connector catalog after dbt run"
-                );
-            }
-        }
-    }
 }
 
 struct RemoveDirOnDrop(std::path::PathBuf);
@@ -841,51 +799,6 @@ impl Drop for RemoveDirOnDrop {
             }
         }
     }
-}
-
-/// Merges freshly discovered warehouse tables with existing `data_source_tables`
-/// rows, preserving stable table `id` and admin `is_queryable` ACLs (Critical #1).
-pub fn merge_discovered_tables(
-    connector_id: &str,
-    existing: &[DiscoveredTable],
-    incoming: Vec<calma_connector::DiscoveredTable>,
-    updated_at: &str,
-) -> Vec<DiscoveredTable> {
-    let existing_by_key: std::collections::HashMap<(&str, &str), &DiscoveredTable> = existing
-        .iter()
-        .map(|t| ((t.schema_name.as_str(), t.name.as_str()), t))
-        .collect();
-    incoming
-        .into_iter()
-        .map(|t| {
-            let prev = existing_by_key
-                .get(&(t.schema_name.as_str(), t.name.as_str()))
-                .copied();
-            DiscoveredTable {
-                id: prev
-                    .map(|p| p.id.clone())
-                    .unwrap_or_else(|| Uuid::new_v4().to_string()),
-                connector_id: connector_id.to_string(),
-                schema_name: t.schema_name,
-                name: t.name,
-                table_type: t.table_type,
-                row_count: t.row_count,
-                file_path: prev.and_then(|p| p.file_path.clone()),
-                columns: t
-                    .columns
-                    .into_iter()
-                    .map(|c| DiscoveredColumn {
-                        name: c.name,
-                        data_type: c.data_type,
-                        nullable: c.nullable,
-                        is_primary_key: c.is_primary_key,
-                    })
-                    .collect(),
-                is_queryable: prev.map(|p| p.is_queryable).unwrap_or(true),
-                updated_at: updated_at.to_string(),
-            }
-        })
-        .collect()
 }
 
 fn map_subprocess_outcome(

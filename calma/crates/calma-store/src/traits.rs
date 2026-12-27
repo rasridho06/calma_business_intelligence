@@ -553,6 +553,9 @@ pub trait ContractRepo {
         target_id: &str,
         limit: i64,
     ) -> Result<Vec<ContractCheckRunRecord>, ApiError>;
+
+    /// The newest check of every target.
+    async fn latest_contract_checks(&self) -> Result<Vec<ContractCheckRunRecord>, ApiError>;
 }
 
 /// Access to `alert_destinations` and `alert_deliveries` (`Spec 03 M2`).

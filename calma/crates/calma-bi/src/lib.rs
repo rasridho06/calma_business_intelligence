@@ -11,6 +11,7 @@ pub mod compiler;
 pub mod diff_blame;
 pub mod error;
 pub mod integrity;
+pub mod lineage;
 pub mod models;
 
 pub use canonical::{canonicalize_asset, sha256_hex, to_jcs_string};

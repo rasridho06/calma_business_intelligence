@@ -15,6 +15,7 @@
 
 pub mod allowlist;
 pub mod arrow_util;
+pub mod catalog;
 pub mod clickhouse;
 pub mod engine;
 pub mod error;
@@ -26,6 +27,7 @@ pub mod secret;
 pub mod sqlguard;
 
 pub use allowlist::{ensure_host_allowed, every_address_allowed};
+pub use catalog::{merge_discovered_tables, refresh_catalog};
 pub use clickhouse::ClickHouseEngine;
 pub use engine::{
     ConnectorEngine, DiscoveredColumn, DiscoveredTable, EngineContext, QueryOutcome, QueryParam,

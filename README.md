@@ -21,11 +21,12 @@ The work started in July 2026 as [Lentera BI Platform](Lentera-BI-Platform-READM
 | Sync | PostgreSQL to ClickHouse, full or incremental |
 | Scheduling | Cron schedules for syncs and dbt with retries; alerts to Slack and webhooks |
 | Dashboards | BI studio, publishing, undo/redo, commit history, diff, blame, rollback |
+| Lineage | Map from source tables to dashboards, with impact analysis (tables, not columns) |
 | dbt and data quality | dbt projects, managed runs, data contract checks (**API only, no UI yet**) |
 
 ## What is planned
 
-- Data lineage and impact analysis, with a dbt view in the web app
+- A dbt view in the web app, and lineage for columns
 - Notebooks and a machine learning model registry
 - Streaming change data capture
 - Branching and merging for team collaboration

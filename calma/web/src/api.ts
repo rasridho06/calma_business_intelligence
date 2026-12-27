@@ -1178,3 +1178,85 @@ export function testAlertDestination(
 export function listAlertDeliveries(): Promise<AlertDeliveryDto[]> {
   return request<AlertDeliveryDto[]>("/alert-deliveries", { method: "GET" });
 }
+
+export interface LineageNodeDto {
+  id: string;
+  kind:
+    | "source_table"
+    | "sync_pipeline"
+    | "warehouse_table"
+    | "dbt_source"
+    | "dbt_model"
+    | "dbt_test"
+    | "dataset"
+    | "metric"
+    | "chart"
+    | "dashboard";
+  name: string;
+  qualifiedName: string;
+  connectorId: string | null;
+  dbtProjectId: string | null;
+  /** `false` for a table or dbt model that the catalog does not contain. */
+  materializedInWarehouse: boolean;
+  isPublished: boolean;
+  contractStatus: "passed" | "violated" | "unchecked" | "none";
+  columnLineageStatus: "not_applicable";
+  schedules: { id: string; name: string; paused: boolean }[];
+}
+
+export interface LineageEdgeDto {
+  id: string;
+  sourceNodeId: string;
+  targetNodeId: string;
+  edgeKind: string;
+  confidence: string;
+}
+
+export interface LineageGraphDto {
+  nodes: LineageNodeDto[];
+  edges: LineageEdgeDto[];
+}
+
+export type LineageDirection = "upstream" | "downstream" | "both";
+
+export interface ImpactAnalysisDto {
+  originNodeId: string;
+  direction: "upstream" | "downstream";
+  summary: {
+    criticalPublishedDashboards: number;
+    highImpactAssets: number;
+    infoAssets: number;
+  };
+  impacted: {
+    nodeId: string;
+    kind: LineageNodeDto["kind"];
+    name: string;
+    distance: number;
+    severity: "critical" | "high" | "info";
+    pinnedCommitId: string | null;
+    reason: string;
+  }[];
+  /** `true` if more objects lie beyond the depth limit. */
+  truncated: boolean;
+}
+
+/** The deepest search that the server allows. */
+const LINEAGE_MAX_DEPTH = "25";
+
+/** `GET /api/v1/lineage/graph` → everything, or what is connected to one node. */
+export function getLineageGraph(
+  focusNodeId: string | null,
+  direction: LineageDirection,
+): Promise<LineageGraphDto> {
+  const query =
+    focusNodeId === null
+      ? ""
+      : `?${new URLSearchParams({ focusNodeId, direction, maxDepth: LINEAGE_MAX_DEPTH }).toString()}`;
+  return request<LineageGraphDto>(`/lineage/graph${query}`, { method: "GET" });
+}
+
+/** `GET /api/v1/lineage/impact` → what a change of this node affects. */
+export function getLineageImpact(nodeId: string): Promise<ImpactAnalysisDto> {
+  const query = new URLSearchParams({ nodeId, maxDepth: LINEAGE_MAX_DEPTH });
+  return request<ImpactAnalysisDto>(`/lineage/impact?${query.toString()}`, { method: "GET" });
+}

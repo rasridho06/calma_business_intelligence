@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use calma_connector::decrypt_secret;
 use calma_core::{ErrorCode, SecretCipher};
 use calma_store::{
-    ConnectorRecord, ConnectorRepo, CursorType, SchemaPolicy, SqliteStore, SyncMode, SyncPipeline,
-    SyncRepo, SyncRun, SyncRunStatus, User, UserRepo, UserRole,
+    ConnectorRecord, ConnectorRepo, CursorType, DiscoveredTable, SchemaPolicy, SqliteStore,
+    SyncMode, SyncPipeline, SyncRepo, SyncRun, SyncRunStatus, User, UserRepo, UserRole,
 };
 use calma_sync::{
     introspect_pg_table, map_pg_columns, staging_table_name, ClickHouseWriter, DriftReport,
@@ -1472,4 +1472,107 @@ async fn spec01b_ac_07_runs_record_their_definition_and_added_columns() {
             row("failed", 500, "[]"),
         ]
     );
+}
+
+/// Spec 02 AC-14: a sync makes its new table and new columns visible, keeps the
+/// settings of the other tables, and stays successful if the refresh fails.
+#[tokio::test]
+#[ignore = "requires Docker engine; executed by the CI container-tests job"]
+async fn spec02_ac_14_a_sync_refreshes_the_catalog() {
+    let env = setup_env().await;
+    let mut pg = env.pg_connect().await;
+    let exec = env.executor();
+    let catalog = || async {
+        env.store
+            .list_discovered_tables(&env.ch_connector.id)
+            .await
+            .unwrap()
+    };
+    sqlx::raw_sql(
+        "CREATE TABLE public.fresh (id INT PRIMARY KEY); INSERT INTO public.fresh VALUES (1);",
+    )
+    .execute(&mut pg)
+    .await
+    .expect("seed source");
+    env.ch_exec("CREATE TABLE analytics.hidden (id Int32) ENGINE = MergeTree ORDER BY id")
+        .await;
+    env.store
+        .replace_discovered_tables(
+            &env.ch_connector.id,
+            &[DiscoveredTable {
+                id: "hidden-id".to_string(),
+                connector_id: env.ch_connector.id.clone(),
+                schema_name: CH_DB.to_string(),
+                name: "hidden".to_string(),
+                table_type: "table".to_string(),
+                file_path: None,
+                is_queryable: false,
+                row_count: None,
+                columns: Vec::new(),
+                updated_at: now_millis(),
+            }],
+        )
+        .await
+        .unwrap();
+    let pipeline = env.make_pipeline(
+        "fresh",
+        "fresh",
+        CH_DB,
+        "fresh",
+        SyncMode::Incremental,
+        Some("id"),
+        Some(CursorType::Int64),
+        None,
+        SchemaPolicy::AutoAddNullable,
+        1_000,
+        0,
+    );
+    env.store.create_sync_pipeline(&pipeline).await.unwrap();
+
+    let run = env.enqueue_and_claim(&pipeline.id, "w").await;
+    exec.execute_run(&run).await.expect("first run");
+    let tables = catalog().await;
+    let hidden = tables.iter().find(|t| t.name == "hidden").unwrap();
+    assert_eq!(
+        (hidden.id.as_str(), hidden.is_queryable),
+        ("hidden-id", false)
+    );
+    let fresh = tables
+        .iter()
+        .find(|t| t.name == "fresh")
+        .expect("new table");
+    assert!(fresh.is_queryable);
+    let fresh_id = fresh.id.clone();
+
+    // Nothing new: the catalog is not read again.
+    let run = env.enqueue_and_claim(&pipeline.id, "w").await;
+    exec.execute_run(&run).await.expect("second run");
+    assert_eq!(catalog().await, tables);
+
+    sqlx::raw_sql("ALTER TABLE public.fresh ADD COLUMN note TEXT; INSERT INTO public.fresh VALUES (2, 'two');")
+        .execute(&mut pg)
+        .await
+        .expect("add note");
+    let run = env.enqueue_and_claim(&pipeline.id, "w").await;
+    exec.execute_run(&run).await.expect("third run");
+    let tables = catalog().await;
+    let fresh = tables.iter().find(|t| t.name == "fresh").unwrap();
+    assert_eq!(fresh.id, fresh_id);
+    assert!(fresh.columns.iter().any(|c| c.name == "note"));
+
+    // The catalog cannot be stored.
+    sqlx::raw_sql(
+        "DELETE FROM data_source_tables;
+         CREATE TRIGGER no_catalog BEFORE INSERT ON data_source_tables
+         BEGIN SELECT RAISE(ABORT, 'no catalog'); END;",
+    )
+    .execute(env.store.pool())
+    .await
+    .unwrap();
+    let run = env.enqueue_and_claim(&pipeline.id, "w").await;
+    exec.execute_run(&run).await.expect("fourth run");
+    let run = env.store.get_sync_run(&run.id).await.unwrap().unwrap();
+    assert_eq!(run.status, SyncRunStatus::Success);
+    assert!(catalog().await.is_empty());
+    env.store.close().await;
 }

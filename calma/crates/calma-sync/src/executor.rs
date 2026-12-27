@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use calma_connector::{decrypt_secret, sanitize_error_with_secret};
+use calma_connector::{decrypt_secret, refresh_catalog, sanitize_error_with_secret};
 use calma_core::{HostAllowlist, SecretCipher, SecretString};
 use calma_store::{
     ConnectorRecord, ConnectorRepo, SyncErrorClass, SyncMode, SyncPipeline, SyncRepo, SyncRun,
@@ -240,7 +240,8 @@ where
         let ch_secret = decrypt_secret(&self.cipher, &target_conn).map_err(map_engine_error)?;
         secrets.push(ch_secret.clone());
 
-        let writer = ClickHouseWriter::new(&target_conn, ch_secret, self.allowlist.as_ref())?;
+        let writer =
+            ClickHouseWriter::new(&target_conn, ch_secret.clone(), self.allowlist.as_ref())?;
         let mut pg_conn =
             open_pg_connection(&source_conn, pg_secret.expose(), self.allowlist.as_ref()).await?;
 
@@ -257,7 +258,57 @@ where
             .await;
 
         let _ = pg_conn.close().await;
+        // Before the run turns terminal, so "success" means the table is visible.
+        if let Ok(Some(outcome)) = &result {
+            if outcome.status == SyncRunStatus::Success {
+                self.refresh_stale_catalog(&pipeline, &target_conn, ch_secret, outcome)
+                    .await;
+            }
+        }
         result
+    }
+
+    /// Reads the target tables again if the catalog misses the table or one of its
+    /// columns (`Spec 02 FR-17`). Discovery sees only the database of the connector.
+    async fn refresh_stale_catalog(
+        &self,
+        pipeline: &SyncPipeline,
+        target: &ConnectorRecord,
+        secret: SecretString,
+        outcome: &RunOutcome,
+    ) {
+        let database = target.database_name.as_deref().unwrap_or_default().trim();
+        if !database.is_empty() && database != pipeline.target_database {
+            return;
+        }
+        let columns: Vec<ColumnSnapshot> = outcome
+            .target_schema_snapshot_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        let known = match self.store.list_discovered_tables(&target.id).await {
+            Ok(tables) => tables.iter().any(|table| {
+                table.schema_name == pipeline.target_database
+                    && table.name == pipeline.target_table
+                    && columns
+                        .iter()
+                        .all(|c| table.columns.iter().any(|known| known.name == c.name))
+            }),
+            Err(err) => {
+                tracing::warn!(connector_id = %target.id, error = %err, "failed to read the catalog");
+                return;
+            }
+        };
+        if !known {
+            refresh_catalog(
+                self.store.as_ref(),
+                target,
+                secret,
+                self.allowlist.as_ref(),
+                &now_rfc3339_millis(),
+            )
+            .await;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
