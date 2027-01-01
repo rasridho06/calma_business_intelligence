@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
 
-import { getLineageGraph, getLineageImpact } from "./api";
+import { getLineageGraph, getLineageImpact, runContractCheck } from "./api";
 import type {
+  ContractCheckRunDto,
   ImpactAnalysisDto,
   LineageDirection,
   LineageGraphDto,
   LineageNodeDto,
 } from "./api";
+import { ContractResultView } from "./DbtPanel";
 import { lineageColumns } from "./lineageLayout";
 import { buttonClass, fieldClass, labelClass } from "./SchedulesPanel";
 import { ErrorAlert, toStructuredError } from "./SyncPipelinesPanel";
@@ -43,6 +45,9 @@ export function LineagePanel(): React.JSX.Element {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [impact, setImpact] = useState<ImpactAnalysisDto | null>(null);
   const [impactError, setImpactError] = useState<StructuredError | null>(null);
+  const [contractRun, setContractRun] = useState<ContractCheckRunDto | null>(null);
+  const [contractError, setContractError] = useState<StructuredError | null>(null);
+  const [contractBusy, setContractBusy] = useState(false);
   const [reload, setReload] = useState(0);
 
   useEffect(() => {
@@ -71,6 +76,31 @@ export function LineagePanel(): React.JSX.Element {
   function clearImpact(): void {
     setImpact(null);
     setImpactError(null);
+    setContractRun(null);
+    setContractError(null);
+  }
+
+  async function checkContract(node: LineageNodeDto): Promise<void> {
+    const target =
+      node.kind === "dataset" && node.id.startsWith("dataset:")
+        ? { type: "dataset" as const, id: node.id.slice("dataset:".length) }
+        : node.kind === "dbt_model" && node.id.startsWith("dbt_model:")
+          ? { type: "dbt_model" as const, id: node.id.slice("dbt_model:".length) }
+          : null;
+    if (target === null) {
+      return;
+    }
+    setContractBusy(true);
+    setContractError(null);
+    try {
+      setContractRun(await runContractCheck(target.type, target.id));
+      setReload((n) => n + 1);
+    } catch (cause) {
+      setContractRun(null);
+      setContractError(toStructuredError(cause));
+    } finally {
+      setContractBusy(false);
+    }
   }
 
   async function analyse(nodeId: string): Promise<void> {
@@ -299,7 +329,24 @@ export function LineagePanel(): React.JSX.Element {
             >
               Run impact analysis
             </button>
+            {(selected.kind === "dbt_model" ||
+              (selected.kind === "dataset" && selected.contractStatus !== "none")) && (
+              <button
+                type="button"
+                disabled={contractBusy}
+                className={buttonClass}
+                onClick={() => void checkContract(selected)}
+              >
+                {contractBusy ? "Checking…" : "Check contract"}
+              </button>
+            )}
           </div>
+          {contractError !== null && <ErrorAlert error={contractError} />}
+          {contractRun !== null && (
+            <div className="rounded-md border border-slate-200 bg-slate-50 p-3">
+              <ContractResultView run={contractRun} />
+            </div>
+          )}
           {impactError !== null && <ErrorAlert error={impactError} />}
           {shownImpact !== null && <ImpactResult impact={shownImpact} />}
         </section>
