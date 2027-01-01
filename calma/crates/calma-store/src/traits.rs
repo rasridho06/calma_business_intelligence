@@ -624,8 +624,6 @@ pub trait QueryConsoleRepo {
     /// Lists all saved queries visible to writers (`OD-5`).
     async fn list_saved_queries(&self) -> Result<Vec<SavedQuery>, ApiError>;
 
-    async fn get_saved_query(&self, id: &str) -> Result<Option<SavedQuery>, ApiError>;
-
     /// Creates a saved query and writes an audit event without the SQL text (`FR-19`).
     async fn create_saved_query(&self, query: &SavedQuery) -> Result<(), ApiError>;
 

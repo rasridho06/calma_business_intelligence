@@ -37,14 +37,46 @@ function errorText(cause: unknown): string {
   return cause instanceof Error ? cause.message : "Request failed.";
 }
 
+function ReplaceDraftAlert({
+  message,
+  onReplace,
+  onKeep,
+}: {
+  message: string;
+  onReplace: () => void;
+  onKeep: () => void;
+}): React.JSX.Element {
+  return (
+    <div role="alert" className="rounded border border-amber-200 bg-amber-50 p-2 text-amber-900">
+      <p>{message}</p>
+      <div className="mt-2 flex gap-2">
+        <button
+          type="button"
+          onClick={onReplace}
+          className="rounded bg-indigo-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-indigo-700"
+        >
+          Replace draft
+        </button>
+        <button type="button" onClick={onKeep} className={btn}>
+          Keep draft
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export function HistoryDrawer({
   connectors,
+  userId,
+  isAdmin,
   hasUnsavedDraft,
   onLoad,
   onClose,
 }: {
   connectors: ConnectorDto[];
-  hasUnsavedDraft: (sql: string) => boolean;
+  userId: string;
+  isAdmin: boolean;
+  hasUnsavedDraft: (sql: string, connectorId: string | null) => boolean;
   onLoad: (sql: string, connectorId: string | null) => void;
   onClose: () => void;
 }): React.JSX.Element {
@@ -55,11 +87,18 @@ export function HistoryDrawer({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState<QueryHistoryEntryDto | null>(null);
+  const reqSeq = useRef(0);
+  const closeBtnRef = useRef<HTMLButtonElement>(null);
 
   const fetchPage = useCallback(
     async (cursor?: string) => {
+      const seq = ++reqSeq.current;
       setLoading(true);
       setError(null);
+      if (!cursor) {
+        setItems([]);
+        setNextCursor(null);
+      }
       try {
         const page = await listQueryHistory({
           ...(connectorFilter ? { connectorId: connectorFilter } : {}),
@@ -67,12 +106,20 @@ export function HistoryDrawer({
           ...(cursor ? { cursor } : {}),
           limit: 50,
         });
+        if (seq !== reqSeq.current) {
+          return;
+        }
         setItems((prev) => (cursor ? [...prev, ...page.items] : page.items));
         setNextCursor(page.nextCursor);
       } catch (cause) {
+        if (seq !== reqSeq.current) {
+          return;
+        }
         setError(errorText(cause));
       } finally {
-        setLoading(false);
+        if (seq === reqSeq.current) {
+          setLoading(false);
+        }
       }
     },
     [connectorFilter, statusFilter],
@@ -80,10 +127,13 @@ export function HistoryDrawer({
 
   useEffect(() => {
     void fetchPage();
+    return () => {
+      reqSeq.current += 1;
+    };
   }, [fetchPage]);
 
   function pick(entry: QueryHistoryEntryDto): void {
-    if (hasUnsavedDraft(entry.sql)) {
+    if (hasUnsavedDraft(entry.sql, entry.connectorId)) {
       setPending(entry);
       return;
     }
@@ -93,11 +143,18 @@ export function HistoryDrawer({
   return (
     <aside
       aria-label="Query history"
+      tabIndex={-1}
+      onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          e.stopPropagation();
+          onClose();
+        }
+      }}
       className="flex flex-col gap-3 rounded-md border border-slate-200 bg-slate-50 p-3 text-xs"
     >
       <div className="flex items-center justify-between gap-2">
         <h3 className="text-sm font-semibold text-slate-900">History</h3>
-        <button type="button" onClick={onClose} className={btn}>
+        <button ref={closeBtnRef} type="button" onClick={onClose} className={btn}>
           Close
         </button>
       </div>
@@ -128,30 +185,23 @@ export function HistoryDrawer({
           <option value="rejected">rejected</option>
           <option value="abandoned">abandoned</option>
         </select>
-        <button type="button" onClick={() => void fetchPage()} className={btn}>
+        <button type="button" onClick={() => void fetchPage()} disabled={loading} className={btn}>
           Refresh
         </button>
       </div>
 
       {pending !== null && (
-        <div role="alert" className="rounded border border-amber-200 bg-amber-50 p-2 text-amber-900">
-          <p>Replace your current draft with this query? It will not run automatically.</p>
-          <div className="mt-2 flex gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                onLoad(pending.sql, pending.connectorId);
-                setPending(null);
-              }}
-              className="rounded bg-indigo-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-indigo-700"
-            >
-              Replace draft
-            </button>
-            <button type="button" onClick={() => setPending(null)} className={btn}>
-              Keep draft
-            </button>
-          </div>
-        </div>
+        <ReplaceDraftAlert
+          message="Replace your current draft with this query? It will not run automatically."
+          onReplace={() => {
+            onLoad(pending.sql, pending.connectorId);
+            setPending(null);
+          }}
+          onKeep={() => {
+            setPending(null);
+            closeBtnRef.current?.focus();
+          }}
+        />
       )}
 
       {error !== null && (
@@ -177,7 +227,11 @@ export function HistoryDrawer({
                   {entry.status}
                 </span>
                 <span className="text-slate-500">
-                  {connectorName(connectors, entry.connectorId)} · {entry.elapsedMs} ms
+                  {connectorName(connectors, entry.connectorId)}
+                  {isAdmin || entry.userId !== userId
+                    ? ` · ${entry.userId === userId ? "you" : entry.userId}`
+                    : ""}
+                  {` · ${entry.elapsedMs} ms`}
                   {entry.rowCount !== null ? ` · ${entry.rowCount.toLocaleString("en-US")} row(s)` : ""}
                   {entry.truncated ? " (truncated)" : ""}
                 </span>
@@ -216,7 +270,7 @@ export function SavedQueriesDrawer({
   userId: string;
   isAdmin: boolean;
   refreshKey: number;
-  hasUnsavedDraft: (sql: string) => boolean;
+  hasUnsavedDraft: (sql: string, connectorId: string | null) => boolean;
   onOpen: (saved: SavedQueryDto) => void;
   onDeleted: (id: string) => void;
   onClose: () => void;
@@ -226,71 +280,92 @@ export function SavedQueriesDrawer({
   const [error, setError] = useState<string | null>(null);
   const [pendingOpen, setPendingOpen] = useState<SavedQueryDto | null>(null);
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const reqSeq = useRef(0);
+  const closeBtnRef = useRef<HTMLButtonElement>(null);
 
   const load = useCallback(async () => {
+    const seq = ++reqSeq.current;
     setLoading(true);
     setError(null);
     try {
-      setItems(await listSavedQueries());
+      const next = await listSavedQueries();
+      if (seq === reqSeq.current) {
+        setItems(next);
+      }
     } catch (cause) {
-      setError(errorText(cause));
+      if (seq === reqSeq.current) {
+        setError(errorText(cause));
+      }
     } finally {
-      setLoading(false);
+      if (seq === reqSeq.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     void load();
+    return () => {
+      reqSeq.current += 1;
+    };
   }, [load, refreshKey]);
 
   async function remove(id: string): Promise<void> {
+    if (deletingId !== null) {
+      return;
+    }
+    setDeletingId(id);
     setError(null);
     try {
       await deleteSavedQuery(id);
       setItems((prev) => prev.filter((item) => item.id !== id));
       setPendingDelete(null);
       onDeleted(id);
+      closeBtnRef.current?.focus();
     } catch (cause) {
       setError(errorText(cause));
+    } finally {
+      setDeletingId(null);
     }
   }
 
   return (
     <aside
       aria-label="Saved queries"
+      tabIndex={-1}
+      onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          e.stopPropagation();
+          onClose();
+        }
+      }}
       className="flex flex-col gap-3 rounded-md border border-slate-200 bg-slate-50 p-3 text-xs"
     >
       <div className="flex items-center justify-between gap-2">
         <h3 className="text-sm font-semibold text-slate-900">Saved queries</h3>
         <div className="flex gap-2">
-          <button type="button" onClick={() => void load()} className={btn}>
+          <button type="button" onClick={() => void load()} disabled={loading} className={btn}>
             Refresh
           </button>
-          <button type="button" onClick={onClose} className={btn}>
+          <button ref={closeBtnRef} type="button" onClick={onClose} className={btn}>
             Close
           </button>
         </div>
       </div>
 
       {pendingOpen !== null && (
-        <div role="alert" className="rounded border border-amber-200 bg-amber-50 p-2 text-amber-900">
-          <p>Replace your current draft with “{pendingOpen.name}”? It will not run automatically.</p>
-          <div className="mt-2 flex gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                onOpen(pendingOpen);
-                setPendingOpen(null);
-              }}
-              className="rounded bg-indigo-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-indigo-700"
-            >
-              Replace draft
-            </button>
-            <button type="button" onClick={() => setPendingOpen(null)} className={btn}>
-              Keep draft
-            </button>
-          </div>
-        </div>
+        <ReplaceDraftAlert
+          message={`Replace your current draft with “${pendingOpen.name}”? It will not run automatically.`}
+          onReplace={() => {
+            onOpen(pendingOpen);
+            setPendingOpen(null);
+          }}
+          onKeep={() => {
+            setPendingOpen(null);
+            closeBtnRef.current?.focus();
+          }}
+        />
       )}
 
       {error !== null && (
@@ -321,7 +396,9 @@ export function SavedQueriesDrawer({
                 <div className="flex shrink-0 gap-1">
                   <button
                     type="button"
-                    onClick={() => (hasUnsavedDraft(item.sql) ? setPendingOpen(item) : onOpen(item))}
+                    onClick={() =>
+                      hasUnsavedDraft(item.sql, item.connectorId) ? setPendingOpen(item) : onOpen(item)
+                    }
                     className={btn}
                   >
                     Open
@@ -339,12 +416,18 @@ export function SavedQueriesDrawer({
                     <>
                       <button
                         type="button"
+                        disabled={deletingId === item.id}
                         onClick={() => void remove(item.id)}
-                        className="rounded-md bg-red-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-red-700"
+                        className="rounded-md bg-red-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-60"
                       >
-                        Confirm delete
+                        {deletingId === item.id ? "Deleting…" : "Confirm delete"}
                       </button>
-                      <button type="button" onClick={() => setPendingDelete(null)} className={btn}>
+                      <button
+                        type="button"
+                        disabled={deletingId === item.id}
+                        onClick={() => setPendingDelete(null)}
+                        className={btn}
+                      >
                         Cancel
                       </button>
                     </>
@@ -362,7 +445,6 @@ export function SavedQueriesDrawer({
 }
 
 export function SaveQueryDialog({
-  open,
   sql,
   connectorId,
   connectors,
@@ -371,7 +453,6 @@ export function SaveQueryDialog({
   onSaved,
   onClose,
 }: {
-  open: boolean;
   sql: string;
   connectorId: string | null;
   connectors: ConnectorDto[];
@@ -381,29 +462,21 @@ export function SaveQueryDialog({
   onClose: () => void;
 }): React.JSX.Element {
   const ref = useRef<HTMLDialogElement>(null);
-  const [name, setName] = useState("");
-  const [description, setDescription] = useState("");
-  const [targetConnector, setTargetConnector] = useState<string>("");
+  const [name, setName] = useState(() => existing?.name ?? "");
+  const [description, setDescription] = useState(() => existing?.description ?? "");
+  const [targetConnector, setTargetConnector] = useState<string>(() => {
+    const initial = existing !== null ? existing.connectorId : connectorId;
+    return initial !== null && connectors.some((c) => c.id === initial) ? initial : "";
+  });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     const dialog = ref.current;
-    if (dialog === null) {
-      return;
+    if (dialog !== null && !dialog.open) {
+      dialog.showModal();
     }
-    if (open) {
-      setName(existing?.name ?? "");
-      setDescription(existing?.description ?? "");
-      setTargetConnector(existing !== null ? (existing.connectorId ?? "") : (connectorId ?? ""));
-      setError(null);
-      if (!dialog.open) {
-        dialog.showModal();
-      }
-    } else if (dialog.open) {
-      dialog.close();
-    }
-  }, [open, existing, connectorId]);
+  }, []);
 
   async function submit(mode: "create" | "update"): Promise<void> {
     if (name.trim() === "") {
@@ -446,7 +519,9 @@ export function SaveQueryDialog({
       aria-label="Save query"
       onCancel={(e) => {
         e.preventDefault();
-        onClose();
+        if (!saving) {
+          onClose();
+        }
       }}
       className="m-auto w-[32rem] max-w-full rounded-lg p-5 shadow-xl backdrop:bg-slate-900/40"
     >

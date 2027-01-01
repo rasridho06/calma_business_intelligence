@@ -18,7 +18,10 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use futures_util::TryStreamExt;
 use serde_json::Value;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgRow, PgSslMode, PgValueFormat};
-use sqlx::{AssertSqlSafe, Column, Connection, Executor, Row, SqlSafeStr, TypeInfo, ValueRef};
+use sqlx::{
+    AssertSqlSafe, Column, ConnectOptions, Connection, Executor, Row, SqlSafeStr, TypeInfo,
+    ValueRef,
+};
 use uuid::Uuid;
 
 use crate::allowlist::ensure_host_allowed;
@@ -139,7 +142,9 @@ pub fn build_connect_options(
         .username(username)
         .database(database)
         .ssl_mode(ssl_mode)
-        .application_name("calma");
+        .application_name("calma")
+        // Spec 04 NFR-6: never emit raw user SQL in sqlx query/slow-query logs.
+        .disable_statement_logging();
 
     if !secret.is_empty() {
         options = options.password(secret);

@@ -111,7 +111,8 @@ pub struct QueryHistoryParams {
     pub connector_id: Option<String>,
     pub status: Option<String>,
     pub cursor: Option<String>,
-    pub limit: Option<i64>,
+    /// Parsed manually so empty (`?limit=`) or invalid values return the JSON error envelope.
+    pub limit: Option<String>,
 }
 
 /// DTO for one saved query (`Spec 04 API Contracts`).
@@ -206,7 +207,16 @@ fn error_code_str(code: ErrorCode) -> String {
 }
 
 fn spawn_record_history(store: SqliteStore, entry: QueryHistoryEntry) {
-    tokio::spawn(async move {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        // NFR-6: never log SQL text.
+        tracing::warn!(
+            user_id = %entry.user_id,
+            status = %entry.status,
+            "skipped query history write because no runtime is active"
+        );
+        return;
+    };
+    handle.spawn(async move {
         if let Err(err) = store.record_query_history(&entry).await {
             // NFR-6: never log SQL text.
             tracing::warn!(
@@ -429,17 +439,18 @@ fn non_empty(value: Option<String>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// `GET /api/v1/query/history?connectorId=&status=&cursor=&limit=50`
-///
-/// Editors see only their own entries; admins see all (`OD-3`, `FR-16`).
-pub async fn list_query_history(
-    State(state): State<AppState>,
-    auth: AuthUser,
-    Query(params): Query<QueryHistoryParams>,
-) -> ApiResult<Json<QueryHistoryPageDto>> {
-    require_role(auth.user.role, &[UserRole::Admin, UserRole::Editor])?;
-
-    let limit = params.limit.unwrap_or(DEFAULT_HISTORY_LIMIT);
+fn parse_history_filter(
+    auth: &AuthUser,
+    params: QueryHistoryParams,
+) -> ApiResult<QueryHistoryFilter> {
+    let limit = match non_empty(params.limit) {
+        None => DEFAULT_HISTORY_LIMIT,
+        Some(raw) => raw.parse::<i64>().map_err(|_| {
+            validation(format!(
+                "limit must be an integer between 1 and {MAX_HISTORY_LIMIT}"
+            ))
+        })?,
+    };
     if !(1..=MAX_HISTORY_LIMIT).contains(&limit) {
         return Err(validation(format!(
             "limit must be between 1 and {MAX_HISTORY_LIMIT}"
@@ -465,18 +476,29 @@ pub async fn list_query_history(
         },
     };
 
-    let filter = QueryHistoryFilter {
+    Ok(QueryHistoryFilter {
         user_id: if auth.user.role == UserRole::Admin {
             None
         } else {
-            Some(auth.user.id)
+            Some(auth.user.id.clone())
         },
         connector_id: non_empty(params.connector_id),
         status,
         cursor,
         limit,
-    };
+    })
+}
 
+/// `GET /api/v1/query/history?connectorId=&status=&cursor=&limit=50`
+///
+/// Editors see only their own entries; admins see all (`OD-3`, `FR-16`).
+pub async fn list_query_history(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(params): Query<QueryHistoryParams>,
+) -> ApiResult<Json<QueryHistoryPageDto>> {
+    require_role(auth.user.role, &[UserRole::Admin, UserRole::Editor])?;
+    let filter = parse_history_filter(&auth, params)?;
     let (items, next_cursor) = state
         .store()
         .list_query_history(&filter)
@@ -507,9 +529,7 @@ fn validate_saved_query(
             "description must have at most {MAX_SAVED_DESC_CHARS} characters"
         )));
     }
-    let sql_trimmed = sql.trim();
-    let sql_len = sql_trimmed.chars().count();
-    if !(1..=MAX_SAVED_SQL_CHARS).contains(&sql_len) {
+    if sql.trim().is_empty() || sql.chars().count() > MAX_SAVED_SQL_CHARS {
         return Err(validation(format!(
             "sql must have 1 to {MAX_SAVED_SQL_CHARS} characters"
         )));
@@ -694,5 +714,21 @@ mod tests {
         assert_eq!(rows[0].status, "abandoned");
         assert_eq!(rows[0].sql, "SELECT 'client_left'");
         assert!(rows[0].row_count.is_none());
+    }
+
+    #[test]
+    fn dropping_history_guard_outside_runtime_does_not_panic() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = rt
+            .block_on(SqliteStore::connect(&dir.path().join("calma.db")))
+            .expect("store");
+        // Drop guard on a plain thread with no active Tokio runtime.
+        let _guard = HistoryGuard::new(
+            store,
+            "u1".to_string(),
+            "c1".to_string(),
+            "SELECT 'shutdown'".to_string(),
+        );
     }
 }

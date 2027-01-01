@@ -13,6 +13,28 @@ use crate::traits::QueryConsoleRepo;
 /// Maximum history entries kept per user (`OD-2`).
 pub const MAX_HISTORY_PER_USER: i64 = 1_000;
 
+async fn prune_user_overflow(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    user_id: &str,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        "DELETE FROM query_history
+         WHERE user_id = ?1
+           AND id NOT IN (
+               SELECT id FROM query_history
+               WHERE user_id = ?1
+               ORDER BY started_at DESC, id DESC
+               LIMIT ?2
+           )",
+    )
+    .bind(user_id)
+    .bind(MAX_HISTORY_PER_USER)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    Ok(())
+}
+
 fn saved_query_db_error(err: sqlx::Error) -> ApiError {
     match &err {
         sqlx::Error::Database(db) if db.is_unique_violation() => ApiError::new(
@@ -52,7 +74,17 @@ impl QueryConsoleRepo for SqliteStore {
         sqlx::query(
             "INSERT INTO query_history
                  (id, user_id, connector_id, sql, status, error_code, elapsed_ms, row_count, truncated, started_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             VALUES (
+                 ?1,
+                 ?2,
+                 CASE
+                     WHEN ?3 IS NOT NULL AND EXISTS(
+                         SELECT 1 FROM connectors WHERE id = ?3 AND deleted_at IS NULL
+                     ) THEN ?3
+                     ELSE NULL
+                 END,
+                 ?4, ?5, ?6, ?7, ?8, ?9, ?10
+             )",
         )
         .bind(&entry.id)
         .bind(&entry.user_id)
@@ -77,21 +109,7 @@ impl QueryConsoleRepo for SqliteStore {
         .await
         .map_err(db_error)?;
 
-        sqlx::query(
-            "DELETE FROM query_history
-             WHERE user_id = ?1
-               AND id NOT IN (
-                   SELECT id FROM query_history
-                   WHERE user_id = ?1
-                   ORDER BY started_at DESC, id DESC
-                   LIMIT ?2
-               )",
-        )
-        .bind(&entry.user_id)
-        .bind(MAX_HISTORY_PER_USER)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
+        prune_user_overflow(&mut tx, &entry.user_id).await?;
 
         tx.commit().await.map_err(db_error)?;
         Ok(())
@@ -105,7 +123,7 @@ impl QueryConsoleRepo for SqliteStore {
             "SELECT id, user_id, connector_id, sql, status, error_code,
                     elapsed_ms, row_count, truncated, started_at
              FROM query_history
-             WHERE 1 = 1",
+             WHERE started_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-90 days')",
         );
         if let Some(user_id) = &filter.user_id {
             qb.push(" AND user_id = ").push_bind(user_id.clone());
@@ -147,39 +165,40 @@ impl QueryConsoleRepo for SqliteStore {
     }
 
     async fn prune_query_history(&self, now: &str) -> Result<(), ApiError> {
-        let mut tx = self.begin_write().await?;
-        sqlx::query(
-            "DELETE FROM query_history
-             WHERE started_at < strftime('%Y-%m-%dT%H:%M:%fZ', ?1, '-90 days')",
+        let has_old: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM query_history
+                 WHERE started_at < strftime('%Y-%m-%dT%H:%M:%fZ', ?1, '-90 days')
+             )",
         )
         .bind(now)
-        .execute(&mut *tx)
+        .fetch_one(self.pool())
         .await
         .map_err(db_error)?;
-
         let users: Vec<String> = sqlx::query_scalar(
             "SELECT user_id FROM query_history GROUP BY user_id HAVING COUNT(*) > ?1",
         )
         .bind(MAX_HISTORY_PER_USER)
-        .fetch_all(&mut *tx)
+        .fetch_all(self.pool())
         .await
         .map_err(db_error)?;
-        for user_id in users {
+        if !has_old && users.is_empty() {
+            return Ok(());
+        }
+
+        let mut tx = self.begin_write().await?;
+        if has_old {
             sqlx::query(
                 "DELETE FROM query_history
-                 WHERE user_id = ?1
-                   AND id NOT IN (
-                       SELECT id FROM query_history
-                       WHERE user_id = ?1
-                       ORDER BY started_at DESC, id DESC
-                       LIMIT ?2
-                   )",
+                 WHERE started_at < strftime('%Y-%m-%dT%H:%M:%fZ', ?1, '-90 days')",
             )
-            .bind(&user_id)
-            .bind(MAX_HISTORY_PER_USER)
+            .bind(now)
             .execute(&mut *tx)
             .await
             .map_err(db_error)?;
+        }
+        for user_id in users {
+            prune_user_overflow(&mut tx, &user_id).await?;
         }
         tx.commit().await.map_err(db_error)?;
         Ok(())
@@ -192,18 +211,6 @@ impl QueryConsoleRepo for SqliteStore {
              ORDER BY updated_at DESC, name ASC",
         )
         .fetch_all(self.pool())
-        .await
-        .map_err(db_error)
-    }
-
-    async fn get_saved_query(&self, id: &str) -> Result<Option<SavedQuery>, ApiError> {
-        sqlx::query_as(
-            "SELECT id, name, description, connector_id, sql, owner_id, version, created_at, updated_at
-             FROM saved_queries
-             WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(self.pool())
         .await
         .map_err(db_error)
     }

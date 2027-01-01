@@ -116,7 +116,7 @@ async fn ac_10_history_records_success_rejected_and_failed_without_rows() {
 
     // 3. Engine failure
     let fail_sql = format!("SELECT does_not_exist FROM {table}");
-    let _ = app
+    let fail_resp = app
         .call(
             "POST",
             "/api/v1/query/execute",
@@ -124,6 +124,22 @@ async fn ac_10_history_records_success_rejected_and_failed_without_rows() {
             json!({ "connectorId": conn_id, "sql": fail_sql }),
         )
         .await;
+    assert!(
+        fail_resp.status.is_client_error() || fail_resp.status.is_server_error(),
+        "expected failure status, got {}",
+        fail_resp.status
+    );
+
+    // 4. Nonexistent connector -> 404, no history entry recorded (`FR-13`).
+    let _ = app
+        .call(
+            "POST",
+            "/api/v1/query/execute",
+            &admin.cookie,
+            json!({ "connectorId": "missing-conn", "sql": "SELECT 1" }),
+        )
+        .await
+        .expect(StatusCode::NOT_FOUND);
 
     let page = wait_for_history(&app, &admin, 3).await;
     let items = page["items"].as_array().expect("items");
@@ -146,6 +162,14 @@ async fn ac_10_history_records_success_rejected_and_failed_without_rows() {
     let rej_entry = items.iter().find(|i| i["status"] == "rejected").unwrap();
     assert_eq!(rej_entry["errorCode"], "QUERY_NOT_READ_ONLY");
     assert!(rej_entry["rowCount"].is_null());
+
+    let fail_entry = items.iter().find(|i| i["status"] == "failed").unwrap();
+    assert!(
+        fail_entry["errorCode"]
+            .as_str()
+            .is_some_and(|c| !c.is_empty()),
+        "failed entry must record errorCode: {fail_entry}"
+    );
 
     // Filtering by status and connectorId works.
     let only_rej = app
@@ -212,7 +236,7 @@ async fn ac_11_history_visibility_viewer_403_pagination_and_retention() {
     let admin_page = wait_for_history(&app, &admin, 3).await;
     assert_eq!(admin_page["items"].as_array().unwrap().len(), 3);
 
-    // Cursor pagination with limit=1 walks all 3 entries without overlap.
+    // Cursor pagination with limit=1 walks all 3 entries without overlap and ends with null.
     let p1 = app
         .call("GET", "/api/v1/query/history?limit=1", &admin.cookie, NULL)
         .await
@@ -230,10 +254,109 @@ async fn ac_11_history_visibility_viewer_403_pagination_and_retention() {
         )
         .await
         .expect(StatusCode::OK);
-    assert_ne!(p1["items"][0]["id"], p2["items"][0]["id"]);
+    let c2 = p2["nextCursor"].as_str().expect("cursor 2");
+    let p3 = app
+        .call(
+            "GET",
+            &format!(
+                "/api/v1/query/history?limit=1&cursor={}",
+                c2.replace('|', "%7C")
+            ),
+            &admin.cookie,
+            NULL,
+        )
+        .await
+        .expect(StatusCode::OK);
+    assert!(p3["nextCursor"].is_null(), "last page must end cursor");
+    let seen_ids = [
+        p1["items"][0]["id"].as_str().unwrap(),
+        p2["items"][0]["id"].as_str().unwrap(),
+        p3["items"][0]["id"].as_str().unwrap(),
+    ];
+    assert_ne!(seen_ids[0], seen_ids[1]);
+    assert_ne!(seen_ids[1], seen_ids[2]);
+    assert_ne!(seen_ids[0], seen_ids[2]);
 
-    // Retention (`OD-2`): old entry (>90d) removed and per-user capped at 1,000.
+    // Empty `?limit=` uses default; invalid params return JSON 400 VALIDATION_ERROR (`S6`).
+    let _ = app
+        .call("GET", "/api/v1/query/history?limit=", &admin.cookie, NULL)
+        .await
+        .expect(StatusCode::OK);
+    for bad_query in [
+        "limit=abc",
+        "limit=0",
+        "limit=201",
+        "status=unknown",
+        "cursor=not-a-cursor",
+    ] {
+        let err = app
+            .call(
+                "GET",
+                &format!("/api/v1/query/history?{bad_query}"),
+                &admin.cookie,
+                NULL,
+            )
+            .await
+            .expect(StatusCode::BAD_REQUEST);
+        assert_eq!(
+            err["error"]["code"], "VALIDATION_ERROR",
+            "{bad_query}: {err}"
+        );
+    }
+
+    // Editor A supplying Editor B's cursor still sees only A's own rows (`OD-3`).
+    let b_cursor = format!(
+        "{}|{}",
+        b_page["items"][0]["startedAt"].as_str().unwrap(),
+        b_page["items"][0]["id"].as_str().unwrap()
+    );
+    let a_with_b_cursor = app
+        .call(
+            "GET",
+            &format!(
+                "/api/v1/query/history?cursor={}",
+                b_cursor.replace('|', "%7C")
+            ),
+            &editor_a.cookie,
+            NULL,
+        )
+        .await
+        .expect(StatusCode::OK);
+    assert!(a_with_b_cursor["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|i| i["userId"] == editor_a.id));
+
+    // Retention (`OD-2`, `S1`): list_query_history hides >90-day rows even without calling prune.
     let store = open_store(&app).await;
+    sqlx::query(
+        "INSERT INTO query_history
+             (id, user_id, connector_id, sql, status, error_code, elapsed_ms, row_count, truncated, started_at)
+         VALUES ('direct-old-91d', ?1, ?2, 'SELECT 99', 'success', NULL, 1, 1, 0, '2020-01-01T00:00:00.000Z')",
+    )
+    .bind(&editor_a.id)
+    .bind(&conn_id)
+    .execute(store.pool())
+    .await
+    .expect("seed old");
+    let filtered_old = app
+        .call(
+            "GET",
+            "/api/v1/query/history?limit=50",
+            &editor_a.cookie,
+            NULL,
+        )
+        .await
+        .expect(StatusCode::OK);
+    assert!(
+        !filtered_old["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == "direct-old-91d"),
+        "list_query_history must hide >90-day entries even before prune runs"
+    );
     let old_entry = QueryHistoryEntry {
         id: "old-91d".to_string(),
         user_id: editor_a.id.clone(),
@@ -410,6 +533,95 @@ async fn ac_12_saved_queries_ownership_versioning_audit_and_connector_delete() {
         .await
         .expect(StatusCode::CONFLICT);
 
+    // Validation boundaries (`API Contracts`, `C5`): whitespace-padded >100k SQL, 121-char name,
+    // >2,000-char description, version < 1, missing/deleted targets.
+    let padded_over_limit = format!("{}SELECT 1", " ".repeat(100_000));
+    for (method, path, payload) in [
+        (
+            "POST",
+            "/api/v1/saved-queries".to_string(),
+            json!({ "name": "Too long sql", "description": "", "connectorId": conn_id, "sql": padded_over_limit }),
+        ),
+        (
+            "POST",
+            "/api/v1/saved-queries".to_string(),
+            json!({ "name": "x".repeat(121), "description": "", "connectorId": conn_id, "sql": "SELECT 1" }),
+        ),
+        (
+            "POST",
+            "/api/v1/saved-queries".to_string(),
+            json!({ "name": "Too long desc", "description": "d".repeat(2_001), "connectorId": conn_id, "sql": "SELECT 1" }),
+        ),
+        (
+            "PUT",
+            format!("/api/v1/saved-queries/{qid}"),
+            json!({ "name": "Bad version", "description": "", "connectorId": conn_id, "sql": "SELECT 1", "version": 0 }),
+        ),
+    ] {
+        let _ = app
+            .call(method, &path, &editor_a.cookie, payload)
+            .await
+            .expect(StatusCode::BAD_REQUEST);
+    }
+    let _ = app
+        .call(
+            "PUT",
+            "/api/v1/saved-queries/does-not-exist",
+            &editor_a.cookie,
+            json!({ "name": "Missing", "description": "", "connectorId": conn_id, "sql": "SELECT 1", "version": 1 }),
+        )
+        .await
+        .expect(StatusCode::NOT_FOUND);
+    let _ = app
+        .call(
+            "DELETE",
+            "/api/v1/saved-queries/does-not-exist",
+            &editor_a.cookie,
+            NULL,
+        )
+        .await
+        .expect(StatusCode::NOT_FOUND);
+
+    // Editor B runs Editor A's saved query through `/query/execute` under B's own role (`NFR-1`, `AC-12`).
+    let conns = app
+        .call("GET", "/api/v1/connectors", &admin.cookie, NULL)
+        .await
+        .expect(StatusCode::OK);
+    let conn_obj = conns
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == conn_id)
+        .unwrap();
+    let table_id = conn_obj["tables"][0]["id"].as_str().unwrap();
+    let _ = app
+        .call(
+            "PATCH",
+            &format!("/api/v1/connectors/{conn_id}/tables/{table_id}"),
+            &admin.cookie,
+            json!({ "isQueryable": false }),
+        )
+        .await
+        .expect(StatusCode::OK);
+    let _ = app
+        .call(
+            "POST",
+            "/api/v1/query/execute",
+            &editor_b.cookie,
+            json!({ "connectorId": conn_id, "sql": updated_sql }),
+        )
+        .await
+        .expect(StatusCode::FORBIDDEN);
+    let _ = app
+        .call(
+            "PATCH",
+            &format!("/api/v1/connectors/{conn_id}/tables/{table_id}"),
+            &admin.cookie,
+            json!({ "isQueryable": true }),
+        )
+        .await
+        .expect(StatusCode::OK);
+
     // Run a query so history references this connector too.
     let _ = app
         .call(
@@ -433,6 +645,34 @@ async fn ac_12_saved_queries_ownership_versioning_audit_and_connector_delete() {
         .await
         .expect(StatusCode::NO_CONTENT);
 
+    // Race guard (`C4`): a late history write for the soft-deleted connector stores connector_id = NULL.
+    let store = open_store(&app).await;
+    let late_entry = QueryHistoryEntry {
+        id: "late-after-delete".to_string(),
+        user_id: editor_a.id.clone(),
+        connector_id: Some(conn_id.clone()),
+        sql: "SELECT 'late'".to_string(),
+        status: "abandoned".to_string(),
+        error_code: None,
+        elapsed_ms: 5,
+        row_count: None,
+        truncated: false,
+        started_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    };
+    store
+        .record_query_history(&late_entry)
+        .await
+        .expect("record late");
+    let late_conn: Option<String> =
+        sqlx::query_scalar("SELECT connector_id FROM query_history WHERE id = 'late-after-delete'")
+            .fetch_one(store.pool())
+            .await
+            .expect("late row");
+    assert!(
+        late_conn.is_none(),
+        "deleted connector must be recorded as NULL"
+    );
+
     let saved_after = app
         .call("GET", "/api/v1/saved-queries", &editor_a.cookie, NULL)
         .await
@@ -444,8 +684,11 @@ async fn ac_12_saved_queries_ownership_versioning_audit_and_connector_delete() {
         .call("GET", "/api/v1/query/history", &editor_a.cookie, NULL)
         .await
         .expect(StatusCode::OK);
-    assert_eq!(hist_after["items"].as_array().unwrap().len(), 1);
-    assert!(hist_after["items"][0]["connectorId"].is_null());
+    assert!(hist_after["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|i| i["connectorId"].is_null()));
 
     // Admin can delete editor A's saved query (`OD-5`).
     let _ = app
@@ -459,7 +702,6 @@ async fn ac_12_saved_queries_ownership_versioning_audit_and_connector_delete() {
         .expect(StatusCode::NO_CONTENT);
 
     // Audit events exist for create/update/delete and NEVER contain SQL text (`FR-19`, `NFR-6`).
-    let store = open_store(&app).await;
     let events = store.list_audit_events(Some(50)).await.expect("audit");
     let actions: Vec<&str> = events.iter().map(|e| e.action.as_str()).collect();
     assert!(actions.contains(&"saved_query.create"), "{actions:?}");

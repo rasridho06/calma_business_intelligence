@@ -81,6 +81,32 @@ export function QueryConsole({
   const latestText = useRef(text);
   latestText.current = text;
   const runs = useRef(0);
+  const historyBtnRef = useRef<HTMLButtonElement>(null);
+  const savedBtnRef = useRef<HTMLButtonElement>(null);
+  const lastFocusRef = useRef<HTMLElement | null>(null);
+
+  const openSaveDialog = useCallback((): void => {
+    if (connected.length > 0 && latestText.current.trim() !== "") {
+      lastFocusRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      setSaveOpen(true);
+    }
+  }, [connected.length]);
+
+  const closeSaveDialog = useCallback((): void => {
+    setSaveOpen(false);
+    const prev = lastFocusRef.current;
+    lastFocusRef.current = null;
+    if (prev !== null) {
+      window.requestAnimationFrame(() => prev.focus());
+    }
+  }, []);
+
+  const closeDrawer = useCallback((which: "history" | "saved"): void => {
+    setDrawer(null);
+    const btn = which === "history" ? historyBtnRef.current : savedBtnRef.current;
+    window.requestAnimationFrame(() => btn?.focus());
+  }, []);
 
   useEffect(() => setKept(saveDraft(userId, draft)), [userId, draft]);
   // Signing out in another tab removes the draft; this tab must not write it again.
@@ -100,29 +126,56 @@ export function QueryConsole({
     const onKeyDown = (event: KeyboardEvent): void => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
         event.preventDefault();
-        if (connected.length > 0 && latestText.current.trim() !== "") {
-          setSaveOpen(true);
-        }
+        openSaveDialog();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [connected.length]);
+  }, [openSaveDialog]);
+
+  const resolveTargetConnector = useCallback(
+    (connectorId: string | null): string =>
+      connectorId !== null && connected.some((c) => c.id === connectorId) ? connectorId : draftKey,
+    [connected, draftKey],
+  );
 
   const hasUnsavedDraft = useCallback(
-    (incomingSql: string): boolean =>
-      text.trim() !== "" && text !== incomingSql && text !== lastSavedSql,
-    [text, lastSavedSql],
+    (incomingSql: string, connectorId: string | null): boolean => {
+      if (connected.length === 0) {
+        return false;
+      }
+      const target = resolveTargetConnector(connectorId);
+      const targetText =
+        target === draftKey ? text : (loadDraft(userId).sql[target] ?? draft.sql[target] ?? "");
+      const matchesSaved =
+        activeSaved !== null &&
+        target === resolveTargetConnector(activeSaved.connectorId) &&
+        targetText === lastSavedSql;
+      return targetText.trim() !== "" && targetText !== incomingSql && !matchesSaved;
+    },
+    [connected.length, resolveTargetConnector, draftKey, text, userId, draft.sql, activeSaved, lastSavedSql],
   );
 
   const loadSqlIntoEditor = useCallback(
     (sql: string, connectorId: string | null, saved: SavedQueryDto | null): void => {
-      const targetConnector =
-        connectorId !== null && connected.some((c) => c.id === connectorId) ? connectorId : draftKey;
-      if (connectorId !== null && targetConnector !== connectorId) {
+      if (connected.length === 0) {
+        setNotice("No connected connector is available to load this query. Connect a source first.");
+        return;
+      }
+      // FR-7: abort any in-flight query so results never appear under another connector/query.
+      running.current?.abort();
+      running.current = null;
+      const targetConnector = resolveTargetConnector(connectorId);
+      if (connectorId === null) {
+        setNotice("This query has no connector. Loaded into the current connector.");
+      } else if (targetConnector !== connectorId) {
         setNotice("The connector of this query is not connected. Loaded into the current connector.");
       } else {
-        setNotice(saved !== null ? `Opened saved query “${saved.name}” (v${saved.version}).` : "Loaded query from history.");
+        setNotice(
+          saved !== null
+            ? `Opened saved query “${saved.name}” (v${saved.version}).`
+            : "Loaded query from history.",
+        );
       }
       setDraft((d) => ({ ...d, connectorId: targetConnector, sql: { ...d.sql, [targetConnector]: sql } }));
       setActiveSaved(saved);
@@ -132,7 +185,7 @@ export function QueryConsole({
       setState({ kind: "idle" });
       setHasSelection(false);
     },
-    [connected, draftKey],
+    [connected.length, resolveTargetConnector],
   );
 
   const setText = (value: string): void => {
@@ -147,6 +200,9 @@ export function QueryConsole({
     running.current = null;
     setState({ kind: "idle" });
     setHasSelection(false);
+    setActiveSaved(null);
+    setLastSavedSql(null);
+    setNotice(null);
     // Another tab may have written a newer text for this connector.
     const own = loadDraft(userId).sql[id] ?? draft.sql[id];
     // The text of a connector that is gone can only be reached here, so it moves along (EC-1).
@@ -240,13 +296,69 @@ export function QueryConsole({
 
   if (connected.length === 0) {
     return (
-      <section className="rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
-        <h2 className="text-base font-semibold text-slate-900">Read-only SQL Query Console</h2>
-        <p className="mt-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">
+      <section className="flex flex-col gap-4 rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <h2 className="text-base font-semibold text-slate-900">Read-only SQL Query Console</h2>
+          {!loading && (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                ref={historyBtnRef}
+                type="button"
+                aria-pressed={drawer === "history"}
+                onClick={() => setDrawer((d) => (d === "history" ? null : "history"))}
+                className={control}
+              >
+                History
+              </button>
+              <button
+                ref={savedBtnRef}
+                type="button"
+                aria-pressed={drawer === "saved"}
+                onClick={() => setDrawer((d) => (d === "saved" ? null : "saved"))}
+                className={control}
+              >
+                Saved queries
+              </button>
+            </div>
+          )}
+        </div>
+        <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">
           {loading
             ? "Loading connectors…"
             : "No connected connectors available. Test a PostgreSQL/ClickHouse connector or upload a CSV/Parquet dataset in the Connectors tab first."}
         </p>
+        {notice !== null && (
+          <p role="status" className="rounded-md border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs text-indigo-900">
+            {notice}
+          </p>
+        )}
+        {!loading && drawer === "history" && (
+          <HistoryDrawer
+            connectors={connectors}
+            userId={userId}
+            isAdmin={isAdmin}
+            hasUnsavedDraft={hasUnsavedDraft}
+            onLoad={(sql, connectorId) => loadSqlIntoEditor(sql, connectorId, null)}
+            onClose={() => closeDrawer("history")}
+          />
+        )}
+        {!loading && drawer === "saved" && (
+          <SavedQueriesDrawer
+            connectors={connectors}
+            userId={userId}
+            isAdmin={isAdmin}
+            refreshKey={savedRefresh}
+            hasUnsavedDraft={hasUnsavedDraft}
+            onOpen={(saved) => loadSqlIntoEditor(saved.sql, saved.connectorId, saved)}
+            onDeleted={(id) => {
+              if (activeSaved?.id === id) {
+                setActiveSaved(null);
+                setLastSavedSql(null);
+              }
+            }}
+            onClose={() => closeDrawer("saved")}
+          />
+        )}
       </section>
     );
   }
@@ -266,6 +378,7 @@ export function QueryConsole({
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <button
+            ref={historyBtnRef}
             type="button"
             aria-pressed={drawer === "history"}
             onClick={() => setDrawer((d) => (d === "history" ? null : "history"))}
@@ -274,6 +387,7 @@ export function QueryConsole({
             History
           </button>
           <button
+            ref={savedBtnRef}
             type="button"
             aria-pressed={drawer === "saved"}
             onClick={() => setDrawer((d) => (d === "saved" ? null : "saved"))}
@@ -283,7 +397,7 @@ export function QueryConsole({
           </button>
           <button
             type="button"
-            onClick={() => setSaveOpen(true)}
+            onClick={openSaveDialog}
             disabled={text.trim() === ""}
             className={`${control} disabled:opacity-50`}
           >
@@ -405,9 +519,11 @@ export function QueryConsole({
           {drawer === "history" && (
             <HistoryDrawer
               connectors={connectors}
+              userId={userId}
+              isAdmin={isAdmin}
               hasUnsavedDraft={hasUnsavedDraft}
               onLoad={(sql, connectorId) => loadSqlIntoEditor(sql, connectorId, null)}
-              onClose={() => setDrawer(null)}
+              onClose={() => closeDrawer("history")}
             />
           )}
           {drawer === "saved" && (
@@ -424,7 +540,7 @@ export function QueryConsole({
                   setLastSavedSql(null);
                 }
               }}
-              onClose={() => setDrawer(null)}
+              onClose={() => closeDrawer("saved")}
             />
           )}
 
@@ -437,7 +553,7 @@ export function QueryConsole({
             onChange={setText}
             onSelection={setHasSelection}
             onRun={() => void run()}
-            onSave={() => setSaveOpen(true)}
+            onSave={openSaveDialog}
           />
 
           {state.kind === "idle" && (
@@ -531,7 +647,6 @@ export function QueryConsole({
 
       {saveOpen && (
         <SaveQueryDialog
-          open={saveOpen}
           sql={text}
           connectorId={selected?.id ?? null}
           connectors={connectors}
@@ -541,10 +656,10 @@ export function QueryConsole({
             setActiveSaved(saved);
             setLastSavedSql(saved.sql);
             setSavedRefresh((r) => r + 1);
-            setSaveOpen(false);
+            closeSaveDialog();
             setNotice(`Saved “${saved.name}” (v${saved.version}).`);
           }}
-          onClose={() => setSaveOpen(false)}
+          onClose={closeSaveDialog}
         />
       )}
     </section>
