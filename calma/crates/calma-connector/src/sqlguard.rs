@@ -557,8 +557,8 @@ fn resolve_table_parts(
             )));
         }
         if matched.iter().any(|t| !t.is_queryable) {
-            let hint = if matched.iter().any(|t| t.is_queryable) {
-                "; another table has the same name, so write the schema and the exact name"
+            let hint = if schema_opt.is_none() && matched.iter().any(|t| t.is_queryable) {
+                "; another schema has a table with this name, so write the schema too"
             } else {
                 ""
             };
