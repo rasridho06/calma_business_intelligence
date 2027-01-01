@@ -11,7 +11,7 @@ runtime dependency on Node.js. Spec 02 adds dbt projects and data contracts
 (section 8d); only *running* dbt needs Python.
 
 This document is the operator/developer guide for Spec 01 (Milestones M1–M4),
-Spec 02 (Milestones M1–M3a), Spec 03, and Spec 04 (QC-1). The dbt view in the SPA (M3b) and column
+Spec 02 (Milestones M1–M3a), Spec 03, and Spec 04 (QC-1, QC-2). The dbt view in the SPA (M3b) and column
 lineage (M3c) are planned but **not implemented**.
 
 ---
@@ -313,7 +313,8 @@ Admins and editors get a SQL editor with highlighting, a searchable schema brows
 - **Cancel** stops waiting. The database ends the query at the timeout at the latest; Calma does not send a cancel command to it.
 - An error position is marked when the message names a line and column: parser messages (`at Line: n, Column: m`) and ClickHouse syntax errors (`(line n, col m)`). PostgreSQL errors carry no position here.
 - Integers beyond 2^53 are sent as text, in query results and chart data, because a browser would round them.
-- Query history and saved queries are not built yet (Spec 04, QC-2).
+- Every query execution for an existing connector is recorded in query history (`success`, `failed`, `rejected`, or `abandoned` on disconnect) without result rows; editors see only their own entries and admins see all. History is kept for 90 days and at most 1,000 entries per user.
+- Saved queries (`Ctrl/Cmd+S`, `/api/v1/saved-queries`) are visible to all admins and editors, editable/deletable only by the owner or an admin, use optimistic locking (`version`), and write audit events without SQL text. Deleting a connector keeps its history and saved queries marked with no connector.
 
 ---
 

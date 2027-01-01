@@ -139,6 +139,55 @@ export interface QueryExecuteResponse {
   elapsedMs: number;
 }
 
+/** Status of a query history entry (`Spec 04 FR-13`). */
+export type QueryHistoryStatus = "success" | "failed" | "rejected" | "abandoned";
+
+/** One entry returned by `GET /api/v1/query/history`. */
+export interface QueryHistoryEntryDto {
+  id: string;
+  userId: string;
+  connectorId: string | null;
+  sql: string;
+  status: QueryHistoryStatus;
+  errorCode: string | null;
+  elapsedMs: number;
+  rowCount: number | null;
+  truncated: boolean;
+  startedAt: string;
+}
+
+/** Paginated response of `GET /api/v1/query/history`. */
+export interface QueryHistoryPageDto {
+  items: QueryHistoryEntryDto[];
+  nextCursor: string | null;
+}
+
+/** One saved query (`Spec 04 FR-17`). */
+export interface SavedQueryDto {
+  id: string;
+  name: string;
+  description: string;
+  connectorId: string | null;
+  sql: string;
+  ownerId: string;
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Payload for `POST /api/v1/saved-queries`. */
+export interface CreateSavedQueryRequest {
+  name: string;
+  description: string;
+  connectorId: string | null;
+  sql: string;
+}
+
+/** Payload for `PUT /api/v1/saved-queries/:id`. */
+export interface UpdateSavedQueryRequest extends CreateSavedQueryRequest {
+  version: number;
+}
+
 /** Sync execution mode (`FR-12`). */
 export type SyncMode = "full_snapshot" | "incremental";
 
@@ -503,6 +552,52 @@ export function executeQuery(
     },
     timeoutMs,
   );
+}
+
+/** `GET /api/v1/query/history` → newest-first query history for this user (or all for admin). */
+export function listQueryHistory(filter: {
+  connectorId?: string;
+  status?: string;
+  cursor?: string;
+  limit?: number;
+}): Promise<QueryHistoryPageDto> {
+  const params = new URLSearchParams();
+  if (filter.connectorId) params.set("connectorId", filter.connectorId);
+  if (filter.status) params.set("status", filter.status);
+  if (filter.cursor) params.set("cursor", filter.cursor);
+  params.set("limit", String(filter.limit ?? 50));
+  return request<QueryHistoryPageDto>(`/query/history?${params.toString()}`, { method: "GET" });
+}
+
+/** `GET /api/v1/saved-queries` → all saved queries visible to writers. */
+export function listSavedQueries(): Promise<SavedQueryDto[]> {
+  return request<SavedQueryDto[]>("/saved-queries", { method: "GET" });
+}
+
+/** `POST /api/v1/saved-queries` → save a named query. */
+export function createSavedQuery(payload: CreateSavedQueryRequest): Promise<SavedQueryDto> {
+  return request<SavedQueryDto>("/saved-queries", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+/** `PUT /api/v1/saved-queries/:id` → update a saved query with optimistic lock `version`. */
+export function updateSavedQuery(
+  id: string,
+  payload: UpdateSavedQueryRequest,
+): Promise<SavedQueryDto> {
+  return request<SavedQueryDto>(`/saved-queries/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+/** `DELETE /api/v1/saved-queries/:id` → delete a saved query (`owner` or `admin`). */
+export function deleteSavedQuery(id: string): Promise<void> {
+  return request<void>(`/saved-queries/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
 }
 
 /** `GET /api/v1/sync-pipelines` → all configured sync pipelines (`admin` / `editor`). */

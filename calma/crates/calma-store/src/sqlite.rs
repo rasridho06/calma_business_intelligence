@@ -706,6 +706,18 @@ impl ConnectorRepo for SqliteStore {
             .execute(&mut *tx)
             .await
             .map_err(db_error)?;
+        // Connectors are soft-deleted, so SQLite's ON DELETE SET NULL never fires.
+        // Keep history and saved queries marked as having no connector (`Spec 04 FR-19`).
+        sqlx::query("UPDATE query_history SET connector_id = NULL WHERE connector_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        sqlx::query("UPDATE saved_queries SET connector_id = NULL WHERE connector_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
         sqlx::query(
             "UPDATE connectors
              SET password_ciphertext = NULL, password_nonce = NULL, key_id = NULL

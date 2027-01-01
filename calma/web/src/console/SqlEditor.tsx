@@ -96,6 +96,7 @@ export function SqlEditor({
   onChange,
   onSelection,
   onRun,
+  onSave,
 }: {
   ref: Ref<SqlEditorHandle>;
   value: string;
@@ -104,13 +105,14 @@ export function SqlEditor({
   onChange: (value: string) => void;
   onSelection: (hasSelection: boolean) => void;
   onRun: () => void;
+  onSave?: () => void;
 }): React.JSX.Element {
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
   const languageSlot = useRef(new Compartment());
   // The view lives as long as the component; callbacks are read through a ref.
-  const handlers = useRef({ onChange, onSelection, onRun });
-  handlers.current = { onChange, onSelection, onRun };
+  const handlers = useRef({ onChange, onSelection, onRun, onSave });
+  handlers.current = { onChange, onSelection, onRun, onSave };
 
   useEffect(() => {
     const created = new EditorView({
@@ -120,15 +122,22 @@ export function SqlEditor({
         extensions: [
           Prec.highest(
             // `Mod` is only Cmd on a Mac, and the help text says Ctrl.
-            keymap.of(
-              ["Mod-Enter", "Ctrl-Enter"].map((key) => ({
+            keymap.of([
+              ...["Mod-Enter", "Ctrl-Enter"].map((key) => ({
                 key,
                 run: () => {
                   handlers.current.onRun();
                   return true;
                 },
               })),
-            ),
+              ...["Mod-s", "Ctrl-s"].map((key) => ({
+                key,
+                run: () => {
+                  handlers.current.onSave?.();
+                  return true;
+                },
+              })),
+            ]),
           ),
           basicSetup,
           // The default type icons render as empty boxes with common system fonts.

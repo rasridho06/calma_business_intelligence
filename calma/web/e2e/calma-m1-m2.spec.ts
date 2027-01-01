@@ -1641,4 +1641,87 @@ test.describe("Calma Spec 04 review fixes", () => {
     const theirs = await open(page, editor);
     await expect(theirs).toHaveText("");
   });
+
+  test("Spec 04 QC-2: save, reopen without running, history filter, and unsaved draft warning", async ({
+    page,
+  }) => {
+    const sqlInput = await open(page, admin);
+    const savedSql = "SELECT 42 AS qc2_answer";
+    const otherDraftSql = "SELECT 'keep_me_other'";
+
+    // Ensure qa_big is selected and run one success + one rejected query so filters can distinguish them.
+    await page.getByLabel("Connector").selectOption({ label: "qa_big (local_file)" });
+    await sqlInput.fill(savedSql);
+    await runButton(page).click();
+    await expect(page.getByText("Success", { exact: true })).toBeVisible();
+
+    await sqlInput.fill("DROP TABLE bigids");
+    await runButton(page).click();
+    await expect(page.getByRole("alert")).toContainText("QUERY_NOT_READ_ONLY");
+
+    // Put the SQL back and save via Ctrl+S inside the editor (FR-17).
+    await sqlInput.fill(savedSql);
+    await sqlInput.press("Control+s");
+    const dialog = page.getByRole("dialog", { name: "Save query" });
+    await expect(dialog).toBeVisible();
+    await dialog.getByLabel("Name").fill("QC2 Answer");
+    await dialog.getByLabel("Description (optional)").fill("Smoke check");
+    await dialog.getByRole("button", { name: "Save" }).click();
+    await expect(dialog).toBeHidden();
+    await expect(page.getByRole("status").first()).toContainText("QC2 Answer");
+
+    // Update/rename via Ctrl+S -> v2 (FR-17).
+    await sqlInput.press("Control+s");
+    await expect(dialog).toBeVisible();
+    await dialog.getByLabel("Name").fill("QC2 Answer v2");
+    await dialog.getByRole("button", { name: "Update" }).click();
+    await expect(dialog).toBeHidden();
+    await expect(page.getByRole("status").first()).toContainText("v2");
+
+    // Save an unsaved draft on qa_big, then switch to qa_other with an empty draft (C2 regression).
+    await sqlInput.fill(otherDraftSql);
+    await page.getByLabel("Connector").selectOption({ label: "qa_other (local_file)" });
+    await sqlInput.fill("");
+
+    let executed = 0;
+    page.on("request", (req) => {
+      if (req.url().endsWith("/api/v1/query/execute")) executed++;
+    });
+
+    // History drawer: filter by status=rejected, then status=success; Escape closes and returns focus (S4).
+    const historyBtn = page.getByRole("button", { name: "History" });
+    await historyBtn.click();
+    const hist = page.getByRole("complementary", { name: "Query history" });
+    await expect(hist).toContainText(savedSql);
+    await hist.getByLabel("Filter history by status").selectOption("rejected");
+    await expect(hist).toContainText("DROP TABLE bigids");
+    await expect(hist).not.toContainText(savedSql);
+    await hist.getByLabel("Filter history by status").selectOption("success");
+    await expect(hist).toContainText(savedSql);
+
+    // Cross-connector draft protection (C2): clicking qa_big entry while on empty qa_other warns!
+    await hist.getByRole("button", { name: new RegExp(savedSql) }).first().click();
+    await expect(hist.getByRole("alert")).toContainText("Replace your current draft");
+    await hist.getByRole("button", { name: "Keep draft" }).click();
+    await hist.press("Escape");
+    await expect(historyBtn).toBeFocused();
+
+    // Open Saved queries drawer, reopen saved query without executing, confirm replace (FR-15, NFR-1).
+    await page.getByRole("button", { name: "Saved queries" }).click();
+    const saved = page.getByRole("complementary", { name: "Saved queries" });
+    await expect(saved).toContainText("QC2 Answer v2");
+    await saved.getByRole("button", { name: "Open" }).first().click();
+    await expect(saved.getByRole("alert")).toContainText("Replace your current draft");
+    await saved.getByRole("button", { name: "Replace draft" }).click();
+    await expect(sqlInput).toHaveText(savedSql);
+    expect(executed).toBe(0);
+
+    // Reopen Saved queries drawer and delete cleanly.
+    await page.getByRole("button", { name: "Saved queries" }).click();
+    await expect(saved).toContainText("QC2 Answer v2");
+    await saved.getByRole("button", { name: "Delete" }).first().click();
+    await saved.getByRole("button", { name: "Confirm delete" }).click();
+    await expect(saved).toContainText("No saved queries yet");
+    await assertNoHorizontalOverflow(page);
+  });
 });

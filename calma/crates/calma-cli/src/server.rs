@@ -9,13 +9,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use calma_api::state::{LOGIN_RATE_WINDOW_SECS, MAX_LOGIN_FAILURES};
+use calma_api::state::{now_rfc3339, LOGIN_RATE_WINDOW_SECS, MAX_LOGIN_FAILURES};
 use calma_api::{build_api_router, hash_bootstrap_token, AppState};
 use calma_auth::{hash_password, normalize_email, LoginRateLimiter};
 use calma_core::{AppConfig, SecretCipher};
 use calma_dbt::{DbtWorker, DbtWorkerConfig};
 use calma_scheduler::{AlertSender, AlertWorker, Scheduler};
-use calma_store::{SqliteStore, User, UserRepo, UserRole};
+use calma_store::{QueryConsoleRepo, SqliteStore, User, UserRepo, UserRole};
 use calma_sync::{SyncWorker, WorkerConfig};
 use rand::{rngs::OsRng, RngCore};
 use uuid::Uuid;
@@ -28,6 +28,9 @@ pub const DB_FILE_NAME: &str = "calma.db";
 
 /// The number of random bytes of a one-time bootstrap token.
 const BOOTSTRAP_TOKEN_BYTES: usize = 32;
+
+/// How often background pruning sweeps expired query history (`Spec 04 OD-2`).
+const QUERY_HISTORY_PRUNE_INTERVAL: Duration = Duration::from_secs(3_600);
 
 /// The address the HTTP server listens on.
 const LISTEN_ADDRESS: std::net::Ipv4Addr = std::net::Ipv4Addr::UNSPECIFIED;
@@ -104,6 +107,8 @@ fn spawn_workers(config: &AppConfig, store: &SqliteStore) -> WorkerTask {
     let dbt_rx = worker_tx.subscribe();
     let scheduler_rx = worker_tx.subscribe();
     let alerts_rx = worker_tx.subscribe();
+    let mut history_rx = worker_tx.subscribe();
+    let history_store = store.clone();
     let scheduler = Scheduler::new(Arc::new(store.clone()));
     let cipher = Arc::new(SecretCipher::from_key_bytes(config.master_key));
     let alert_worker = AlertWorker::new(
@@ -143,7 +148,26 @@ fn spawn_workers(config: &AppConfig, store: &SqliteStore) -> WorkerTask {
             alert_worker.run(alerts_rx).await;
             Ok(())
         };
-        tokio::try_join!(sync_fut, dbt_fut, scheduler_fut, alerts_fut)?;
+        let history_prune_fut = async move {
+            while !*history_rx.borrow() {
+                if let Err(err) = history_store.prune_query_history(&now_rfc3339()).await {
+                    tracing::warn!(error = %err, "failed to prune query history");
+                }
+                tokio::select! {
+                    biased;
+                    changed = history_rx.changed() => if changed.is_err() { break },
+                    _ = tokio::time::sleep(QUERY_HISTORY_PRUNE_INTERVAL) => {}
+                }
+            }
+            Ok(())
+        };
+        tokio::try_join!(
+            sync_fut,
+            dbt_fut,
+            scheduler_fut,
+            alerts_fut,
+            history_prune_fut
+        )?;
         Ok(())
     });
     (worker_tx, handle)
