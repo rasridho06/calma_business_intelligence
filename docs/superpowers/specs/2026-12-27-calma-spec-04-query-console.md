@@ -57,7 +57,7 @@ Each has a recommended default. Approving the spec approves the defaults unless 
 - FR-6: While a query runs, the console MUST show elapsed time and a "Cancel" button. Cancel MUST abort the request and MUST say only what is known: that Calma stopped waiting and that the database stops the query at the timeout at the latest.
 - FR-7: The draft SQL, selected connector and row limit MUST survive switching tabs and reloading the page, stored per user. Signing out MUST remove them.
 - FR-8: An error MUST stay next to the editor with the server's `code` and `message`. When the message contains a line and column, the editor MUST mark that position, corrected for leading whitespace and for the offset of the selection or statement. When it does not, no position MUST be marked.
-- FR-9: The row limit MUST be visible on the run control (default 1,000; choices 100, 1,000, 10,000, 50,000). A truncated result MUST say how many rows are shown and that more exist. The timeout MUST move to an "Options" menu (default 30 s, maximum 60 s).
+- FR-9: The row limit MUST be visible on the run control (default 1,000; choices 100, 1,000, 10,000, 50,000). A truncated result MUST say how many rows are shown and that more exist. When fewer rows than chosen arrive, it MUST say that a server limit cut the result. The timeout MUST move to an "Options" menu (default 30 s, maximum 60 s) that says the server may enforce a lower one.
 - FR-10: The result table MUST show 100 rows per page, keep the header visible, and allow sorting the loaded rows by one column. When the result is truncated, the sort MUST be labelled as covering loaded rows only. Clicking a cell MUST show its full value with a copy action.
 - FR-11: The user MUST be able to download the loaded rows as CSV (RFC 4180, UTF-8) and copy them as tab-separated text. Text cells that start with `=`, `+`, `-`, `@`, tab or carriage return MUST be prefixed with `'`. Numbers MUST NOT be changed.
 - FR-12: The result area MUST have distinct states for not yet run (with an example query), running, zero rows, error, cancelled and truncated.
@@ -120,7 +120,7 @@ Each has a recommended default. Approving the spec approves the defaults unless 
 - **Then** line 4 is marked and the server message is shown unchanged.
 
 ### AC-7: Limits, Pages and Sorting (FR-9, FR-10, FR-12, NFR-4)
-- **Given** a source with 60,000 rows and a row limit of 50,000
+- **Given** a server started with `CALMA_QUERY_MAX_ROWS=50000` and `CALMA_QUERY_MAX_BYTES=20971520`, a source with 60,000 rows and a row limit of 50,000
 - **When** the query runs
 - **Then** the console says it shows the first 50,000 rows, 100 rows are in the DOM, sorting is labelled "loaded rows only", and page and sort changes are under 500 ms.
 
@@ -161,7 +161,7 @@ Each has a recommended default. Approving the spec approves the defaults unless 
 - EC-6: The session expires during a run → the draft is kept and the sign-in screen is shown.
 - EC-7: The network drops during a run → an error state with "Run again"; no automatic retry.
 - EC-8: The client disconnects before the server finishes (QC-2) → the entry is `abandoned`, not `success`.
-- EC-9: The response reaches the 20 MiB cap → it is shown as truncated, without claiming the row limit caused it.
+- EC-9: The response exceeds the byte cap → the server returns `BYTE_LIMIT_EXCEEDED` with no rows; the console MUST suggest fewer columns or a smaller row limit.
 - EC-10: The server restarts during a run → the request fails and the draft is kept.
 
 ---
@@ -261,6 +261,7 @@ Migration `0008_spec04_query_console.sql`. Existing migrations are not changed.
 
 ## Risks and Unverified Points
 
+- **Corrected 2027-01-01, checked in code:** the server defaults are 10,000 rows (`CALMA_QUERY_MAX_ROWS`), 5 MiB (`CALMA_QUERY_MAX_BYTES`) and 30 s (`CALMA_QUERY_TIMEOUT_MS`). Larger choices are cut to these unless an operator raises them. Only the row cap truncates; the byte cap is an error. The first draft of FR-9, AC-7 and EC-9 was wrong about this.
 - Whether a closed request stops the query before its timeout is **not verified**. NFR-2 only requires the timeout bound.
 - Parser errors carry `at Line: n, Column: m` (`sqlparser` 0.63.0). The formats of PostgreSQL, ClickHouse and DataFusion engine errors are **not verified**; test one per engine before claiming a position.
 - That 50,000 DOM rows are slow is a **hypothesis**; measure the current console before and after.
