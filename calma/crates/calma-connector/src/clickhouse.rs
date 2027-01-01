@@ -154,6 +154,12 @@ pub fn format_clickhouse_param(param: &QueryParam) -> String {
     }
 }
 
+/// `result_overflow_mode=break` ends a result at `max_result_bytes` without an
+/// error or a sign. ClickHouse counts memory there (32 bytes for a `UInt256`
+/// that is 4 bytes of JSON), so at the same number it would cut results that
+/// fit. With this margin Calma's own byte cap, which does fail, comes first.
+const RESULT_BYTES_MARGIN: u64 = 16;
+
 /// Build the guarded parameterized execution request specification for ClickHouse.
 pub fn build_execute_parameterized_request_spec(
     connector: &ConnectorRecord,
@@ -182,7 +188,12 @@ pub fn build_execute_parameterized_request_spec(
         ),
         ("max_result_rows".to_string(), max_result_rows.to_string()),
         ("result_overflow_mode".to_string(), "break".to_string()),
-        ("max_result_bytes".to_string(), caps.max_bytes.to_string()),
+        (
+            "max_result_bytes".to_string(),
+            caps.max_bytes
+                .saturating_mul(RESULT_BYTES_MARGIN)
+                .to_string(),
+        ),
     ];
     for (idx, param) in params.iter().enumerate() {
         query_params.push((
@@ -679,7 +690,7 @@ mod tests {
             .contains(&("max_result_rows".into(), "101".into())));
         assert!(spec
             .query_params
-            .contains(&("max_result_bytes".into(), "1048576".into())));
+            .contains(&("max_result_bytes".into(), "16777216".into())));
         assert!(spec
             .query_params
             .iter()
