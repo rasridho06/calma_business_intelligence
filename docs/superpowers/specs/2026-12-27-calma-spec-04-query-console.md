@@ -265,7 +265,7 @@ Migration `0008_spec04_query_console.sql`. Existing migrations are not changed.
 
 - **Corrected 2027-01-01, checked in code:** the server defaults are 10,000 rows (`CALMA_QUERY_MAX_ROWS`), 5 MiB (`CALMA_QUERY_MAX_BYTES`) and 30 s (`CALMA_QUERY_TIMEOUT_MS`). Larger choices are cut to these unless an operator raises them. Only the row cap truncates; the byte cap is an error. The first draft of FR-9, AC-7 and EC-9 was wrong about this.
 - Whether a closed request stops the query before its timeout is **not verified**. NFR-2 only requires the timeout bound.
-- Parser errors carry `at Line: n, Column: m` (`sqlparser` 0.63.0). The formats of PostgreSQL, ClickHouse and DataFusion engine errors are **not verified**; test one per engine before claiming a position.
+- Parser errors carry `at Line: n, Column: m` (`sqlparser` 0.63.0). ClickHouse 24.8 syntax errors carry `(line n, col m)`, checked by the container test. The formats of PostgreSQL and DataFusion engine errors are **not verified**; test them before claiming a position.
 - That 50,000 DOM rows are slow is a **hypothesis**; measure the current console before and after.
 - The 150 KB editor size comes from a local esbuild measurement, not from this app's Vite build.
 - Ease of use was not tested with real users.
