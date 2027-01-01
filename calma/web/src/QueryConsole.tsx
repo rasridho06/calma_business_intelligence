@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { ApiError, executeQuery } from "./api";
 import type { ConnectorDto, QueryExecuteResponse } from "./api";
-import { loadDraft, ROW_LIMITS, saveDraft } from "./console/draft.ts";
+import { loadDraft, ROW_LIMITS, saveDraft, TIMEOUT_SECONDS } from "./console/draft.ts";
 import { ResultGrid } from "./console/ResultGrid";
 import { SchemaBrowser } from "./console/SchemaBrowser";
 import { SqlEditor } from "./console/SqlEditor";
@@ -87,6 +87,7 @@ export function QueryConsole({
     running.current?.abort();
     running.current = null;
     setState({ kind: "idle" });
+    setHasSelection(false);
     setDraft((d) => ({ ...d, connectorId: id, sql: { ...d.sql, [id]: d.sql[id] ?? text } }));
   }
 
@@ -217,16 +218,17 @@ export function QueryConsole({
               <div className="absolute right-0 z-10 mt-1 w-64 rounded-md border border-slate-300 bg-white p-3 text-xs text-slate-700 shadow-lg">
                 <label className="flex flex-col gap-1 font-medium">
                   Timeout (seconds)
-                  <input
-                    type="number"
-                    min={1}
-                    max={60}
+                  <select
                     value={draft.timeoutSeconds}
-                    onChange={(e) =>
-                      setDraft((d) => ({ ...d, timeoutSeconds: Math.min(60, Math.max(1, Number(e.target.value) || 30)) }))
-                    }
+                    onChange={(e) => setDraft((d) => ({ ...d, timeoutSeconds: Number(e.target.value) }))}
                     className={control}
-                  />
+                  >
+                    {TIMEOUT_SECONDS.map((seconds) => (
+                      <option key={seconds} value={seconds}>
+                        {seconds} s
+                      </option>
+                    ))}
+                  </select>
                 </label>
                 <p className="mt-2 text-slate-500">The server may enforce a lower limit.</p>
               </div>
@@ -261,6 +263,7 @@ export function QueryConsole({
           )}
 
           <SqlEditor
+            key={draftKey}
             ref={editor}
             value={text}
             dialect={dialect}
@@ -276,7 +279,7 @@ export function QueryConsole({
               {text.trim() === "" && (
                 <>
                   <pre className="rounded bg-slate-50 px-3 py-2 text-left font-mono text-xs text-slate-800">{exampleSql}</pre>
-                  <button type="button" onClick={() => setText(exampleSql)} className={control}>
+                  <button type="button" onClick={() => insert(exampleSql)} className={control}>
                     Use this example
                   </button>
                 </>

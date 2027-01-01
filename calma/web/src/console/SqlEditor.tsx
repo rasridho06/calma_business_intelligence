@@ -96,7 +96,6 @@ export function SqlEditor({
   onChange,
   onSelection,
   onRun,
-  onSave,
 }: {
   ref: Ref<SqlEditorHandle>;
   value: string;
@@ -105,14 +104,13 @@ export function SqlEditor({
   onChange: (value: string) => void;
   onSelection: (hasSelection: boolean) => void;
   onRun: () => void;
-  onSave?: () => void;
 }): React.JSX.Element {
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
   const languageSlot = useRef(new Compartment());
   // The view lives as long as the component; callbacks are read through a ref.
-  const handlers = useRef({ onChange, onSelection, onRun, onSave });
-  handlers.current = { onChange, onSelection, onRun, onSave };
+  const handlers = useRef({ onChange, onSelection, onRun });
+  handlers.current = { onChange, onSelection, onRun };
 
   useEffect(() => {
     const created = new EditorView({
@@ -156,21 +154,14 @@ export function SqlEditor({
       created.destroy();
       view.current = null;
     };
-    // The initial text only; later changes arrive through the effects below.
+    // `value` is the initial text only. The editor owns the text afterwards, so a
+    // late render can never overwrite typing; give it a `key` to load another draft.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
     view.current?.dispatch({ effects: languageSlot.current.reconfigure(language(dialect, completion)) });
   }, [dialect, completion]);
-
-  // Text set from outside: another connector's draft or the example query.
-  useEffect(() => {
-    const current = view.current;
-    if (current !== null && current.state.doc.toString() !== value) {
-      current.dispatch({ changes: { from: 0, to: current.state.doc.length, insert: value } });
-    }
-  }, [value]);
 
   useImperativeHandle(ref, () => ({
     selection: () => {

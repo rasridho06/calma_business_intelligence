@@ -112,7 +112,7 @@ export function errorOffset(message: string, sent: string): number | null {
   return before + column;
 }
 
-export const isNumericType = (arrowType: string): boolean => /^(U?Int|Float|Decimal)/.test(arrowType);
+export const isNumericType = (arrowType: string): boolean => /^(U?Int\d|Float\d|Decimal)/.test(arrowType);
 
 /**
  * CSV (RFC 4180) or tab-separated text. Text that a spreadsheet would read as a
@@ -179,7 +179,12 @@ function columnSource(tables: DiscoveredTableDto[], connectorType: string): Comp
   const owners = new Map<string, string[]>();
   for (const table of tables) {
     for (const column of table.columns) {
-      owners.set(column.name, [...(owners.get(column.name) ?? []), table.name]);
+      const names = owners.get(column.name);
+      if (names === undefined) {
+        owners.set(column.name, [table.name]);
+      } else {
+        names.push(table.name);
+      }
     }
   }
   const options = [...owners].map(([label, names]) => ({

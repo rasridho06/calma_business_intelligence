@@ -491,6 +491,12 @@ test.describe.serial("Calma Spec 01 M1–M2 Browser E2E QA", () => {
     await expect(sqlInput).toHaveText('"customers"');
     expect(queries).toBe(0);
 
+    const search = schema.getByRole("searchbox");
+    await search.fill("tie");
+    await expect(schema.getByRole("button", { name: /^tier/ })).toBeVisible();
+    await expect(schema.getByRole("button", { name: /^city/ })).toHaveCount(0);
+    await search.fill("");
+
     // AC-2: columns after an alias, with text following the cursor.
     await sqlInput.fill("SELECT o. FROM customers o");
     await sqlInput.press("Home");
@@ -572,6 +578,21 @@ test.describe.serial("Calma Spec 01 M1–M2 Browser E2E QA", () => {
     await expect(page.getByText("Calma stopped waiting.")).toBeVisible();
     await page.unroute(pattern);
 
+    await page.getByText("Options").click();
+    await page.getByLabel("Timeout (seconds)").selectOption("60");
+    const request = page.waitForRequest(pattern);
+    await page.getByRole("button", { name: "Run", exact: true }).click();
+    expect(((await request).postDataJSON() as { timeoutMs: number }).timeoutMs).toBe(60000);
+    await page.getByText("Options").click();
+
+    // EC-9: the byte cap is an error with a way out.
+    await page.route(pattern, (route) =>
+      route.fulfill({ status: 413, json: { error: { code: "BYTE_LIMIT_EXCEEDED", message: "too large" } } }),
+    );
+    await page.getByRole("button", { name: "Run", exact: true }).click();
+    await expect(page.getByRole("alert")).toContainText("Select fewer columns");
+    await page.unroute(pattern);
+
     // EC-7: a lost connection offers to run again.
     await page.route(pattern, (route) => route.abort());
     await page.getByRole("button", { name: "Run", exact: true }).click();
@@ -604,6 +625,37 @@ test.describe.serial("Calma Spec 01 M1–M2 Browser E2E QA", () => {
     await expect(page.getByLabel("SQL query")).toHaveText("SELECT 1");
   });
 
+  test("Spec 04 EC-1, EC-2, EC-5: missing connector, empty catalog, blocked storage", async ({ page }) => {
+    const sqlInput = await openConsole(page, server.baseUrl, adminEmail, adminPassword);
+    await sqlInput.fill("SELECT 2 AS kept");
+
+    // EC-1 and EC-2: the draft's connector is gone; the other one has no tables.
+    await page.route("**/api/v1/connectors", async (route) => {
+      const response = await route.fetch();
+      const body = (await response.json()) as Record<string, unknown>[];
+      await route.fulfill({ response, json: body.map((c) => ({ ...c, id: "other", tables: [] })) });
+    });
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "Configured connectors (1)" })).toBeVisible();
+    await page.getByRole("button", { name: "Query Console" }).click();
+    await expect(page.getByText("is not connected. Choose another connector")).toBeVisible();
+    await expect(sqlInput).toHaveText("SELECT 2 AS kept");
+    await expect(page.getByRole("button", { name: "Run", exact: true })).toBeDisabled();
+    await page.getByLabel("Connector").selectOption("other");
+    await expect(sqlInput).toHaveText("SELECT 2 AS kept");
+    await expect(page.getByText("No tables discovered yet.")).toBeVisible();
+
+    // EC-5: the console still works when the browser refuses to store.
+    await page.addInitScript(() => {
+      Storage.prototype.setItem = () => {
+        throw new DOMException("full", "QuotaExceededError");
+      };
+    });
+    await page.reload();
+    await page.getByRole("button", { name: "Query Console" }).click();
+    await expect(page.getByText("Your draft will not be kept")).toBeVisible();
+  });
+
   test("Spec 04 AC-7, AC-8, NFR-4, NFR-7: large result, safe CSV and large catalog", async ({ page }) => {
     const sqlInput = await openConsole(page, server.baseUrl, adminEmail, adminPassword);
 
@@ -619,6 +671,15 @@ test.describe.serial("Calma Spec 01 M1–M2 Browser E2E QA", () => {
     expect(fs.readFileSync(file, "utf8")).toBe('t,q,n,d\r\n\'=1+1,"a,""b""\nc",,-5\r\n');
     await page.locator("tbody td").first().press("Enter");
     await expect(page.getByRole("dialog", { name: "Cell value" })).toContainText("=1+1");
+    // Over plain HTTP there is no Clipboard API, so the fallback has to work
+    // from inside the modal dialog too.
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+    await page.evaluate(async () => {
+      await navigator.clipboard.writeText("before");
+      navigator.clipboard.writeText = () => Promise.reject(new Error("not available"));
+    });
+    await page.getByRole("button", { name: "Copy value" }).click();
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("=1+1");
     await page.getByRole("button", { name: "Close" }).click();
 
     // AC-7: 7^6 = 117,649 source rows, 10 columns, limit 50,000.

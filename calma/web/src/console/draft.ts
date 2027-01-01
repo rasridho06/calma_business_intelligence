@@ -11,6 +11,7 @@ export interface ConsoleDraft {
 }
 
 export const ROW_LIMITS = [100, 1_000, 10_000, 50_000];
+export const TIMEOUT_SECONDS = [5, 10, 30, 60];
 export const EMPTY_DRAFT: ConsoleDraft = {
   connectorId: "",
   sql: {},
@@ -26,8 +27,16 @@ export function loadDraft(userId: string): ConsoleDraft {
     if (typeof raw !== "object" || raw === null) {
       return EMPTY_DRAFT;
     }
-    const draft = { ...EMPTY_DRAFT, ...(raw as Partial<ConsoleDraft>) };
-    return ROW_LIMITS.includes(draft.maxRows) ? draft : { ...draft, maxRows: 1_000 };
+    // The stored value is not trusted: an old or damaged draft must not break the screen.
+    const stored = raw as Partial<ConsoleDraft>;
+    return {
+      connectorId: typeof stored.connectorId === "string" ? stored.connectorId : "",
+      sql: typeof stored.sql === "object" && stored.sql !== null ? stored.sql : {},
+      maxRows: ROW_LIMITS.includes(stored.maxRows ?? 0) ? (stored.maxRows as number) : EMPTY_DRAFT.maxRows,
+      timeoutSeconds: TIMEOUT_SECONDS.includes(stored.timeoutSeconds ?? 0)
+        ? (stored.timeoutSeconds as number)
+        : EMPTY_DRAFT.timeoutSeconds,
+    };
   } catch {
     return EMPTY_DRAFT;
   }

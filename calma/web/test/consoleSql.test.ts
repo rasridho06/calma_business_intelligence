@@ -9,10 +9,12 @@ import { schemaCompletionSource, sql } from "@codemirror/lang-sql";
 import { EditorState } from "@codemirror/state";
 
 import type { DiscoveredTableDto } from "../src/api.ts";
+import { loadDraft } from "../src/console/draft.ts";
 import {
   completionConfig,
   dialectFor,
   errorOffset,
+  isNumericType,
   quoteIdentifier,
   runTarget,
   sortRows,
@@ -61,6 +63,17 @@ test("AC-8: escapes CSV and blocks formulas but not numbers", () => {
   );
   assert.equal(toDelimited([{ name: "n", arrowType: "Int64" }], [[-5]], "\t"), "n\r\n-5\r\n");
   assert.equal(toDelimited([{ name: "t", arrowType: "Utf8" }], [["@x"]], ","), "t\r\n'@x\r\n");
+});
+
+test("an interval is not a number", () => {
+  assert.ok(isNumericType("Int64") && isNumericType("Decimal") && isNumericType("Float32"));
+  assert.ok(!isNumericType("Interval"));
+});
+
+test("a damaged stored draft does not break the console", () => {
+  const stored = JSON.stringify({ sql: null, maxRows: 7, timeoutSeconds: "x" });
+  Object.assign(globalThis, { window: { localStorage: { getItem: () => stored } } });
+  assert.deepEqual(loadDraft("u"), { connectorId: "", sql: {}, maxRows: 1000, timeoutSeconds: 30 });
 });
 
 test("sorts numbers as numbers with NULL last", () => {
