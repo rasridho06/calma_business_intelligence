@@ -481,6 +481,16 @@ async fn spec04_ac_4_clickhouse_24_8_ends_an_abandoned_query_within_the_timeout(
     let ctx = EngineContext::new(&connector, secret, None);
     let caps = QueryCaps::new(3_000, 100, 1_048_576);
 
+    // FR-8: the console reads the position of a syntax error from this format.
+    let error = engine
+        .execute(&ctx, "SELECT 1 1 1", &caps)
+        .await
+        .expect_err("a syntax error");
+    assert!(
+        matches!(&error, EngineError::Upstream(message) if message.contains("(line 1, col ")),
+        "{error:?}"
+    );
+
     let client = reqwest::Client::new();
     let running = || async {
         client

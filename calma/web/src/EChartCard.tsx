@@ -11,6 +11,7 @@ import type { EChartsCoreOption } from "echarts/core";
 import { CanvasRenderer } from "echarts/renderers";
 
 import type { ChartType, QueryExecuteResponse } from "./api";
+import { isNumericType } from "./console/cells.ts";
 import { withSafeTooltip } from "./echartsSafety";
 
 echarts.use([
@@ -72,16 +73,6 @@ function formatDisplay(value: unknown): string {
   return String(value);
 }
 
-function isNumericArrowType(arrowType: string): boolean {
-  const lower = arrowType.toLowerCase();
-  return (
-    lower.includes("int") ||
-    lower.includes("float") ||
-    lower.includes("double") ||
-    lower.includes("decimal")
-  );
-}
-
 function inferColumnSplit(data: QueryExecuteResponse): {
   dimIdx: number | null;
   metricIndices: number[];
@@ -96,7 +87,7 @@ function inferColumnSplit(data: QueryExecuteResponse): {
   const metricIndices: number[] = [];
   let dimIdx: number | null = null;
   data.columns.forEach((col, idx) => {
-    if (isNumericArrowType(col.arrowType)) {
+    if (isNumericType(col.arrowType)) {
       metricIndices.push(idx);
     } else if (dimIdx === null) {
       dimIdx = idx;

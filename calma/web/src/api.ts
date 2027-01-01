@@ -281,7 +281,7 @@ function isErrorEnvelope(body: unknown): body is ErrorEnvelope {
 /**
  * Perform an API request with an enforced `AbortSignal` timeout.
  */
-async function request<T>(
+export async function request<T>(
   path: string,
   init?: RequestInit,
   timeoutMs: number = DEFAULT_REQUEST_TIMEOUT_MS,
@@ -306,39 +306,41 @@ async function request<T>(
 
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
 
-  let response: Response;
   try {
-    response = await fetch(`${API_BASE}${path}`, {
-      ...init,
-      headers,
-      credentials: "include",
-      signal: controller.signal,
-    });
-  } catch (cause) {
-    if (cause instanceof DOMException && cause.name === "AbortError") {
-      throw new ApiError("REQUEST_TIMEOUT", "the request timed out", 408);
+    let response: Response;
+    try {
+      response = await fetch(`${API_BASE}${path}`, {
+        ...init,
+        headers,
+        credentials: "include",
+        signal: controller.signal,
+      });
+    } catch (cause) {
+      if (cause instanceof DOMException && cause.name === "AbortError") {
+        throw new ApiError("REQUEST_TIMEOUT", "the request timed out", 408);
+      }
+      throw cause;
+    } finally {
+      window.clearTimeout(timer);
     }
-    throw cause;
+
+    if (!response.ok) {
+      throw await toApiError(response);
+    }
+
+    if (response.status === 204) {
+      return undefined as T;
+    }
+
+    const text = await response.text();
+    if (text.length === 0) {
+      return undefined as T;
+    }
+    return JSON.parse(text) as T;
   } finally {
-    window.clearTimeout(timer);
-    if (externalSignal) {
-      externalSignal.removeEventListener("abort", onExternalAbort);
-    }
+    // Kept until the body has arrived, so Cancel stops a large download too.
+    externalSignal?.removeEventListener("abort", onExternalAbort);
   }
-
-  if (!response.ok) {
-    throw await toApiError(response);
-  }
-
-  if (response.status === 204) {
-    return undefined as T;
-  }
-
-  const text = await response.text();
-  if (text.length === 0) {
-    return undefined as T;
-  }
-  return JSON.parse(text) as T;
 }
 
 async function toApiError(response: Response): Promise<ApiError> {

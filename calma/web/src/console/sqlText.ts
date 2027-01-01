@@ -4,6 +4,9 @@ import type { CompletionSource } from "@codemirror/autocomplete";
 import { PostgreSQL, SQLDialect, StandardSQL } from "@codemirror/lang-sql";
 
 import type { DiscoveredTableDto } from "../api.ts";
+import { isNumericType } from "./cells.ts";
+
+export { isNumericType };
 
 export interface ConnectorShape {
   type: string;
@@ -15,12 +18,14 @@ export interface ConnectorShape {
 const CLICKHOUSE = SQLDialect.define({
   ...StandardSQL.spec,
   backslashEscapes: true,
+  doubleDollarQuotedStrings: true,
   identifierQuotes: '`"',
   keywords: `${PostgreSQL.spec.keywords} prewhere final sample settings format global array engine`,
   types: `${PostgreSQL.spec.types} string uint8 uint16 uint32 uint64 int8 int16 int32 int64 float32 float64 datetime64 lowcardinality nullable`,
 });
 const DATAFUSION = SQLDialect.define({
   ...StandardSQL.spec,
+  doubleDollarQuotedStrings: true,
   keywords: `${PostgreSQL.spec.keywords} exclude replace qualify`,
   types: `${PostgreSQL.spec.types}`,
 });
@@ -41,13 +46,22 @@ function defaultSchema(connector: ConnectorShape): string {
   return connector.type === "clickhouse" ? (connector.database ?? "default") : (connector.schema ?? "public");
 }
 
-/** The quoted table name, with its schema only when the source needs it. */
-export function tableReference(
-  table: Pick<DiscoveredTableDto, "schemaName" | "name">,
-  connector: ConnectorShape,
-): string {
-  const name = quoteIdentifier(table.name, connector.type);
-  return table.schemaName === defaultSchema(connector)
+/** DataFusion registers an upload under its lower-case name. */
+const storedName = (name: string, connectorType: string): string =>
+  connectorType === "local_file" ? name.toLowerCase() : name;
+
+type TableName = Pick<DiscoveredTableDto, "schemaName" | "name">;
+
+/**
+ * The quoted table name, with its schema when the source needs it or when
+ * another of `all` has the same name, because the guard checks every match.
+ */
+export function tableReference(table: TableName, connector: ConnectorShape, all: TableName[] = []): string {
+  const name = quoteIdentifier(storedName(table.name, connector.type), connector.type);
+  const ambiguous = all.some(
+    (other) => other.schemaName !== table.schemaName && other.name.toLowerCase() === table.name.toLowerCase(),
+  );
+  return table.schemaName === defaultSchema(connector) && !ambiguous
     ? name
     : `${quoteIdentifier(table.schemaName, connector.type)}.${name}`;
 }
@@ -76,28 +90,42 @@ export function runTarget(
   if (selected.text !== "") {
     return { ...selected, isSelection: true };
   }
-  let found: { text: string; from: number } | null = null;
-  for (let node = dialect.language.parser.parse(doc).topNode.firstChild; node; node = node.nextSibling) {
+  // The tokenizer reads `*--` as one operator. The copy that is parsed gets a
+  // digit there instead, so every offset stays the same.
+  const parsed = doc.replace(/(?<!\/)[*+<>=~!@%^&|?](?=--|\/\*)/g, "1");
+  const lineStart = doc.lastIndexOf("\n", selectionFrom - 1) + 1;
+  const lineEnd = doc.indexOf("\n", selectionFrom);
+  const line = doc.slice(lineStart, lineEnd < 0 ? doc.length : lineEnd).trim();
+  const onComment = /^(--|\/\*|#)/.test(line);
+  let found: { text: string; from: number; to: number } | null = null;
+  for (let node = dialect.language.parser.parse(parsed).topNode.firstChild; node; node = node.nextSibling) {
     if (node.name !== "Statement") {
       continue;
     }
+    const statement = { ...trimmedAt(doc.slice(node.from, node.to).replace(/;\s*$/, ""), node.from), to: node.to };
+    if (statement.text === "") {
+      continue;
+    }
     if (found !== null && node.from > selectionFrom) {
+      // A comment or the indent before a statement belongs to that statement.
+      const startsHere = (lineEnd < 0 || node.from < lineEnd) && node.from >= lineStart;
+      if (found.to <= lineStart && (onComment || startsHere)) {
+        found = statement;
+      }
       break;
     }
-    const statement = trimmedAt(doc.slice(node.from, node.to).replace(/;\s*$/, ""), node.from);
-    if (statement.text !== "") {
-      found = statement;
-    }
+    found = statement;
   }
-  return found === null ? null : { ...found, isSelection: false };
+  return found === null ? null : { text: found.text, from: found.from, isSelection: false };
 }
 
 /**
  * Offset in `sent` of the position a parser message names
- * (`at Line: n, Column: m`, 1-based, column counted in characters).
+ * (`at Line: n, Column: m` from the parser, `(line n, col m)` from ClickHouse;
+ * 1-based, column counted in characters).
  */
 export function errorOffset(message: string, sent: string): number | null {
-  const match = /at Line: (\d+), Column: (\d+)/.exec(message);
+  const match = /(?:at Line: |\(line )(\d+), (?:Column: |col )(\d+)/.exec(message);
   if (match === null) {
     return null;
   }
@@ -111,8 +139,6 @@ export function errorOffset(message: string, sent: string): number | null {
   const column = Array.from(text).slice(0, Math.max(0, Number(match[2]) - 1)).join("").length;
   return before + column;
 }
-
-export const isNumericType = (arrowType: string): boolean => /^(U?Int\d|Float\d|Decimal)/.test(arrowType);
 
 /**
  * CSV (RFC 4180) or tab-separated text. Text that a spreadsheet would read as a
@@ -139,10 +165,36 @@ export function toDelimited(
 }
 
 const collator = new Intl.Collator(undefined, { numeric: true });
+const INTEGER = /^-?\d+$/;
+
+/** Text that orders the way the values do. */
+function sortText(value: unknown, isTime: boolean): string {
+  if (typeof value === "object") {
+    return JSON.stringify(value);
+  }
+  // `10:00:00` and `10:00:00.5` only compare when both have nine digits.
+  return isTime
+    ? String(value).replace(/(\d\d:\d\d:\d\d)(\.\d+)?/, (_, time: string, fraction = ".") => time + fraction.padEnd(10, "0"))
+    : String(value);
+}
+
+function compare(x: unknown, y: unknown, numeric: boolean, isTime: boolean): number {
+  if (!numeric) {
+    return collator.compare(sortText(x, isTime), sortText(y, isTime));
+  }
+  // Integers beyond 2^53 arrive as text and must not pass through a double.
+  if (INTEGER.test(String(x)) && INTEGER.test(String(y))) {
+    const a = BigInt(String(x));
+    const b = BigInt(String(y));
+    return a < b ? -1 : a > b ? 1 : 0;
+  }
+  return Number(x) - Number(y);
+}
 
 /** A sorted copy of `rows` by one column; `NULL` always last (FR-10). */
 export function sortRows(rows: unknown[][], column: number, arrowType: string, descending: boolean): unknown[][] {
   const numeric = isNumericType(arrowType);
+  const isTime = /^Time/.test(arrowType);
   const direction = descending ? -1 : 1;
   return [...rows].sort((a, b) => {
     const x = a[column];
@@ -150,7 +202,7 @@ export function sortRows(rows: unknown[][], column: number, arrowType: string, d
     if (x === null || y === null) {
       return x === y ? 0 : x === null ? 1 : -1;
     }
-    return direction * (numeric ? Number(x) - Number(y) : collator.compare(String(x), String(y)));
+    return direction * compare(x, y, numeric, isTime);
   });
 }
 
@@ -163,9 +215,22 @@ export function completionConfig(
   const visible = tables.filter((t) => isAdmin || t.isQueryable);
   // `lang-sql` splits namespace keys on dots that are not escaped.
   const key = (name: string): string => name.replaceAll(".", "\\.");
-  const schema: Record<string, Record<string, string[]>> = {};
+  // Its own quoting skips reserved words and does not escape, so names are
+  // always quoted here. shortcut: after a typed quote `lang-sql` uses the bare
+  // label, so a name that contains that quote is not escaped there.
+  const entry = (label: string, type: string, name = label) => ({
+    label,
+    type,
+    apply: quoteIdentifier(name, connector.type),
+  });
+  type Level = ReturnType<typeof entry>;
+  const schema: Record<string, { self: Level; children: Record<string, { self: Level; children: Level[] }> }> = {};
   for (const table of visible) {
-    (schema[key(table.schemaName)] ??= {})[key(table.name)] = table.columns.map((c) => c.name);
+    const level = (schema[key(table.schemaName)] ??= { self: entry(table.schemaName, "type"), children: {} });
+    level.children[key(table.name)] = {
+      self: entry(table.name, "type", storedName(table.name, connector.type)),
+      children: table.columns.map((c) => entry(c.name, "property")),
+    };
   }
   return {
     schema,
@@ -191,7 +256,7 @@ function columnSource(tables: DiscoveredTableDto[], connectorType: string): Comp
     label,
     type: "property",
     detail: names.length > 3 ? `${names.length} tables` : names.join(", "),
-    ...(/^[a-z_][a-z0-9_]*$/.test(label) ? {} : { apply: quoteIdentifier(label, connectorType) }),
+    apply: quoteIdentifier(label, connectorType),
   }));
   return (context) => {
     const word = context.matchBefore(/\w*/);
@@ -205,4 +270,10 @@ function columnSource(tables: DiscoveredTableDto[], connectorType: string): Comp
     }
     return { from: word.from, options, validFor: /^\w*$/ };
   };
+}
+
+/** `line L, column C` of `offset`, counted in characters. */
+export function positionLabel(doc: string, offset: number): string {
+  const before = doc.slice(0, offset).split("\n");
+  return `line ${before.length}, column ${Array.from(before[before.length - 1] ?? "").length + 1}`;
 }

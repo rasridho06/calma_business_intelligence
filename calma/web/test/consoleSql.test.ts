@@ -9,12 +9,14 @@ import { schemaCompletionSource, sql } from "@codemirror/lang-sql";
 import { EditorState } from "@codemirror/state";
 
 import type { DiscoveredTableDto } from "../src/api.ts";
-import { loadDraft } from "../src/console/draft.ts";
+import { request } from "../src/api.ts";
+import { loadDraft, saveDraft } from "../src/console/draft.ts";
 import {
   completionConfig,
   dialectFor,
   errorOffset,
   isNumericType,
+  positionLabel,
   quoteIdentifier,
   runTarget,
   sortRows,
@@ -121,4 +123,121 @@ test("FR-3: an editor is not offered blocked tables or their columns", () => {
   assert.ok(!complete("SELECT * FROM ", 14).includes("salaries"));
   assert.ok(!complete("SELECT pa", 9).includes("pay"));
   assert.ok(complete("SELECT pa", 9, true).includes("pay"));
+});
+
+const storage = (entries: Record<string, string>) =>
+  Object.assign(globalThis, {
+    window: {
+      localStorage: {
+        getItem: (key: string) => entries[key] ?? null,
+        setItem: (key: string, value: string) => void (entries[key] = value),
+      },
+    },
+  });
+
+test("a stored draft keeps only texts", () => {
+  storage({ "calma.console.u": JSON.stringify({ connectorId: "c", sql: { c: 5, d: "SELECT 1" } }) });
+  assert.deepEqual(loadDraft("u").sql, { d: "SELECT 1" });
+});
+
+test("saving keeps the text another tab wrote for another connector", () => {
+  const entries = { "calma.console.u": JSON.stringify({ connectorId: "b", sql: { a: "old a", b: "new b" } }) };
+  storage(entries);
+  saveDraft("u", { connectorId: "a", sql: { a: "new a", b: "stale b" }, maxRows: 1000, timeoutSeconds: 30 });
+  assert.deepEqual(loadDraft("u").sql, { a: "new a", b: "new b" });
+});
+
+test("timestamps with different fraction lengths sort by time", () => {
+  for (const [type, suffix] of [["Timestamp", "+00:00"], ["Timestamp(µs)", ""], ["Time64", ""]] as const) {
+    const day = type === "Time64" ? "" : "2026-12-01T";
+    const values = ["10:00:00", "10:00:00.123456", "10:00:00.500"].map((t) => `${day}${t}${suffix}`);
+    const rows = [[values[2]], [values[0]], [values[1]]];
+    assert.deepEqual(sortRows(rows, 0, type, false), values.map((v) => [v]), type);
+  }
+});
+
+test("large integers sort exactly and wrapped types keep their kind", () => {
+  const rows = [["9007199254740993"], [2], ["9007199254740992"]];
+  assert.deepEqual(sortRows(rows, 0, "UInt64", false), [[2], ["9007199254740992"], ["9007199254740993"]]);
+  assert.deepEqual(sortRows([["-1"], ["-3"]], 0, "Dictionary(Int32, Int64)", false), [["-3"], ["-1"]]);
+  assert.deepEqual(sortRows([[{ k: "b" }], [{ k: "a" }]], 0, "Utf8", false), [[{ k: "a" }], [{ k: "b" }]]);
+});
+
+test("$$ strings do not split on any dialect", () => {
+  for (const type of ["postgres", "clickhouse", "local_file"]) {
+    assert.equal(at("SELECT $$a;b$$; SELECT 2", 2, dialectFor(type)), "SELECT $$a;b$$", type);
+  }
+});
+
+test("a comment directly after an operator is still a comment", () => {
+  assert.equal(at("SELECT *-- all; columns\nFROM t; SELECT 2", 2), "SELECT *-- all; columns\nFROM t");
+  assert.equal(at("SELECT 1+/* ; */2; SELECT 2", 2), "SELECT 1+/* ; */2");
+});
+
+test("a cursor in the comment or indent before a statement runs that statement", () => {
+  const doc = "SELECT 1;\n-- monthly\n  SELECT 2;\n";
+  assert.equal(at(doc, doc.indexOf("monthly")), "SELECT 2");
+  assert.equal(at(doc, doc.indexOf("  SELECT 2")), "SELECT 2");
+  assert.equal(at(doc, doc.length), "SELECT 2");
+  assert.equal(at("SELECT 1;\n\nSELECT 2", 10), "SELECT 1");
+  assert.equal(at("SELECT 1; -- first\nSELECT 2", 15), "SELECT 1");
+});
+
+test("reads the position of a ClickHouse message and labels it", () => {
+  assert.equal(errorOffset("failed at position 8 (end of query) (line 2, col 3): x", "ab\ncdef"), 5);
+  assert.equal(positionLabel("ab\n😀cdef", 5), "line 2, column 2");
+});
+
+test("table references work for uploads and for names found twice", () => {
+  const upload = { type: "local_file", database: null, schema: null };
+  assert.equal(tableReference({ schemaName: "public", name: "Sales" }, upload), '"sales"');
+  const pgc = { type: "postgres", database: "db", schema: null };
+  const twins = [
+    { schemaName: "public", name: "orders" },
+    { schemaName: "archive", name: "Orders" },
+  ];
+  assert.equal(tableReference(twins[0]!, pgc, twins), '"public"."orders"');
+});
+
+test("EC-3: completion quotes and escapes names", () => {
+  const config = completionConfig(
+    [table("order", true, ["user", 'we"ird'])],
+    { type: "postgres", database: "db", schema: null },
+    true,
+  );
+  const state = (doc: string) => EditorState.create({ doc, extensions: [sql({ dialect: pg })] });
+  const applies = (doc: string) =>
+    [schemaCompletionSource({ ...config, dialect: pg }), config.columns].flatMap((source) =>
+      ((source(new CompletionContext(state(doc), doc.length, true)) as CompletionResult | null)?.options ?? []).map(
+        (o) => o.apply ?? o.label,
+      ),
+    );
+  assert.ok(applies("SELECT * FROM ").includes('"order"'));
+  assert.ok(applies("SELECT ").includes('"user"'));
+  assert.ok(applies('SELECT * FROM "order" o WHERE o.').includes('"we""ird"'));
+});
+
+test("FR-6: cancelling also stops a response body that is still arriving", async () => {
+  let aborted = false;
+  Object.assign(globalThis, {
+    window: { setTimeout, clearTimeout },
+    fetch: async (_: string, init: { signal: AbortSignal }) => ({
+      ok: true,
+      status: 200,
+      text: () =>
+        new Promise((resolve, reject) => {
+          const done = setTimeout(() => resolve("{}"), 200);
+          init.signal.addEventListener("abort", () => {
+            aborted = true;
+            clearTimeout(done);
+            reject(new DOMException("aborted", "AbortError"));
+          });
+        }),
+    }),
+  });
+  const controller = new AbortController();
+  const pending = request("/x", { signal: controller.signal });
+  setTimeout(() => controller.abort(), 20);
+  await pending.catch(() => {});
+  assert.ok(aborted);
 });

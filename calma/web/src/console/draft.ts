@@ -12,7 +12,7 @@ export interface ConsoleDraft {
 
 export const ROW_LIMITS = [100, 1_000, 10_000, 50_000];
 export const TIMEOUT_SECONDS = [5, 10, 30, 60];
-export const EMPTY_DRAFT: ConsoleDraft = {
+const EMPTY_DRAFT: ConsoleDraft = {
   connectorId: "",
   sql: {},
   maxRows: 1_000,
@@ -31,7 +31,9 @@ export function loadDraft(userId: string): ConsoleDraft {
     const stored = raw as Partial<ConsoleDraft>;
     return {
       connectorId: typeof stored.connectorId === "string" ? stored.connectorId : "",
-      sql: typeof stored.sql === "object" && stored.sql !== null ? stored.sql : {},
+      sql: Object.fromEntries(
+        Object.entries(stored.sql ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+      ),
       maxRows: ROW_LIMITS.includes(stored.maxRows ?? 0) ? (stored.maxRows as number) : EMPTY_DRAFT.maxRows,
       timeoutSeconds: TIMEOUT_SECONDS.includes(stored.timeoutSeconds ?? 0)
         ? (stored.timeoutSeconds as number)
@@ -42,15 +44,28 @@ export function loadDraft(userId: string): ConsoleDraft {
   }
 }
 
-/** Returns `false` when the browser refuses to store the draft. */
+/**
+ * Only the text of the current connector is written over the stored one, so a
+ * second tab keeps the texts of the others. Returns `false` when the browser
+ * refuses to store the draft.
+ */
 export function saveDraft(userId: string, draft: ConsoleDraft): boolean {
   try {
-    window.localStorage.setItem(key(userId), JSON.stringify(draft));
+    const sql = { ...loadDraft(userId).sql };
+    const own = draft.sql[draft.connectorId];
+    if (own !== undefined) {
+      sql[draft.connectorId] = own;
+    }
+    window.localStorage.setItem(key(userId), JSON.stringify({ ...draft, sql }));
     return true;
   } catch {
     return false;
   }
 }
+
+/** True when a `storage` event says another tab removed this user's draft. */
+export const isDraftRemoval = (event: StorageEvent, userId: string): boolean =>
+  event.key === key(userId) && event.newValue === null;
 
 export function clearDraft(userId: string): void {
   try {

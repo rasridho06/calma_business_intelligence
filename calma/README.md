@@ -11,7 +11,7 @@ runtime dependency on Node.js. Spec 02 adds dbt projects and data contracts
 (section 8d); only *running* dbt needs Python.
 
 This document is the operator/developer guide for Spec 01 (Milestones M1–M4),
-Spec 02 (Milestones M1–M3a), and Spec 03. The dbt view in the SPA (M3b) and column
+Spec 02 (Milestones M1–M3a), Spec 03, and Spec 04 (QC-1). The dbt view in the SPA (M3b) and column
 lineage (M3c) are planned but **not implemented**.
 
 ---
@@ -311,7 +311,8 @@ Admins and editors get a SQL editor with highlighting, a searchable schema brows
 - The draft text, connector, row limit and timeout are kept in the browser per user and removed on sign-out.
 - Row limits above `CALMA_QUERY_MAX_ROWS` (10,000 by default) are cut to it, and the console says so. A result larger than `CALMA_QUERY_MAX_BYTES` is an error, not a partial result. Raise both variables to page through 50,000 rows.
 - **Cancel** stops waiting. The database ends the query at the timeout at the latest; Calma does not send a cancel command to it.
-- An error position is marked only for parser messages (`at Line: n, Column: m`), not for errors raised by the database.
+- An error position is marked when the message names a line and column: parser messages (`at Line: n, Column: m`) and ClickHouse syntax errors (`(line n, col m)`). PostgreSQL errors carry no position here.
+- Integers beyond 2^53 are sent as text, in query results and chart data, because a browser would round them.
 - Query history and saved queries are not built yet (Spec 04, QC-2).
 
 ---

@@ -65,7 +65,7 @@ export const SchemaBrowser = memo(function SchemaBrowser({
                       return (
                         <li key={table.id}>
                           {blocked ? (
-                            <div className="flex justify-between gap-2 px-1 py-0.5 text-slate-400">
+                            <div className="flex justify-between gap-2 px-1 py-0.5 text-slate-500">
                               <span className="truncate">🔒 {table.name}</span>
                               <span>not available</span>
                             </div>
@@ -75,6 +75,7 @@ export const SchemaBrowser = memo(function SchemaBrowser({
                                 type="button"
                                 aria-expanded={open}
                                 aria-label={`Columns of ${table.name}`}
+                                disabled={needle !== ""} // A search shows its matches open.
                                 onClick={() => setToggled((t) => ({ ...t, [table.id]: !open }))}
                                 className="w-4 text-slate-500"
                               >
@@ -83,13 +84,13 @@ export const SchemaBrowser = memo(function SchemaBrowser({
                               <button
                                 type="button"
                                 title="Insert into the editor"
-                                onClick={() => onInsert(tableReference(table, connector))}
+                                onClick={() => onInsert(tableReference(table, connector, tables))}
                                 className="min-w-0 flex-1 truncate rounded px-1 py-0.5 text-left font-semibold text-slate-800 hover:bg-indigo-50"
                               >
                                 {table.name}
                               </button>
                               {table.rowCount !== null && (
-                                <span className="text-slate-400">{table.rowCount.toLocaleString()} rows</span>
+                                <span className="text-slate-500">{table.rowCount.toLocaleString("en-US")} rows</span>
                               )}
                             </div>
                           )}
@@ -107,7 +108,7 @@ export const SchemaBrowser = memo(function SchemaBrowser({
                                       {column.name}
                                       {column.isPrimaryKey && <span className="ml-1 text-amber-700">PK</span>}
                                     </span>
-                                    <span className="text-slate-400">{column.dataType}</span>
+                                    <span className="text-slate-500">{column.dataType}</span>
                                   </button>
                                 </li>
                               ))}

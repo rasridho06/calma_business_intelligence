@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 
 import {
@@ -417,10 +417,10 @@ function UsersPanel({ user }: { user: UserDto }): React.JSX.Element {
   );
 }
 
-/** The application shell. */
 // The query console brings the code editor, so it is loaded on first use (NFR-3).
 const QueryConsole = lazy(() => import("./QueryConsole").then((m) => ({ default: m.QueryConsole })));
 
+/** The application shell. */
 export function App(): React.JSX.Element {
   const [sessionState, setSessionState] = useState<SessionState>("loading");
   const [user, setUser] = useState<UserDto | null>(null);
@@ -456,10 +456,19 @@ export function App(): React.JSX.Element {
     }
   }, [user, canWrite, activeTab]);
 
+  // The sign-in screen unmounts BI Studio, whose uncommitted changes live only in memory.
+  const biDirty = useRef(false);
+  const onBiDirtyChange = useCallback((dirty: boolean) => {
+    biDirty.current = dirty;
+  }, []);
   const onSessionExpired = useCallback(() => {
+    if (biDirty.current) {
+      return false;
+    }
     setUser(null);
     setSessionState("anonymous");
     setSessionError("Your session expired. Sign in again. Your query draft is kept.");
+    return true;
   }, []);
 
   const showActivity = (target: ActivityTarget) => {
@@ -678,6 +687,7 @@ export function App(): React.JSX.Element {
                   <button
                     type="button"
                     onClick={() => setActiveTab("connectors")}
+                    aria-current={activeTab === "connectors" ? "page" : undefined}
                     className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
                       activeTab === "connectors"
                         ? "bg-indigo-600 text-white"
@@ -689,6 +699,7 @@ export function App(): React.JSX.Element {
                   <button
                     type="button"
                     onClick={() => setActiveTab("pipelines")}
+                    aria-current={activeTab === "pipelines" ? "page" : undefined}
                     className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
                       activeTab === "pipelines"
                         ? "bg-indigo-600 text-white"
@@ -700,6 +711,7 @@ export function App(): React.JSX.Element {
                   <button
                     type="button"
                     onClick={() => setActiveTab("query")}
+                    aria-current={activeTab === "query" ? "page" : undefined}
                     className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
                       activeTab === "query"
                         ? "bg-indigo-600 text-white"
@@ -714,6 +726,7 @@ export function App(): React.JSX.Element {
                       setBiOpened(true);
                       setActiveTab("bi");
                     }}
+                    aria-current={activeTab === "bi" ? "page" : undefined}
                     className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
                       activeTab === "bi"
                         ? "bg-indigo-600 text-white"
@@ -727,6 +740,7 @@ export function App(): React.JSX.Element {
               <button
                 type="button"
                 onClick={() => setActiveTab("dashboards")}
+                aria-current={activeTab === "dashboards" || !canWrite ? "page" : undefined}
                 className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
                   activeTab === "dashboards" || !canWrite
                     ? "bg-indigo-600 text-white"
@@ -741,6 +755,7 @@ export function App(): React.JSX.Element {
                   <button
                     type="button"
                     onClick={() => setActiveTab("schedules")}
+                    aria-current={activeTab === "schedules" ? "page" : undefined}
                     className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
                       activeTab === "schedules"
                         ? "bg-indigo-600 text-white"
@@ -752,6 +767,7 @@ export function App(): React.JSX.Element {
                   <button
                     type="button"
                     onClick={() => setActiveTab("lineage")}
+                    aria-current={activeTab === "lineage" ? "page" : undefined}
                     className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
                       activeTab === "lineage"
                         ? "bg-indigo-600 text-white"
@@ -766,6 +782,7 @@ export function App(): React.JSX.Element {
                       setActivityTarget(null);
                       setActiveTab("activity");
                     }}
+                    aria-current={activeTab === "activity" ? "page" : undefined}
                     className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
                       activeTab === "activity"
                         ? "bg-indigo-600 text-white"
@@ -778,6 +795,7 @@ export function App(): React.JSX.Element {
                     <button
                       type="button"
                       onClick={() => setActiveTab("alerts")}
+                      aria-current={activeTab === "alerts" ? "page" : undefined}
                       className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
                         activeTab === "alerts"
                           ? "bg-indigo-600 text-white"
@@ -791,6 +809,7 @@ export function App(): React.JSX.Element {
                     <button
                       type="button"
                       onClick={() => setActiveTab("users")}
+                      aria-current={activeTab === "users" ? "page" : undefined}
                       className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
                         activeTab === "users"
                           ? "bg-indigo-600 text-white"
@@ -809,7 +828,7 @@ export function App(): React.JSX.Element {
         {(activeTab === "dashboards" || !canWrite) && <PublishedDashboardsView />}
         {canWrite && biOpened && (
           <div hidden={activeTab !== "bi"}>
-            <BiStudioPanel connectors={connectors} active={activeTab === "bi"} />
+            <BiStudioPanel connectors={connectors} active={activeTab === "bi"} onDirtyChange={onBiDirtyChange} />
           </div>
         )}
         {canWrite && activeTab === "connectors" && (

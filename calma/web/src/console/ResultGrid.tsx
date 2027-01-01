@@ -3,16 +3,10 @@ import { memo, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 
 import type { QueryExecuteResponse } from "../api.ts";
+import { formatCell } from "./cells.ts";
 import { sortRows, toDelimited } from "./sqlText.ts";
 
 const PAGE_SIZE = 100;
-
-function formatCell(value: unknown): string {
-  if (value === null || value === undefined) {
-    return "NULL";
-  }
-  return typeof value === "object" ? JSON.stringify(value) : String(value);
-}
 
 /** The Clipboard API exists only on HTTPS and localhost, so keep a fallback. */
 async function copyText(text: string): Promise<boolean> {
@@ -130,6 +124,7 @@ export const ResultGrid = memo(function ResultGrid({ result }: { result: QueryEx
 
       <div className="max-h-96 overflow-auto rounded-md border border-slate-200">
         <table className="w-full border-collapse text-left">
+          <caption className="sr-only">Query result. Press Enter on a cell to see its full value.</caption>
           <thead className="sticky top-0 bg-slate-50">
             <tr className="border-b border-slate-200">
               {result.columns.map((column, i) => (
@@ -159,7 +154,7 @@ export const ResultGrid = memo(function ResultGrid({ result }: { result: QueryEx
                       open(r, c);
                     }}
                     className={`max-w-xs cursor-pointer truncate px-3 py-1.5 font-mono focus:outline-2 focus:outline-indigo-600 ${
-                      value === null ? "italic text-slate-400" : "text-slate-800"
+                      value === null ? "italic text-slate-500" : "text-slate-800"
                     }`}
                   >
                     {formatCell(value)}
@@ -174,7 +169,7 @@ export const ResultGrid = memo(function ResultGrid({ result }: { result: QueryEx
       {rows.length > 0 && (
         <div className="flex items-center justify-between gap-2 text-slate-600">
           <span>
-            Rows {(first + 1).toLocaleString()}–{(first + shown.length).toLocaleString()} of {rows.length.toLocaleString()}
+            Rows {(first + 1).toLocaleString("en-US")}–{(first + shown.length).toLocaleString("en-US")} of {rows.length.toLocaleString("en-US")}
           </span>
           <span className="flex gap-2">
             <button type="button" className={button} disabled={page === 0} onClick={() => goTo(page - 1)}>
@@ -197,7 +192,9 @@ export const ResultGrid = memo(function ResultGrid({ result }: { result: QueryEx
               {formatCell(picked.value)}
             </pre>
             <div className="flex items-center justify-end gap-2">
-              <span className="text-slate-500">{note}</span>
+              <span role="status" className="text-slate-500">
+                {note}
+              </span>
               <button type="button" className={button} onClick={() => void copy(picked.value === null ? "" : formatCell(picked.value))}>
                 Copy value
               </button>

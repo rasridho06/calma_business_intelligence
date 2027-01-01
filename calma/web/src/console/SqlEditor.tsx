@@ -18,8 +18,8 @@ import type { completionConfig } from "./sqlText.ts";
 export interface SqlEditorHandle {
   selection(): { from: number; to: number };
   insert(text: string): void;
-  /** Mark the line and the token at `offset` until the text changes. */
-  markError(offset: number): void;
+  /** Mark the line and the token at `offset` until the text changes; `null` removes the mark. */
+  markError(offset: number | null): void;
 }
 
 const setError = StateEffect.define<number | null>();
@@ -59,7 +59,7 @@ const theme = [
       ".cm-scroller": { fontFamily: "ui-monospace, monospace", minHeight: "10rem", maxHeight: "24rem" },
       ".cm-content": { caretColor: "#fff" },
       ".cm-cursor": { borderLeftColor: "#fff" },
-      ".cm-gutters": { backgroundColor: "#0f172a", color: "#64748b", border: "none" },
+      ".cm-gutters": { backgroundColor: "#0f172a", color: "#94a3b8", border: "none" },
       ".cm-activeLine, .cm-activeLineGutter": { backgroundColor: "#1e293b66" },
       "&.cm-focused .cm-selectionBackground, .cm-selectionBackground": { backgroundColor: "#334155" },
       ".cm-errorLine": { backgroundColor: "#450a0a" },
@@ -74,7 +74,7 @@ const theme = [
       { tag: tags.keyword, color: "#a5b4fc" },
       { tag: [tags.string, tags.special(tags.string)], color: "#86efac" },
       { tag: [tags.number, tags.bool, tags.null], color: "#fcd34d" },
-      { tag: tags.comment, color: "#64748b" },
+      { tag: tags.comment, color: "#94a3b8" },
       { tag: tags.typeName, color: "#7dd3fc" },
     ]),
   ),
@@ -119,15 +119,16 @@ export function SqlEditor({
         doc: value,
         extensions: [
           Prec.highest(
-            keymap.of([
-              {
-                key: "Mod-Enter",
+            // `Mod` is only Cmd on a Mac, and the help text says Ctrl.
+            keymap.of(
+              ["Mod-Enter", "Ctrl-Enter"].map((key) => ({
+                key,
                 run: () => {
                   handlers.current.onRun();
                   return true;
                 },
-              },
-            ]),
+              })),
+            ),
           ),
           basicSetup,
           // The default type icons render as empty boxes with common system fonts.
@@ -156,7 +157,6 @@ export function SqlEditor({
     };
     // `value` is the initial text only. The editor owns the text afterwards, so a
     // late render can never overwrite typing; give it a `key` to load another draft.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {

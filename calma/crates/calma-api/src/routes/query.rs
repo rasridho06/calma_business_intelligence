@@ -8,6 +8,7 @@ use calma_core::config::{MAX_QUERY_BYTES, MAX_QUERY_ROWS, MAX_QUERY_TIMEOUT_MS};
 use calma_core::{ApiError, ErrorCode, QueryCaps};
 use calma_store::{ConnectorRepo, UserRole};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::middleware::{require_role, validation, AuthUser, ValidJson};
 use crate::state::AppState;
@@ -42,10 +43,41 @@ pub struct QueryColumnDto {
 #[serde(rename_all = "camelCase")]
 pub struct QueryExecuteResponse {
     pub columns: Vec<QueryColumnDto>,
-    pub rows: Vec<Vec<serde_json::Value>>,
+    /// Integers beyond 2^53 - 1 are strings, see [`browser_safe_rows`].
+    pub rows: Vec<Vec<Value>>,
     pub row_count: usize,
     pub truncated: bool,
     pub elapsed_ms: u64,
+}
+
+/// `Number.MAX_SAFE_INTEGER` of JavaScript.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+/// Turn integers that a browser would round into text. JSON numbers become
+/// doubles there, so a larger ID would be shown and exported as another one.
+pub(crate) fn browser_safe_rows(rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
+    rows.into_iter()
+        .map(|row| row.into_iter().map(browser_safe).collect())
+        .collect()
+}
+
+fn browser_safe(value: Value) -> Value {
+    match value {
+        Value::Number(number)
+            if number
+                .as_u64()
+                .or_else(|| number.as_i64().map(i64::unsigned_abs))
+                .is_some_and(|magnitude| magnitude > MAX_SAFE_INTEGER) =>
+        {
+            Value::String(number.to_string())
+        }
+        Value::Array(items) => items.into_iter().map(browser_safe).collect(),
+        Value::Object(fields) => fields
+            .into_iter()
+            .map(|(name, field)| (name, browser_safe(field)))
+            .collect(),
+        other => other,
+    }
 }
 
 /// Clamp client-requested query caps against both server config and hard `NFR-4` ceilings.
@@ -142,9 +174,40 @@ pub async fn execute_query(
             .into_iter()
             .map(|(name, arrow_type)| QueryColumnDto { name, arrow_type })
             .collect(),
-        rows: outcome.rows,
+        rows: browser_safe_rows(outcome.rows),
         row_count: outcome.row_count,
         truncated: outcome.truncated,
         elapsed_ms: outcome.elapsed_ms,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn integers_a_browser_would_round_become_text() {
+        let limit = 9_007_199_254_740_991_i64;
+        let rows = vec![vec![
+            json!(limit),
+            json!(limit + 1),
+            json!(-limit - 1),
+            json!(u64::MAX),
+            json!(1.5e300),
+            json!({ "id": [limit + 2] }),
+        ]];
+        assert_eq!(
+            browser_safe_rows(rows),
+            vec![vec![
+                json!(limit),
+                json!("9007199254740992"),
+                json!("-9007199254740992"),
+                json!("18446744073709551615"),
+                json!(1.5e300),
+                json!({ "id": ["9007199254740993"] }),
+            ]]
+        );
+    }
 }

@@ -1388,3 +1388,257 @@ test.describe.serial("Calma Spec 01B process tracking", () => {
     expect(pageErrors).toEqual([]);
   });
 });
+
+test.describe("Calma Spec 04 review fixes", () => {
+  let server: RunningServer;
+  const admin = { email: "review-admin@calma.local", password: "ReviewPass!2026" };
+  const editor = { email: "review-editor@calma.local", password: "ReviewPass!2026" };
+  const pattern = "**/api/v1/query/execute";
+
+  test.beforeAll(async ({ browser }) => {
+    server = await startCalmaServer();
+    const page = await browser.newPage();
+    const headers = { Origin: server.baseUrl };
+    const post = async (route: string, options: Record<string, unknown>) => {
+      const res = await page.request.post(`${server.baseUrl}/api/v1${route}`, { headers, ...options });
+      expect(res.ok(), await res.text()).toBe(true);
+    };
+    await post("/auth/bootstrap", {
+      data: { bootstrapToken: server.bootstrapToken, name: "Review Admin", ...admin },
+    });
+    await post("/auth/login", { data: admin });
+    await post("/users", { data: { ...editor, name: "Review Editor", role: "editor" } });
+    for (const [name, tableName, csv] of [
+      ["qa_big", "BigIds", "id,id_small\n9007199254740993,1\n9007199254740992,2\n"],
+      ["qa_other", "things", "thing\nbolt\n"],
+    ] as const) {
+      await post("/connectors/upload", {
+        multipart: { name, tableName, file: { name: "t.csv", mimeType: "text/csv", buffer: Buffer.from(csv) } },
+      });
+    }
+    await page.close();
+  });
+
+  test.afterAll(async () => {
+    await server?.stop();
+  });
+
+  const open = (page: Page, user = admin) => openConsole(page, server.baseUrl, user.email, user.password);
+  const runButton = (page: Page) => page.getByRole("button", { name: "Run", exact: true });
+
+  test("review C3: a table with capitals runs when clicked in the schema", async ({ page }) => {
+    const sqlInput = await open(page);
+    await sqlInput.fill("SELECT * FROM ");
+    await sqlInput.press("Control+End");
+    await page.getByRole("button", { name: "BigIds", exact: true }).click();
+    await expect(sqlInput).toHaveText('SELECT * FROM "bigids"');
+    await runButton(page).click();
+    await expect(page.locator("tbody tr")).toHaveCount(2);
+  });
+
+  test("review C1: integers beyond 2^53 are shown and downloaded exactly", async ({ page }) => {
+    const sqlInput = await open(page);
+    await sqlInput.fill("SELECT id FROM bigids ORDER BY id_small");
+    await runButton(page).click();
+    await expect(page.locator("tbody td").first()).toHaveText("9007199254740993");
+    const download = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Download CSV" }).click();
+    const file = await (await download).path();
+    expect(fs.readFileSync(file, "utf8")).toBe("id\r\n9007199254740993\r\n9007199254740992\r\n");
+    await page.locator("thead").getByRole("button").click();
+    await expect(page.locator("tbody td").first()).toHaveText("9007199254740992");
+  });
+
+  test("review C5: a double click on Run does not cancel the run", async ({ page }) => {
+    const sqlInput = await open(page);
+    await page.route(pattern, async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      await route.continue();
+    });
+    await sqlInput.fill("SELECT 7 AS once");
+    await runButton(page).dblclick();
+    await expect(page.locator("tbody")).toContainText("7");
+    await expect(page.getByText("Calma stopped waiting.")).toHaveCount(0);
+  });
+
+  test("review S1: a new run removes the earlier error mark", async ({ page }) => {
+    const sqlInput = await open(page);
+    await sqlInput.fill("SELECT 1 2;\nSELECT 2");
+    await sqlInput.press("Control+Home");
+    await sqlInput.press("Control+Enter");
+    await expect(page.locator(".cm-errorLine")).toHaveCount(1);
+    await sqlInput.press("Control+End");
+    await sqlInput.press("Control+Enter");
+    await expect(page.locator("tbody tr")).toHaveCount(1);
+    await expect(page.locator(".cm-errorLine")).toHaveCount(0);
+  });
+
+  test("review C4: signing out in one tab removes the draft everywhere", async ({ page }) => {
+    await open(page);
+    const other = await page.context().newPage();
+    await other.goto(server.baseUrl);
+    await other.getByRole("button", { name: "Query Console" }).click();
+    await other.getByLabel("SQL query").fill("SELECT 'secret_in_tab_b'");
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await expect(other.getByText("You signed out in another tab.")).toBeVisible();
+    await expect(other.getByLabel("SQL query")).toHaveCount(0);
+    expect(await other.evaluate(() => JSON.stringify(localStorage))).not.toContain("secret_in_tab_b");
+  });
+
+  test("review S7: the text of a lost connector moves to the one chosen", async ({ page }) => {
+    const sqlInput = await open(page);
+    const connector = page.getByLabel("Connector");
+    await connector.selectOption({ label: "qa_other (local_file)" });
+    await sqlInput.fill("SELECT 'other'");
+    await connector.selectOption({ label: "qa_big (local_file)" });
+    await sqlInput.fill("SELECT 'lost'");
+    await page.route("**/api/v1/connectors", async (route) => {
+      const response = await route.fetch();
+      const body = (await response.json()) as { name: string }[];
+      await route.fulfill({ response, json: body.filter((c) => c.name !== "qa_big") });
+    });
+    await page.reload();
+    await page.getByRole("button", { name: "Query Console" }).click();
+    await page.getByLabel("Connector").selectOption({ label: "qa_other (local_file)" });
+    await expect(sqlInput).toContainText("SELECT 'other'");
+    await expect(sqlInput).toContainText("SELECT 'lost'");
+  });
+
+  test("review lows: empty statement, unreadable answer and timeout say what happened", async ({ page }) => {
+    const sqlInput = await open(page);
+    await sqlInput.fill("-- nothing here");
+    await sqlInput.press("Control+Enter");
+    await expect(page.getByRole("alert")).toContainText("There is no statement to run here.");
+
+    await sqlInput.fill("SELECT 1");
+    await page.route(pattern, (route) => route.fulfill({ status: 200, body: "not json" }));
+    await runButton(page).click();
+    await expect(page.getByRole("alert")).toContainText("UNREADABLE_RESPONSE");
+    await page.unroute(pattern);
+
+    await page.route(pattern, (route) =>
+      route.fulfill({ status: 408, json: { error: { code: "REQUEST_TIMEOUT", message: "timed out" } } }),
+    );
+    await runButton(page).click();
+    await expect(page.getByRole("button", { name: "Run again" })).toBeVisible();
+  });
+
+  test("review C7: an expired session keeps uncommitted BI Studio changes", async ({ page }) => {
+    await open(page);
+    await page.getByRole("button", { name: "BI Studio" }).click();
+    await page.getByRole("button", { name: /^Datasets \(/ }).click();
+    await page.getByLabel("New dataset name").fill("Unsaved");
+    await page.getByRole("button", { name: "Add dataset" }).click();
+    await expect(page.getByTestId("dirty-badge")).toBeVisible();
+
+    await page.getByRole("button", { name: "Query Console" }).click();
+    await page.locator(".cm-content").fill("SELECT 1");
+    await page.route(pattern, (route) =>
+      route.fulfill({ status: 401, json: { error: { code: "UNAUTHORIZED", message: "expired" } } }),
+    );
+    await runButton(page).click();
+    await expect(page.getByRole("alert")).toContainText("Sign in again in a new tab");
+    await page.getByRole("button", { name: "BI Studio" }).click();
+    await expect(page.getByTestId("dirty-badge")).toBeVisible();
+  });
+
+  test("review C9: Ctrl+Enter also runs on a Mac", async ({ page }) => {
+    await page.addInitScript(() => Object.defineProperty(navigator, "platform", { get: () => "MacIntel" }));
+    const sqlInput = await open(page);
+    await sqlInput.fill("SELECT 3");
+    for (const key of ["Control+Enter", "Meta+Enter"]) {
+      expect(await sentSql(page, () => sqlInput.press(key))).toBe("SELECT 3");
+      await expect(runButton(page)).toBeEnabled();
+    }
+  });
+
+  test("review T4: the running timer is not announced every second", async ({ page }) => {
+    const sqlInput = await open(page);
+    await page.route(pattern, () => {});
+    await sqlInput.fill("SELECT 1");
+    await runButton(page).click();
+    await expect(page.getByText(/00:0\d/)).toBeVisible();
+    await expect(page.getByRole("status").filter({ hasText: /00:0\d/ })).toHaveCount(0);
+  });
+
+  test("review lows: menu state, Options, schema search and result names", async ({ page }) => {
+    const sqlInput = await open(page);
+    const menu = page.getByRole("navigation", { name: "Workspace sections" });
+    await expect(menu.getByRole("button", { name: "Query Console" })).toHaveAttribute("aria-current", "page");
+    await expect(menu.locator("[aria-current]")).toHaveCount(1);
+
+    await page.getByText("Options").click();
+    await page.getByLabel("Timeout (seconds)").press("Escape");
+    await expect(page.getByLabel("Timeout (seconds)")).toBeHidden();
+    await page.getByText("Options").click();
+    await page.getByRole("heading", { name: "Read-only SQL Query Console" }).click();
+    await expect(page.getByLabel("Timeout (seconds)")).toBeHidden();
+
+    await page.getByLabel("Search tables and columns").fill("id");
+    await expect(page.getByRole("button", { name: "Columns of BigIds" })).toBeDisabled();
+
+    await sqlInput.fill("SELECT id_small FROM bigids");
+    await runButton(page).click();
+    await expect(page.getByRole("table", { name: /Query result/ })).toBeVisible();
+    await page.locator("tbody td").first().press("Enter");
+    await page.getByRole("button", { name: "Copy value" }).click();
+    await expect(page.getByRole("dialog").getByRole("status")).toHaveText(/Copied|blocked/);
+  });
+
+  test("review S5: editor look, example, zero rows, equal column names, restart and users", async ({ page }) => {
+    const sqlInput = await open(page);
+    await expect(page.locator(".cm-lineNumbers")).toBeVisible();
+
+    await page.getByRole("button", { name: "Use this example" }).click();
+    await expect(sqlInput).toContainText('FROM "bigids"');
+    // The keyword is highlighted: it does not have the colour of plain text.
+    const colour = (text: string) =>
+      page.locator(".cm-line span", { hasText: text }).first().evaluate((node) => getComputedStyle(node).color);
+    expect(await colour("SELECT")).not.toBe(await page.locator(".cm-content").evaluate((n) => getComputedStyle(n).color));
+
+    await sqlInput.fill("SELECT 1 AS a WHERE false");
+    await runButton(page).click();
+    await expect(page.getByText("The query ran and returned no rows.")).toBeVisible();
+
+    await page.route(pattern, (route) =>
+      route.fulfill({
+        json: {
+          columns: [
+            { name: "x", arrowType: "Int64" },
+            { name: "x", arrowType: "Int64" },
+          ],
+          rows: [[1, 2]],
+          rowCount: 1,
+          truncated: false,
+          elapsedMs: 1,
+        },
+      }),
+    );
+    await runButton(page).click();
+    await expect(page.locator("tbody td")).toHaveText(["1", "2"]);
+    const download = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Download CSV" }).click();
+    expect(fs.readFileSync(await (await download).path(), "utf8")).toBe("x,x\r\n1,2\r\n");
+    await page.unroute(pattern);
+
+    // A selection on one connector must not label the button of the next.
+    await sqlInput.press("Control+a");
+    await expect(page.getByRole("button", { name: "Run selection" })).toBeVisible();
+    await page.getByLabel("Connector").selectOption({ label: "qa_other (local_file)" });
+    await expect(runButton(page)).toBeVisible();
+
+    // EC-10: the server goes away during a run.
+    await page.route(pattern, (route) => route.abort());
+    await sqlInput.fill("SELECT 'kept across restart'");
+    await runButton(page).click();
+    await expect(page.getByRole("alert")).toContainText("NETWORK_ERROR");
+    await page.reload();
+    await page.getByRole("button", { name: "Query Console" }).click();
+    await expect(sqlInput).toHaveText("SELECT 'kept across restart'");
+
+    // FR-7: drafts are per user.
+    await page.getByRole("button", { name: "Sign out" }).click();
+    const theirs = await open(page, editor);
+    await expect(theirs).toHaveText("");
+  });
+});

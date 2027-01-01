@@ -4,12 +4,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { ApiError, executeQuery } from "./api";
 import type { ConnectorDto, QueryExecuteResponse } from "./api";
-import { loadDraft, ROW_LIMITS, saveDraft, TIMEOUT_SECONDS } from "./console/draft.ts";
+import { isDraftRemoval, loadDraft, ROW_LIMITS, saveDraft, TIMEOUT_SECONDS } from "./console/draft.ts";
 import { ResultGrid } from "./console/ResultGrid";
 import { SchemaBrowser } from "./console/SchemaBrowser";
 import { SqlEditor } from "./console/SqlEditor";
 import type { SqlEditorHandle } from "./console/SqlEditor";
-import { completionConfig, dialectFor, errorOffset, runTarget, tableReference } from "./console/sqlText.ts";
+import { completionConfig, dialectFor, errorOffset, positionLabel, runTarget, tableReference } from "./console/sqlText.ts";
 
 type RunState =
   | { kind: "idle" }
@@ -42,13 +42,15 @@ export function QueryConsole({
   loading: boolean;
   userId: string;
   isAdmin: boolean;
-  onSessionExpired: () => void;
+  /** Shows the sign-in screen; `false` when that would lose unsaved work elsewhere. */
+  onSessionExpired: () => boolean;
 }): React.JSX.Element {
   const connected = connectors.filter((c) => c.status === "connected");
   const [draft, setDraft] = useState(() => loadDraft(userId));
   const [kept, setKept] = useState(true);
   const [state, setState] = useState<RunState>({ kind: "idle" });
   const [hasSelection, setHasSelection] = useState(false);
+  const [signedOut, setSignedOut] = useState(false);
 
   // The stored connector is not replaced when it is gone, so its text is not
   // run against another source by accident (EC-1).
@@ -73,6 +75,16 @@ export function QueryConsole({
   const runs = useRef(0);
 
   useEffect(() => setKept(saveDraft(userId, draft)), [userId, draft]);
+  // Signing out in another tab removes the draft; this tab must not write it again.
+  useEffect(() => {
+    const onStorage = (event: StorageEvent): void => {
+      if (isDraftRemoval(event, userId)) {
+        setSignedOut(true);
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [userId]);
   // Leaving the console stops waiting for the answer.
   useEffect(() => () => running.current?.abort(), []);
 
@@ -88,7 +100,11 @@ export function QueryConsole({
     running.current = null;
     setState({ kind: "idle" });
     setHasSelection(false);
-    setDraft((d) => ({ ...d, connectorId: id, sql: { ...d.sql, [id]: d.sql[id] ?? text } }));
+    // Another tab may have written a newer text for this connector.
+    const own = loadDraft(userId).sql[id] ?? draft.sql[id];
+    // The text of a connector that is gone can only be reached here, so it moves along (EC-1).
+    const sql = own === undefined ? text : selected === undefined && text.trim() !== "" ? `${own}\n\n${text}` : own;
+    setDraft((d) => ({ ...d, connectorId: id, sql: { ...d.sql, [id]: sql } }));
   }
 
   async function run(): Promise<void> {
@@ -97,7 +113,9 @@ export function QueryConsole({
     }
     const { from, to } = editor.current.selection();
     const target = runTarget(text, from, to, dialect);
+    editor.current.markError(null);
     if (target === null) {
+      setState({ kind: "error", code: "NOTHING_TO_RUN", message: "There is no statement to run here.", position: null });
       return;
     }
     const controller = new AbortController();
@@ -118,11 +136,26 @@ export function QueryConsole({
         return;
       }
       if (cause instanceof ApiError && cause.status === 401) {
-        onSessionExpired();
+        if (!onSessionExpired()) {
+          setState({
+            kind: "error",
+            code: cause.code,
+            message:
+              "Your session expired. Sign in again in a new tab, then run again. This page stays open because BI Studio has uncommitted changes.",
+            position: null,
+          });
+        }
         return;
       }
       if (!(cause instanceof ApiError)) {
-        setState({ kind: "error", code: NETWORK_ERROR, message: "The server could not be reached.", position: null });
+        // `fetch` reports a lost connection as a TypeError.
+        const lost = cause instanceof TypeError;
+        setState({
+          kind: "error",
+          code: lost ? NETWORK_ERROR : "UNREADABLE_RESPONSE",
+          message: lost ? "The server could not be reached." : "The answer of the server could not be read.",
+          position: null,
+        });
         return;
       }
       let position: string | null = null;
@@ -131,8 +164,7 @@ export function QueryConsole({
       if (offset !== null && latestText.current === text) {
         const at = target.from + offset;
         editor.current?.markError(at);
-        const before = text.slice(0, at).split("\n");
-        position = `line ${before.length}, column ${Array.from(before[before.length - 1] ?? "").length + 1}`;
+        position = positionLabel(text, at);
       }
       setState({ kind: "error", code: cause.code, message: cause.message, position });
     } finally {
@@ -146,6 +178,17 @@ export function QueryConsole({
     running.current?.abort();
     running.current = null;
     setState({ kind: "cancelled", timeoutSeconds });
+  }
+
+  if (signedOut) {
+    return (
+      <section className="rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
+        <h2 className="text-base font-semibold text-slate-900">Read-only SQL Query Console</h2>
+        <p className="mt-3 text-sm text-slate-700">
+          You signed out in another tab. Your query draft was removed. Reload this page to sign in again.
+        </p>
+      </section>
+    );
   }
 
   if (connected.length === 0) {
@@ -162,7 +205,7 @@ export function QueryConsole({
   }
 
   const example = selected?.tables.find((t) => isAdmin || t.isQueryable);
-  const exampleSql = example && selected ? `SELECT *\nFROM ${tableReference(example, selected)}\nLIMIT 10` : "SELECT 1 AS ok";
+  const exampleSql = example && selected ? `SELECT *\nFROM ${tableReference(example, selected, selected.tables)}\nLIMIT 10` : "SELECT 1 AS ok";
 
   return (
     <section className="flex flex-col gap-4 rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
@@ -213,9 +256,25 @@ export function QueryConsole({
                 </option>
               ))}
             </select>
-            <details className="relative">
+            <details
+              className="relative"
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.currentTarget.open = false;
+                  e.currentTarget.querySelector("summary")?.focus();
+                }
+              }}
+              onBlur={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget)) {
+                  e.currentTarget.open = false;
+                }
+              }}
+            >
               <summary className={`${control} cursor-pointer list-none`}>Options ▾</summary>
-              <div className="absolute right-0 z-10 mt-1 w-64 rounded-md border border-slate-300 bg-white p-3 text-xs text-slate-700 shadow-lg">
+              <div
+                tabIndex={-1}
+                className="absolute right-0 z-10 mt-1 w-64 rounded-md border border-slate-300 bg-white p-3 text-xs text-slate-700 shadow-lg"
+              >
                 <label className="flex flex-col gap-1 font-medium">
                   Timeout (seconds)
                   <select
@@ -233,7 +292,7 @@ export function QueryConsole({
                 <p className="mt-2 text-slate-500">The server may enforce a lower limit.</p>
               </div>
             </details>
-            {state.kind === "running" ? (
+            {state.kind === "running" && (
               <button
                 type="button"
                 onClick={() => cancel(state.timeoutSeconds)}
@@ -241,16 +300,17 @@ export function QueryConsole({
               >
                 Cancel
               </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => void run()}
-                disabled={selected === undefined || text.trim() === ""}
-                className="rounded-md bg-indigo-600 px-4 py-1.5 text-sm font-semibold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-60"
-              >
-                {hasSelection ? "Run selection" : "Run"}
-              </button>
             )}
+            {/* Run stays in place while running, so a double click cannot hit Cancel. */}
+            <button
+              type="button"
+              onClick={() => void run()}
+              disabled={selected === undefined || text.trim() === ""}
+              aria-disabled={state.kind === "running"}
+              className="rounded-md bg-indigo-600 px-4 py-1.5 text-sm font-semibold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-60 aria-disabled:opacity-60"
+            >
+              {hasSelection ? "Run selection" : "Run"}
+            </button>
           </div>
 
           {selected === undefined && (
@@ -288,9 +348,11 @@ export function QueryConsole({
           )}
 
           {state.kind === "running" && (
-            <div role="status" className="rounded-md border border-dashed border-slate-300 p-8 text-center text-sm">
+            <div className="rounded-md border border-dashed border-slate-300 p-8 text-center text-sm">
+              {/* The timer is outside the live region, or a screen reader repeats it every second. */}
               <p className="font-semibold text-slate-900">
-                {state.isSelection ? "Running selection…" : "Running…"} <Elapsed since={state.startedAt} />
+                <span role="status">{state.isSelection ? "Running selection…" : "Running…"}</span>{" "}
+                <Elapsed since={state.startedAt} />
               </p>
               <p className="mt-1 text-slate-500">
                 Cancel stops waiting. The database stops the query after {state.timeoutSeconds} s at the latest.
@@ -319,7 +381,7 @@ export function QueryConsole({
               {state.code === "BYTE_LIMIT_EXCEEDED" && (
                 <p className="mt-1">Select fewer columns or use a smaller row limit.</p>
               )}
-              {state.code === NETWORK_ERROR && (
+              {(state.code === NETWORK_ERROR || state.code === "REQUEST_TIMEOUT") && (
                 <button type="button" onClick={() => void run()} className={`mt-2 block ${control}`}>
                   Run again
                 </button>
@@ -334,7 +396,8 @@ export function QueryConsole({
                   Showing the first <strong>{state.result.rowCount.toLocaleString("en-US")}</strong> rows. More rows
                   exist.
                   {state.result.rowCount < state.limit &&
-                    ` A server limit cut this result below the ${state.limit.toLocaleString("en-US")} you chose.`}
+                    ` A server limit cut this result below the ${state.limit.toLocaleString("en-US")} you chose.`}{" "}
+                  Copy and Download include only these rows.
                 </p>
               )}
               <div role="status" className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
