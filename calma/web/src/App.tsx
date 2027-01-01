@@ -659,33 +659,9 @@ export function App(): React.JSX.Element {
               </p>
             </div>
             <nav aria-label="Workspace sections" className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setActiveTab("dashboards")}
-                className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
-                  activeTab === "dashboards" || !canWrite
-                    ? "bg-indigo-600 text-white"
-                    : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
-                }`}
-              >
-                Dashboards
-              </button>
+              {/* Data flow first (load, explore, model, show), then operations and admin. */}
               {canWrite && (
                 <>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setBiOpened(true);
-                      setActiveTab("bi");
-                    }}
-                    className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
-                      activeTab === "bi"
-                        ? "bg-indigo-600 text-white"
-                        : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
-                    }`}
-                  >
-                    BI Studio
-                  </button>
                   <button
                     type="button"
                     onClick={() => setActiveTab("connectors")}
@@ -696,6 +672,17 @@ export function App(): React.JSX.Element {
                     }`}
                   >
                     Connectors
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("pipelines")}
+                    className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
+                      activeTab === "pipelines"
+                        ? "bg-indigo-600 text-white"
+                        : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                    }`}
+                  >
+                    Sync Pipelines
                   </button>
                   <button
                     type="button"
@@ -710,15 +697,34 @@ export function App(): React.JSX.Element {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setActiveTab("pipelines")}
+                    onClick={() => {
+                      setBiOpened(true);
+                      setActiveTab("bi");
+                    }}
                     className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
-                      activeTab === "pipelines"
+                      activeTab === "bi"
                         ? "bg-indigo-600 text-white"
                         : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
                     }`}
                   >
-                    Sync Pipelines
+                    BI Studio
                   </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => setActiveTab("dashboards")}
+                className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
+                  activeTab === "dashboards" || !canWrite
+                    ? "bg-indigo-600 text-white"
+                    : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                }`}
+              >
+                Dashboards
+              </button>
+              {canWrite && (
+                <>
+                  <span aria-hidden="true" className="mx-1 h-5 w-px bg-slate-300" />
                   <button
                     type="button"
                     onClick={() => setActiveTab("schedules")}
