@@ -29,6 +29,7 @@ import type {
   WorkspaceResponse,
 } from "./api";
 import { CommaListInput } from "./CommaListInput";
+import { formatCell } from "./console/cells.ts";
 import { EChartCard } from "./EChartCard";
 import {
   applyDraftMutation,
@@ -228,23 +229,16 @@ function colSpanClass(w: number): string {
   return map[clamped] ?? "md:col-span-6";
 }
 
-function formatCell(value: unknown): string {
-  if (value === null || value === undefined) {
-    return "NULL";
-  }
-  if (typeof value === "object") {
-    return JSON.stringify(value);
-  }
-  return String(value);
-}
-
 export function BiStudioPanel({
   connectors,
   active = true,
+  onDirtyChange,
 }: {
   connectors: ConnectorDto[];
   /** False while the panel is kept mounted but hidden behind another App tab. */
   active?: boolean;
+  /** Tells the App whether leaving the workspace would lose uncommitted changes. */
+  onDirtyChange?: (dirty: boolean) => void;
 }): React.JSX.Element {
   const [subTab, setSubTab] = useState<StudioTab>("dashboards");
   const [history, setHistory] = useState<UndoRedoState<WorkspaceDraft>>(() =>
@@ -313,6 +307,10 @@ export function BiStudioPanel({
     [committed, draft],
   );
   const isDirty = mutations.length > 0;
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+    return () => onDirtyChange?.(false);
+  }, [isDirty, onDirtyChange]);
 
   const datasetList = useMemo(
     () => Object.values(draft.datasets).sort((a, b) => a.id.localeCompare(b.id)),

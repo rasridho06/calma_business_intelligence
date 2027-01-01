@@ -401,3 +401,153 @@ async fn ac_5_ac_7_ac_13_real_clickhouse_24_8_discovery_and_guarded_queries() {
         .expect_err("readonly=2 must reject DROP");
     assert!(matches!(ro_err, EngineError::Upstream(_)), "{ro_err:?}");
 }
+
+/// Wait for `running` to report zero before `deadline`.
+async fn stops_before<F, Fut>(deadline: tokio::time::Instant, running: F)
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = i64>,
+{
+    while running().await > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the source was still running the query after the timeout bound"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Spec 04 AC-4 and NFR-2: the console's Cancel only drops the request, so the
+/// source itself must end the query within `timeoutMs + 2000 ms`.
+#[tokio::test]
+#[ignore = "requires Docker engine; executed by the CI container-tests job"]
+async fn spec04_ac_4_postgres_16_ends_an_abandoned_query_within_the_timeout() {
+    let container = Postgres::default()
+        .with_db_name("calma_test")
+        .with_user("calma")
+        .with_password("pg-real-secret-2026")
+        .with_tag("16-alpine")
+        .start()
+        .await
+        .expect("start postgres:16-alpine container");
+    let host = container.get_host().await.expect("pg host").to_string();
+    let port = container.get_host_port_ipv4(5432).await.expect("pg port");
+    let dsn = format!("postgres://calma:pg-real-secret-2026@{host}:{port}/calma_test");
+
+    let cipher = SecretCipher::from_key_bytes(MASTER_KEY);
+    let connector = make_connector_record(
+        &cipher,
+        "postgres",
+        (&host, port),
+        "calma_test",
+        Some("public"),
+        "calma",
+        "pg-real-secret-2026",
+    );
+    let engine = PostgresEngine::new();
+    let secret = decrypt_secret(&cipher, &connector).expect("decrypt");
+    let ctx = EngineContext::new(&connector, secret, None);
+    let caps = QueryCaps::new(3_000, 100, 1_048_576);
+
+    let running = || async {
+        let mut conn = PgConnection::connect(&dsn).await.expect("observe connect");
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE state = 'active' AND query LIKE '%pg_sleep(30)%' AND pid <> pg_backend_pid()",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .expect("read pg_stat_activity")
+    };
+
+    let started = tokio::time::Instant::now();
+    tokio::select! {
+        outcome = engine.execute(&ctx, "SELECT pg_sleep(30)", &caps) => {
+            panic!("the slow query ended on its own: {outcome:?}")
+        }
+        () = async {
+            tokio::time::sleep(std::time::Duration::from_millis(1_000)).await;
+            assert_eq!(running().await, 1, "the query must be running when it is abandoned");
+        } => {}
+    }
+    stops_before(started + std::time::Duration::from_millis(5_000), running).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker engine; executed by the CI container-tests job"]
+async fn spec04_ac_4_clickhouse_24_8_ends_an_abandoned_query_within_the_timeout() {
+    let container = ClickHouse::default()
+        .with_tag("24.8")
+        .with_env_var("CLICKHOUSE_USER", "calma")
+        .with_env_var("CLICKHOUSE_PASSWORD", "ch-real-secret-2026")
+        .with_env_var("CLICKHOUSE_DB", "analytics")
+        .with_env_var("CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "1")
+        .start()
+        .await
+        .expect("start clickhouse/clickhouse-server:24.8 container");
+    let host = container.get_host().await.expect("ch host").to_string();
+    let port = container.get_host_port_ipv4(8123).await.expect("ch port");
+    let base_url = format!("http://{host}:{port}/");
+
+    let cipher = SecretCipher::from_key_bytes(MASTER_KEY);
+    let connector = make_connector_record(
+        &cipher,
+        "clickhouse",
+        (&host, port),
+        "analytics",
+        None,
+        "calma",
+        "ch-real-secret-2026",
+    );
+    let engine = ClickHouseEngine::new();
+    let secret = decrypt_secret(&cipher, &connector).expect("decrypt");
+    let ctx = EngineContext::new(&connector, secret, None);
+    let caps = QueryCaps::new(3_000, 100, 1_048_576);
+
+    // FR-8: the console reads the position of a syntax error from this format.
+    let error = engine
+        .execute(&ctx, "SELECT 1 1 1", &caps)
+        .await
+        .expect_err("a syntax error");
+    assert!(
+        matches!(&error, EngineError::Upstream(message) if message.contains("(line 1, col ")),
+        "{error:?}"
+    );
+
+    let client = reqwest::Client::new();
+    let running = || async {
+        client
+            .post(&base_url)
+            .header("X-ClickHouse-User", "calma")
+            .header("X-ClickHouse-Key", "ch-real-secret-2026")
+            .body(
+                "SELECT count() FROM system.processes
+                 WHERE query LIKE '%spec04_marker%' AND query NOT LIKE '%system.processes%'",
+            )
+            .send()
+            .await
+            .expect("read system.processes")
+            .text()
+            .await
+            .expect("processes body")
+            .trim()
+            .parse::<i64>()
+            .expect("a count")
+    };
+
+    let started = tokio::time::Instant::now();
+    tokio::select! {
+        outcome = engine.execute(
+            &ctx,
+            "SELECT count() AS spec04_marker FROM system.numbers WHERE sipHash64(number) = 1",
+            &caps,
+        ) => {
+            panic!("the slow query ended on its own: {outcome:?}")
+        }
+        () = async {
+            tokio::time::sleep(std::time::Duration::from_millis(1_000)).await;
+            assert_eq!(running().await, 1, "the query must be running when it is abandoned");
+        } => {}
+    }
+    stops_before(started + std::time::Duration::from_millis(5_000), running).await;
+}

@@ -10,7 +10,7 @@ The binary embeds `calma/web/dist` at compile time, so build the SPA before any 
 
 ```bash
 cd calma/web && npm ci && npm run build      # typecheck + SPA build
-npm run test:unit                            # pure TS logic; CI does NOT run this
+npm run test:unit                            # pure TS logic
 cd .. && cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo audit
 cargo build -p calma-cli && (cd web && npm run test:e2e)   # Playwright drives target/debug/calma, or $CALMA_BIN
 ```

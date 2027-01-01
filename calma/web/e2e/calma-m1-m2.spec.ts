@@ -114,6 +114,9 @@ async function startCalmaServer(): Promise<RunningServer> {
       CALMA_ENV: "development",
       CALMA_LOG: "info",
       CALMA_ALERT_HOST_ALLOWLIST: "127.0.0.1",
+      // Spec 04 AC-7 pages through 50,000 rows.
+      CALMA_QUERY_MAX_ROWS: "50000",
+      CALMA_QUERY_MAX_BYTES: "20971520",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -188,6 +191,22 @@ async function assertNoHorizontalOverflow(page: Page): Promise<void> {
   expect(scrollWidth, "viewport must not overflow horizontally (NFR-8)").toBeLessThanOrEqual(
     clientWidth,
   );
+}
+
+async function openConsole(page: Page, baseUrl: string, email: string, password: string) {
+  await page.goto(baseUrl);
+  await page.getByLabel("Email").fill(email);
+  await page.getByLabel("Password").fill(password);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByRole("button", { name: "Query Console" }).click();
+  return page.getByLabel("SQL query");
+}
+
+/** The SQL of the next request that Ctrl+Enter or a Run button sends. */
+async function sentSql(page: Page, trigger: () => Promise<void>): Promise<string> {
+  const request = page.waitForRequest("**/api/v1/query/execute");
+  await trigger();
+  return ((await request).postDataJSON() as { sql: string }).sql;
 }
 
 test.describe.serial("Calma Spec 01 M1–M2 Browser E2E QA", () => {
@@ -334,7 +353,7 @@ test.describe.serial("Calma Spec 01 M1–M2 Browser E2E QA", () => {
         "ORDER BY total_amount DESC",
       ].join("\n"),
     );
-    await page.getByRole("button", { name: "Run query" }).click();
+    await page.getByRole("button", { name: "Run", exact: true }).click();
 
     const resultTable = page.locator("table");
     await expect(resultTable).toBeVisible();
@@ -347,23 +366,24 @@ test.describe.serial("Calma Spec 01 M1–M2 Browser E2E QA", () => {
     await assertNoHorizontalOverflow(page);
 
     // 4. Verify row-cap enforcement & `Truncated at row limit` badge.
-    await page.getByLabel(/Max rows/i).fill("2");
-    await sqlInput.fill("SELECT order_id, amount FROM orders ORDER BY order_id");
-    await page.getByRole("button", { name: "Run query" }).click();
+    await page.getByLabel("Row limit").selectOption("100");
+    await sqlInput.fill("SELECT a.order_id FROM orders a, orders b, orders c");
+    await page.getByRole("button", { name: "Run", exact: true }).click();
 
-    await expect(page.getByText("Truncated at row limit")).toBeVisible();
-    await expect(page.locator("tbody tr")).toHaveCount(2);
+    await expect(page.getByText("Showing the first 100 rows. More rows exist.")).toBeVisible();
+    await expect(page.locator("tbody tr")).toHaveCount(100);
 
     // 5. Verify fail-closed SQL Guard rejections in UI (AC-7 & AC-13).
-    await page.getByLabel(/Max rows/i).fill("100");
     for (const forbiddenSql of [
       "DROP TABLE orders",
       "SELECT 1; SELECT 2",
       "EXPLAIN ANALYZE SELECT COUNT(*) FROM orders",
       "SELEC ??? FROM !!!",
     ]) {
+      // Running one statement of several is allowed now, so select everything.
       await sqlInput.fill(forbiddenSql);
-      await page.getByRole("button", { name: "Run query" }).click();
+      await sqlInput.press("Control+a");
+      await page.getByRole("button", { name: "Run selection" }).click();
       await expect(page.getByRole("alert")).toContainText("QUERY_NOT_READ_ONLY");
     }
 
@@ -425,11 +445,11 @@ test.describe.serial("Calma Spec 01 M1–M2 Browser E2E QA", () => {
     await page.getByRole("button", { name: "Query Console" }).click();
     const sqlInput = page.getByLabel("SQL query");
     await sqlInput.fill("SELECT COUNT(*) AS cnt FROM orders");
-    await page.getByRole("button", { name: "Run query" }).click();
+    await page.getByRole("button", { name: "Run", exact: true }).click();
     await expect(page.getByRole("alert")).toContainText("FORBIDDEN");
 
     await sqlInput.fill("SELECT COUNT(*) AS cnt FROM customers");
-    await page.getByRole("button", { name: "Run query" }).click();
+    await page.getByRole("button", { name: "Run", exact: true }).click();
     await expect(page.locator("tbody")).toContainText("5");
 
     // Editor signs out cleanly.
@@ -437,6 +457,301 @@ test.describe.serial("Calma Spec 01 M1–M2 Browser E2E QA", () => {
     await expect(page.getByRole("heading", { name: "Sign in to Calma" })).toBeVisible();
 
     expect(pageErrors).toEqual([]);
+  });
+
+  test("Spec 04 AC-1, AC-2, AC-3, AC-9: schema browser, alias completion, run statement or selection", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    const chunks: string[] = [];
+    let queries = 0;
+    page.on("request", (request) => {
+      if (/QueryConsole-.*\.js/.test(request.url())) chunks.push(request.url());
+      if (request.url().endsWith("/api/v1/query/execute")) queries += 1;
+    });
+
+    await page.goto(server.baseUrl);
+    await page.getByLabel("Email").fill(editorEmail);
+    await page.getByLabel("Password").fill(editorPassword);
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await expect(page.getByRole("heading", { name: "Welcome, QA Editor" })).toBeVisible();
+    expect(chunks).toEqual([]);
+    await page.getByRole("button", { name: "Query Console" }).click();
+    const sqlInput = page.getByLabel("SQL query");
+    await expect(sqlInput).toBeVisible();
+    expect(chunks).toHaveLength(1);
+
+    // AC-1: a click inserts the quoted name; a blocked table offers nothing.
+    const schema = page.getByRole("complementary", { name: "Schema" });
+    await expect(schema).toContainText("orders");
+    await expect(schema).toContainText("not available");
+    await expect(schema.getByRole("button", { name: "orders", exact: true })).toHaveCount(0);
+    await schema.getByRole("button", { name: "customers", exact: true }).click();
+    await expect(sqlInput).toHaveText('"customers"');
+    expect(queries).toBe(0);
+
+    const search = schema.getByRole("searchbox");
+    await search.fill("tie");
+    await expect(schema.getByRole("button", { name: /^tier/ })).toBeVisible();
+    await expect(schema.getByRole("button", { name: /^city/ })).toHaveCount(0);
+    await search.fill("");
+
+    // AC-2: columns after an alias, with text following the cursor.
+    await sqlInput.fill("SELECT o. FROM customers o");
+    await sqlInput.press("Home");
+    for (let i = 0; i < "SELECT o.".length; i += 1) await sqlInput.press("ArrowRight");
+    await sqlInput.press("Control+Space");
+    const completions = page.locator(".cm-tooltip-autocomplete");
+    await expect(completions).toContainText("customer_id");
+    await expect(completions).toContainText("city");
+    await sqlInput.press("Escape");
+
+    // AC-3: only the statement at the cursor, or only the selection.
+    await sqlInput.fill("SELECT 1 AS one; SELECT ';' AS s -- ; end");
+    expect(await sentSql(page, () => sqlInput.press("Control+Enter"))).toBe("SELECT ';' AS s");
+    await expect(page.locator("tbody")).toContainText(";");
+    await sqlInput.press("Home");
+    for (let i = 0; i < "SELECT 1 AS one".length; i += 1) await sqlInput.press("Shift+ArrowRight");
+    expect(
+      await sentSql(page, () => page.getByRole("button", { name: "Run selection" }).click()),
+    ).toBe("SELECT 1 AS one");
+    await expect(page.locator("thead")).toContainText("one");
+
+    await assertNoHorizontalOverflow(page);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("Spec 04 AC-5, AC-9: the draft survives tabs and reload, not sign-out", async ({ page }) => {
+    const sqlInput = await openConsole(page, server.baseUrl, editorEmail, editorPassword);
+    await sqlInput.fill("SELECT city FROM customers -- not run");
+    await page.getByLabel("Row limit").selectOption("10000");
+
+    await page.getByRole("button", { name: "Connectors" }).click();
+    await page.getByRole("button", { name: "Query Console" }).click();
+    await expect(sqlInput).toHaveText("SELECT city FROM customers -- not run");
+
+    await page.reload();
+    await page.getByRole("button", { name: "Query Console" }).click();
+    await expect(sqlInput).toHaveText("SELECT city FROM customers -- not run");
+    await expect(page.getByLabel("Row limit")).toHaveValue("10000");
+
+    // Keyboard only: Esc then Tab leaves the editor (WCAG 2.1.2).
+    await sqlInput.focus();
+    await sqlInput.press("Escape");
+    await page.keyboard.press("Tab");
+    await expect(sqlInput).not.toBeFocused();
+
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await expect(page.getByRole("heading", { name: "Sign in to Calma" })).toBeVisible();
+    const again = await openConsole(page, server.baseUrl, editorEmail, editorPassword);
+    await expect(page.getByText("Nothing has run yet.")).toBeVisible();
+    await expect(again).toHaveText("");
+    await expect(page.getByLabel("Row limit")).toHaveValue("1000");
+  });
+
+  test("Spec 04 AC-4, AC-6: error position, cancel, network loss and expired session", async ({
+    page,
+  }) => {
+    const sqlInput = await openConsole(page, server.baseUrl, editorEmail, editorPassword);
+
+    // AC-6: the selection starts on line 3 and is wrong on its own second line.
+    await sqlInput.fill("SELECT 1;\n\nSELECT *\nFORM customers");
+    await sqlInput.press("Control+End");
+    await sqlInput.press("Shift+ArrowUp");
+    await sqlInput.press("Shift+Home");
+    await page.getByRole("button", { name: "Run selection" }).click();
+    await expect(page.getByRole("alert")).toContainText("Marked at line 4, column 1.");
+    await expect(page.locator(".cm-line").nth(3)).toHaveClass(/cm-errorLine/);
+    await sqlInput.press("Control+End");
+    await sqlInput.press("x");
+    await expect(page.locator(".cm-errorLine")).toHaveCount(0);
+    await expect(page.getByRole("alert")).not.toContainText("Marked at");
+
+    // AC-4: the cancelled state shows at once, while the request is still open.
+    const pattern = "**/api/v1/query/execute";
+    await page.route(pattern, () => {});
+    await sqlInput.fill("SELECT 1");
+    await page.getByRole("button", { name: "Run", exact: true }).click();
+    await expect(page.getByText(/Running… 00:0/)).toBeVisible();
+    await page.getByRole("button", { name: "Cancel" }).click();
+    await expect(page.getByText("Calma stopped waiting.")).toBeVisible();
+    await page.unroute(pattern);
+
+    await page.getByText("Options").click();
+    await page.getByLabel("Timeout (seconds)").selectOption("60");
+    const request = page.waitForRequest(pattern);
+    await page.getByRole("button", { name: "Run", exact: true }).click();
+    expect(((await request).postDataJSON() as { timeoutMs: number }).timeoutMs).toBe(60000);
+    await page.getByText("Options").click();
+
+    // EC-9: the byte cap is an error with a way out.
+    await page.route(pattern, (route) =>
+      route.fulfill({ status: 413, json: { error: { code: "BYTE_LIMIT_EXCEEDED", message: "too large" } } }),
+    );
+    await page.getByRole("button", { name: "Run", exact: true }).click();
+    await expect(page.getByRole("alert")).toContainText("Select fewer columns");
+    await page.unroute(pattern);
+
+    // EC-7: a lost connection offers to run again.
+    await page.route(pattern, (route) => route.abort());
+    await page.getByRole("button", { name: "Run", exact: true }).click();
+    await expect(page.getByRole("alert")).toContainText("NETWORK_ERROR");
+    await page.unroute(pattern);
+    await page.getByRole("button", { name: "Run again" }).click();
+    await expect(page.locator("tbody")).toContainText("1");
+
+    // A result cut below the chosen limit is blamed on the server, not on it.
+    await page.route(pattern, (route) =>
+      route.fulfill({
+        json: { columns: [{ name: "x", arrowType: "Int64" }], rows: [[1]], rowCount: 1, truncated: true, elapsedMs: 1 },
+      }),
+    );
+    await page.getByRole("button", { name: "Run", exact: true }).click();
+    await expect(page.getByText("A server limit cut this result below the 1,000 you chose.")).toBeVisible();
+    await page.unroute(pattern);
+
+    // EC-6: an expired session shows the sign-in screen and keeps the draft.
+    await page.route(pattern, (route) =>
+      route.fulfill({ status: 401, json: { error: { code: "UNAUTHORIZED", message: "expired" } } }),
+    );
+    await page.getByRole("button", { name: "Run", exact: true }).click();
+    await expect(page.getByText("Your session expired.")).toBeVisible();
+    await page.unroute(pattern);
+    await page.getByLabel("Email").fill(editorEmail);
+    await page.getByLabel("Password").fill(editorPassword);
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await page.getByRole("button", { name: "Query Console" }).click();
+    await expect(page.getByLabel("SQL query")).toHaveText("SELECT 1");
+  });
+
+  test("Spec 04 EC-1, EC-2, EC-5: missing connector, empty catalog, blocked storage", async ({ page }) => {
+    const sqlInput = await openConsole(page, server.baseUrl, adminEmail, adminPassword);
+    await sqlInput.fill("SELECT 2 AS kept");
+
+    // EC-1 and EC-2: the draft's connector is gone; the other one has no tables.
+    await page.route("**/api/v1/connectors", async (route) => {
+      const response = await route.fetch();
+      const body = (await response.json()) as Record<string, unknown>[];
+      await route.fulfill({ response, json: body.map((c) => ({ ...c, id: "other", tables: [] })) });
+    });
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "Configured connectors (1)" })).toBeVisible();
+    await page.getByRole("button", { name: "Query Console" }).click();
+    await expect(page.getByText("is not connected. Choose another connector")).toBeVisible();
+    await expect(sqlInput).toHaveText("SELECT 2 AS kept");
+    await expect(page.getByRole("button", { name: "Run", exact: true })).toBeDisabled();
+    await page.getByLabel("Connector").selectOption("other");
+    await expect(sqlInput).toHaveText("SELECT 2 AS kept");
+    await expect(page.getByText("No tables discovered yet.")).toBeVisible();
+
+    // EC-5: the console still works when the browser refuses to store.
+    await page.addInitScript(() => {
+      Storage.prototype.setItem = () => {
+        throw new DOMException("full", "QuotaExceededError");
+      };
+    });
+    await page.reload();
+    await page.getByRole("button", { name: "Query Console" }).click();
+    await expect(page.getByText("Your draft will not be kept")).toBeVisible();
+  });
+
+  test("Spec 04 AC-7, AC-8, NFR-4, NFR-7: large result, safe CSV and large catalog", async ({ page }) => {
+    const sqlInput = await openConsole(page, server.baseUrl, adminEmail, adminPassword);
+
+    // AC-8
+    await sqlInput.fill(
+      "SELECT '=1+1' AS t, CONCAT('a,\"b\"', CHR(10), 'c') AS q, CAST(NULL AS VARCHAR) AS n, -5 AS d",
+    );
+    await page.getByRole("button", { name: "Run", exact: true }).click();
+    await expect(page.locator("tbody tr")).toHaveCount(1);
+    const download = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Download CSV" }).click();
+    const file = await (await download).path();
+    expect(fs.readFileSync(file, "utf8")).toBe('t,q,n,d\r\n\'=1+1,"a,""b""\nc",,-5\r\n');
+    await page.locator("tbody td").first().press("Enter");
+    await expect(page.getByRole("dialog", { name: "Cell value" })).toContainText("=1+1");
+    // Over plain HTTP there is no Clipboard API, so the fallback has to work
+    // from inside the modal dialog too.
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+    await page.evaluate(async () => {
+      await navigator.clipboard.writeText("before");
+      navigator.clipboard.writeText = () => Promise.reject(new Error("not available"));
+    });
+    await page.getByRole("button", { name: "Copy value" }).click();
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("=1+1");
+    await page.getByRole("button", { name: "Close" }).click();
+
+    // AC-7: 7^6 = 117,649 source rows, 10 columns, limit 50,000.
+    await page.getByLabel("Row limit").selectOption("50000");
+    const columns = Array.from({ length: 10 }, (_, i) => `a.amount + ${i} AS c${i}`).join(", ");
+    await sqlInput.fill(`SELECT ${columns} FROM orders a, orders b, orders c, orders d, orders e, orders f`);
+    await page.getByRole("button", { name: "Run", exact: true }).click();
+    await expect(page.getByText("Showing the first 50,000 rows. More rows exist.")).toBeVisible();
+    await expect(page.locator("tbody tr")).toHaveCount(100);
+
+    const timed = async (name: string, action: () => Promise<unknown>) => {
+      const start = Date.now();
+      await action();
+      const elapsed = Date.now() - start;
+      console.log(`${name}: ${elapsed} ms`);
+      return elapsed;
+    };
+    const paging = await timed("next page", async () => {
+      await page.getByRole("button", { name: "Next page" }).click();
+      await expect(page.getByText("Rows 101–200 of 50,000")).toBeVisible();
+    });
+    const sorting = await timed("sort", async () => {
+      await page.getByRole("button", { name: /^c0/ }).click();
+      await expect(page.getByText("Sorted loaded rows only")).toBeVisible();
+      await expect(page.getByText("Rows 1–100 of 50,000")).toBeVisible();
+    });
+    const typing = await timed("typing 20 characters", async () => {
+      await sqlInput.press("Control+End");
+      await page.keyboard.type(" -- abcdefghij klmno");
+    });
+    // Spec 04 budgets hold on a developer machine; shared CI runners get slack.
+    const slack = process.env.CI ? 3 : 1;
+    expect(paging).toBeLessThan(500 * slack);
+    expect(sorting).toBeLessThan(500 * slack);
+    expect(typing / 20).toBeLessThan(100 * slack);
+
+    // NFR-7: 500 tables and 5,000 columns.
+    const tables = Array.from({ length: 500 }, (_, i) => ({
+      id: `t${i}`,
+      schemaName: "public",
+      name: `table_${i}`,
+      tableType: "table",
+      isQueryable: true,
+      rowCount: null,
+      columns: Array.from({ length: 10 }, (_, c) => ({
+        name: `column_${c}`,
+        dataType: "text",
+        nullable: true,
+        isPrimaryKey: false,
+      })),
+    }));
+    await page.route("**/api/v1/connectors", async (route) => {
+      const response = await route.fetch();
+      const body = (await response.json()) as { tables: unknown[] }[];
+      await route.fulfill({ response, json: body.map((connector) => ({ ...connector, tables })) });
+    });
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "Configured connectors (1)" })).toBeVisible();
+    await timed("first open, editor download included", async () => {
+      await page.getByRole("button", { name: "Query Console" }).click();
+      await expect(page.getByText("500 table(s)")).toBeVisible();
+    });
+    await page.getByRole("button", { name: "Connectors" }).click();
+    // The first visit also downloads the editor; NFR-7 is about the catalog.
+    await page.getByRole("button", { name: "Query Console" }).click();
+    await expect(page.getByText("500 table(s)")).toBeVisible();
+    await page.getByRole("button", { name: "Connectors" }).click();
+    const opening = await timed("open schema browser", async () => {
+      await page.getByRole("button", { name: "Query Console" }).click();
+      await expect(page.getByText("500 table(s)")).toBeVisible();
+    });
+    expect(opening).toBeLessThan(500 * slack);
   });
 
   test("FR-11 & NFR-8: Sync Pipelines tab RBAC, hard-delete notice, and structured validation error", async ({
@@ -1071,5 +1386,259 @@ test.describe.serial("Calma Spec 01B process tracking", () => {
     await expect(map.getByRole("button", { name: "Map dataset Dataset" })).toBeVisible();
     await page.screenshot({ path: test.info().outputPath("lineage.png") });
     expect(pageErrors).toEqual([]);
+  });
+});
+
+test.describe("Calma Spec 04 review fixes", () => {
+  let server: RunningServer;
+  const admin = { email: "review-admin@calma.local", password: "ReviewPass!2026" };
+  const editor = { email: "review-editor@calma.local", password: "ReviewPass!2026" };
+  const pattern = "**/api/v1/query/execute";
+
+  test.beforeAll(async ({ browser }) => {
+    server = await startCalmaServer();
+    const page = await browser.newPage();
+    const headers = { Origin: server.baseUrl };
+    const post = async (route: string, options: Record<string, unknown>) => {
+      const res = await page.request.post(`${server.baseUrl}/api/v1${route}`, { headers, ...options });
+      expect(res.ok(), await res.text()).toBe(true);
+    };
+    await post("/auth/bootstrap", {
+      data: { bootstrapToken: server.bootstrapToken, name: "Review Admin", ...admin },
+    });
+    await post("/auth/login", { data: admin });
+    await post("/users", { data: { ...editor, name: "Review Editor", role: "editor" } });
+    for (const [name, tableName, csv] of [
+      ["qa_big", "BigIds", "id,id_small\n9007199254740993,1\n9007199254740992,2\n"],
+      ["qa_other", "things", "thing\nbolt\n"],
+    ] as const) {
+      await post("/connectors/upload", {
+        multipart: { name, tableName, file: { name: "t.csv", mimeType: "text/csv", buffer: Buffer.from(csv) } },
+      });
+    }
+    await page.close();
+  });
+
+  test.afterAll(async () => {
+    await server?.stop();
+  });
+
+  const open = (page: Page, user = admin) => openConsole(page, server.baseUrl, user.email, user.password);
+  const runButton = (page: Page) => page.getByRole("button", { name: "Run", exact: true });
+
+  test("review C3: a table with capitals runs when clicked in the schema", async ({ page }) => {
+    const sqlInput = await open(page);
+    await sqlInput.fill("SELECT * FROM ");
+    await sqlInput.press("Control+End");
+    await page.getByRole("button", { name: "BigIds", exact: true }).click();
+    await expect(sqlInput).toHaveText('SELECT * FROM "bigids"');
+    await runButton(page).click();
+    await expect(page.locator("tbody tr")).toHaveCount(2);
+  });
+
+  test("review C1: integers beyond 2^53 are shown and downloaded exactly", async ({ page }) => {
+    const sqlInput = await open(page);
+    await sqlInput.fill("SELECT id FROM bigids ORDER BY id_small");
+    await runButton(page).click();
+    await expect(page.locator("tbody td").first()).toHaveText("9007199254740993");
+    const download = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Download CSV" }).click();
+    const file = await (await download).path();
+    expect(fs.readFileSync(file, "utf8")).toBe("id\r\n9007199254740993\r\n9007199254740992\r\n");
+    await page.locator("thead").getByRole("button").click();
+    await expect(page.locator("tbody td").first()).toHaveText("9007199254740992");
+  });
+
+  test("review C5: a double click on Run does not cancel the run", async ({ page }) => {
+    const sqlInput = await open(page);
+    await page.route(pattern, async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      await route.continue();
+    });
+    await sqlInput.fill("SELECT 7 AS once");
+    await runButton(page).dblclick();
+    await expect(page.locator("tbody")).toContainText("7");
+    await expect(page.getByText("Calma stopped waiting.")).toHaveCount(0);
+  });
+
+  test("review S1: a new run removes the earlier error mark", async ({ page }) => {
+    const sqlInput = await open(page);
+    await sqlInput.fill("SELECT 1 2;\nSELECT 2");
+    await sqlInput.press("Control+Home");
+    await sqlInput.press("Control+Enter");
+    await expect(page.locator(".cm-errorLine")).toHaveCount(1);
+    await sqlInput.press("Control+End");
+    await sqlInput.press("Control+Enter");
+    await expect(page.locator("tbody tr")).toHaveCount(1);
+    await expect(page.locator(".cm-errorLine")).toHaveCount(0);
+  });
+
+  test("review C4: signing out in one tab removes the draft everywhere", async ({ page }) => {
+    await open(page);
+    const other = await page.context().newPage();
+    await other.goto(server.baseUrl);
+    await other.getByRole("button", { name: "Query Console" }).click();
+    await other.getByLabel("SQL query").fill("SELECT 'secret_in_tab_b'");
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await expect(other.getByText("You signed out in another tab.")).toBeVisible();
+    await expect(other.getByLabel("SQL query")).toHaveCount(0);
+    expect(await other.evaluate(() => JSON.stringify(localStorage))).not.toContain("secret_in_tab_b");
+  });
+
+  test("review S7: the text of a lost connector moves to the one chosen", async ({ page }) => {
+    const sqlInput = await open(page);
+    const connector = page.getByLabel("Connector");
+    await connector.selectOption({ label: "qa_other (local_file)" });
+    await sqlInput.fill("SELECT 'other'");
+    await connector.selectOption({ label: "qa_big (local_file)" });
+    await sqlInput.fill("SELECT 'lost'");
+    await page.route("**/api/v1/connectors", async (route) => {
+      const response = await route.fetch();
+      const body = (await response.json()) as { name: string }[];
+      await route.fulfill({ response, json: body.filter((c) => c.name !== "qa_big") });
+    });
+    await page.reload();
+    await page.getByRole("button", { name: "Query Console" }).click();
+    await page.getByLabel("Connector").selectOption({ label: "qa_other (local_file)" });
+    await expect(sqlInput).toContainText("SELECT 'other'");
+    await expect(sqlInput).toContainText("SELECT 'lost'");
+  });
+
+  test("review lows: empty statement, unreadable answer and timeout say what happened", async ({ page }) => {
+    const sqlInput = await open(page);
+    await sqlInput.fill("-- nothing here");
+    await sqlInput.press("Control+Enter");
+    await expect(page.getByRole("alert")).toContainText("There is no statement to run here.");
+
+    await sqlInput.fill("SELECT 1");
+    await page.route(pattern, (route) => route.fulfill({ status: 200, body: "not json" }));
+    await runButton(page).click();
+    await expect(page.getByRole("alert")).toContainText("UNREADABLE_RESPONSE");
+    await page.unroute(pattern);
+
+    await page.route(pattern, (route) =>
+      route.fulfill({ status: 408, json: { error: { code: "REQUEST_TIMEOUT", message: "timed out" } } }),
+    );
+    await runButton(page).click();
+    await expect(page.getByRole("button", { name: "Run again" })).toBeVisible();
+  });
+
+  test("review C7: an expired session keeps uncommitted BI Studio changes", async ({ page }) => {
+    await open(page);
+    await page.getByRole("button", { name: "BI Studio" }).click();
+    await page.getByRole("button", { name: /^Datasets \(/ }).click();
+    await page.getByLabel("New dataset name").fill("Unsaved");
+    await page.getByRole("button", { name: "Add dataset" }).click();
+    await expect(page.getByTestId("dirty-badge")).toBeVisible();
+
+    await page.getByRole("button", { name: "Query Console" }).click();
+    await page.locator(".cm-content").fill("SELECT 1");
+    await page.route(pattern, (route) =>
+      route.fulfill({ status: 401, json: { error: { code: "UNAUTHORIZED", message: "expired" } } }),
+    );
+    await runButton(page).click();
+    await expect(page.getByRole("alert")).toContainText("Sign in again in a new tab");
+    await page.getByRole("button", { name: "BI Studio" }).click();
+    await expect(page.getByTestId("dirty-badge")).toBeVisible();
+  });
+
+  test("review C9: Ctrl+Enter also runs on a Mac", async ({ page }) => {
+    await page.addInitScript(() => Object.defineProperty(navigator, "platform", { get: () => "MacIntel" }));
+    const sqlInput = await open(page);
+    await sqlInput.fill("SELECT 3");
+    for (const key of ["Control+Enter", "Meta+Enter"]) {
+      expect(await sentSql(page, () => sqlInput.press(key))).toBe("SELECT 3");
+      await expect(runButton(page)).toBeEnabled();
+    }
+  });
+
+  test("review T4: the running timer is not announced every second", async ({ page }) => {
+    const sqlInput = await open(page);
+    await page.route(pattern, () => {});
+    await sqlInput.fill("SELECT 1");
+    await runButton(page).click();
+    await expect(page.getByText(/00:0\d/)).toBeVisible();
+    await expect(page.getByRole("status").filter({ hasText: /00:0\d/ })).toHaveCount(0);
+  });
+
+  test("review lows: menu state, Options, schema search and result names", async ({ page }) => {
+    const sqlInput = await open(page);
+    const menu = page.getByRole("navigation", { name: "Workspace sections" });
+    await expect(menu.getByRole("button", { name: "Query Console" })).toHaveAttribute("aria-current", "page");
+    await expect(menu.locator("[aria-current]")).toHaveCount(1);
+
+    await page.getByText("Options").click();
+    await page.getByLabel("Timeout (seconds)").press("Escape");
+    await expect(page.getByLabel("Timeout (seconds)")).toBeHidden();
+    await page.getByText("Options").click();
+    await page.getByRole("heading", { name: "Read-only SQL Query Console" }).click();
+    await expect(page.getByLabel("Timeout (seconds)")).toBeHidden();
+
+    await page.getByLabel("Search tables and columns").fill("id");
+    await expect(page.getByRole("button", { name: "Columns of BigIds" })).toBeDisabled();
+
+    await sqlInput.fill("SELECT id_small FROM bigids");
+    await runButton(page).click();
+    await expect(page.getByRole("table", { name: /Query result/ })).toBeVisible();
+    await page.locator("tbody td").first().press("Enter");
+    await page.getByRole("button", { name: "Copy value" }).click();
+    await expect(page.getByRole("dialog").getByRole("status")).toHaveText(/Copied|blocked/);
+  });
+
+  test("review S5: editor look, example, zero rows, equal column names, restart and users", async ({ page }) => {
+    const sqlInput = await open(page);
+    await expect(page.locator(".cm-lineNumbers")).toBeVisible();
+
+    await page.getByRole("button", { name: "Use this example" }).click();
+    await expect(sqlInput).toContainText('FROM "bigids"');
+    // The keyword is highlighted: it does not have the colour of plain text.
+    const colour = (text: string) =>
+      page.locator(".cm-line span", { hasText: text }).first().evaluate((node) => getComputedStyle(node).color);
+    expect(await colour("SELECT")).not.toBe(await page.locator(".cm-content").evaluate((n) => getComputedStyle(n).color));
+
+    await sqlInput.fill("SELECT 1 AS a WHERE false");
+    await runButton(page).click();
+    await expect(page.getByText("The query ran and returned no rows.")).toBeVisible();
+
+    await page.route(pattern, (route) =>
+      route.fulfill({
+        json: {
+          columns: [
+            { name: "x", arrowType: "Int64" },
+            { name: "x", arrowType: "Int64" },
+          ],
+          rows: [[1, 2]],
+          rowCount: 1,
+          truncated: false,
+          elapsedMs: 1,
+        },
+      }),
+    );
+    await runButton(page).click();
+    await expect(page.locator("tbody td")).toHaveText(["1", "2"]);
+    const download = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Download CSV" }).click();
+    expect(fs.readFileSync(await (await download).path(), "utf8")).toBe("x,x\r\n1,2\r\n");
+    await page.unroute(pattern);
+
+    // A selection on one connector must not label the button of the next.
+    await sqlInput.press("Control+a");
+    await expect(page.getByRole("button", { name: "Run selection" })).toBeVisible();
+    await page.getByLabel("Connector").selectOption({ label: "qa_other (local_file)" });
+    await expect(runButton(page)).toBeVisible();
+
+    // EC-10: the server goes away during a run.
+    await page.route(pattern, (route) => route.abort());
+    await sqlInput.fill("SELECT 'kept across restart'");
+    await runButton(page).click();
+    await expect(page.getByRole("alert")).toContainText("NETWORK_ERROR");
+    await page.reload();
+    await page.getByRole("button", { name: "Query Console" }).click();
+    await expect(sqlInput).toHaveText("SELECT 'kept across restart'");
+
+    // FR-7: drafts are per user.
+    await page.getByRole("button", { name: "Sign out" }).click();
+    const theirs = await open(page, editor);
+    await expect(theirs).toHaveText("");
   });
 });

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::middleware::{forbidden, not_found, require_role, validation, AuthUser, ValidJson};
-use crate::routes::query::{QueryColumnDto, QueryExecuteResponse};
+use crate::routes::query::{browser_safe_rows, QueryColumnDto, QueryExecuteResponse};
 use crate::state::AppState;
 use crate::{ApiFailure, ApiResult};
 
@@ -474,7 +474,7 @@ pub(crate) async fn execute_compiled_chart(
             .into_iter()
             .map(|(name, arrow_type)| QueryColumnDto { name, arrow_type })
             .collect(),
-        rows: outcome.rows,
+        rows: browser_safe_rows(outcome.rows),
         row_count: outcome.row_count,
         truncated: outcome.truncated,
         elapsed_ms: outcome.elapsed_ms,
@@ -550,7 +550,7 @@ pub async fn preview_dataset(
             .into_iter()
             .map(|(name, arrow_type)| QueryColumnDto { name, arrow_type })
             .collect(),
-        rows: outcome.rows,
+        rows: browser_safe_rows(outcome.rows),
         row_count: outcome.row_count,
         truncated: outcome.truncated,
         elapsed_ms: outcome.elapsed_ms,

@@ -11,7 +11,7 @@ runtime dependency on Node.js. Spec 02 adds dbt projects and data contracts
 (section 8d); only *running* dbt needs Python.
 
 This document is the operator/developer guide for Spec 01 (Milestones M1–M4),
-Spec 02 (Milestones M1–M3a), and Spec 03. The dbt view in the SPA (M3b) and column
+Spec 02 (Milestones M1–M3a), Spec 03, and Spec 04 (QC-1). The dbt view in the SPA (M3b) and column
 lineage (M3c) are planned but **not implemented**.
 
 ---
@@ -303,6 +303,17 @@ while `calma serve` is running and writing to the WAL.
 4. **Hard server ceilings (`NFR-4`):** client-provided `timeoutMs`, `maxRows`, and `maxBytes` are always clamped down to the configured server values and hard ceilings (`60000 ms`, `50000 rows`, `20 MiB`). Streaming stops on cap breach with `408 QUERY_TIMEOUT` or `413 BYTE_LIMIT_EXCEEDED`.
 5. **Upload limits (`FR-8`, `EC-4`):** `POST /api/v1/connectors/upload` streams uploads directly to server-generated UUID paths under `<CALMA_DATA_DIR>/uploads/` (client filenames never enter filesystem paths), aborts with `413 BYTE_LIMIT_EXCEEDED` and removes partial files if `CALMA_MAX_UPLOAD_BYTES` is exceeded, and returns `400 VALIDATION_ERROR` with line numbers on malformed UTF-8 / CSV files.
 6. **Connect-time SSRF allowlist (`EC-13`):** `CALMA_CONNECTOR_HOST_ALLOWLIST` is verified at connector creation AND re-verified on every resolved DNS address immediately before opening a socket.
+
+### Query Console (Spec 04)
+
+Admins and editors get a SQL editor with highlighting, a searchable schema browser (click a name to insert it), autocomplete, and CSV download of the loaded rows. `Ctrl/Cmd+Enter` runs the selection, or the statement at the cursor. `Tab` indents; `Esc` then `Tab` leaves the editor.
+
+- The draft text, connector, row limit and timeout are kept in the browser per user and removed on sign-out.
+- Row limits above `CALMA_QUERY_MAX_ROWS` (10,000 by default) are cut to it, and the console says so. A result larger than `CALMA_QUERY_MAX_BYTES` is an error, not a partial result. Raise both variables to page through 50,000 rows.
+- **Cancel** stops waiting. The database ends the query at the timeout at the latest; Calma does not send a cancel command to it.
+- An error position is marked when the message names a line and column: parser messages (`at Line: n, Column: m`) and ClickHouse syntax errors (`(line n, col m)`). PostgreSQL errors carry no position here.
+- Integers beyond 2^53 are sent as text, in query results and chart data, because a browser would round them.
+- Query history and saved queries are not built yet (Spec 04, QC-2).
 
 ---
 
