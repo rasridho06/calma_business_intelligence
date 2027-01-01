@@ -304,6 +304,16 @@ while `calma serve` is running and writing to the WAL.
 5. **Upload limits (`FR-8`, `EC-4`):** `POST /api/v1/connectors/upload` streams uploads directly to server-generated UUID paths under `<CALMA_DATA_DIR>/uploads/` (client filenames never enter filesystem paths), aborts with `413 BYTE_LIMIT_EXCEEDED` and removes partial files if `CALMA_MAX_UPLOAD_BYTES` is exceeded, and returns `400 VALIDATION_ERROR` with line numbers on malformed UTF-8 / CSV files.
 6. **Connect-time SSRF allowlist (`EC-13`):** `CALMA_CONNECTOR_HOST_ALLOWLIST` is verified at connector creation AND re-verified on every resolved DNS address immediately before opening a socket.
 
+### Query Console (Spec 04)
+
+Admins and editors get a SQL editor with highlighting, a searchable schema browser (click a name to insert it), autocomplete, and CSV download of the loaded rows. `Ctrl/Cmd+Enter` runs the selection, or the statement at the cursor. `Tab` indents; `Esc` then `Tab` leaves the editor.
+
+- The draft text, connector, row limit and timeout are kept in the browser per user and removed on sign-out.
+- Row limits above `CALMA_QUERY_MAX_ROWS` (10,000 by default) are cut to it, and the console says so. A result larger than `CALMA_QUERY_MAX_BYTES` is an error, not a partial result. Raise both variables to page through 50,000 rows.
+- **Cancel** stops waiting. The database ends the query at the timeout at the latest; Calma does not send a cancel command to it.
+- An error position is marked only for parser messages (`at Line: n, Column: m`), not for errors raised by the database.
+- Query history and saved queries are not built yet (Spec 04, QC-2).
+
 ---
 
 ## 8b. Arrow Streaming Sync Engine & Worker (Milestone M3)

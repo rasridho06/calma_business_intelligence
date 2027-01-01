@@ -114,6 +114,9 @@ async function startCalmaServer(): Promise<RunningServer> {
       CALMA_ENV: "development",
       CALMA_LOG: "info",
       CALMA_ALERT_HOST_ALLOWLIST: "127.0.0.1",
+      // Spec 04 AC-7 pages through 50,000 rows.
+      CALMA_QUERY_MAX_ROWS: "50000",
+      CALMA_QUERY_MAX_BYTES: "20971520",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -188,6 +191,22 @@ async function assertNoHorizontalOverflow(page: Page): Promise<void> {
   expect(scrollWidth, "viewport must not overflow horizontally (NFR-8)").toBeLessThanOrEqual(
     clientWidth,
   );
+}
+
+async function openConsole(page: Page, baseUrl: string, email: string, password: string) {
+  await page.goto(baseUrl);
+  await page.getByLabel("Email").fill(email);
+  await page.getByLabel("Password").fill(password);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByRole("button", { name: "Query Console" }).click();
+  return page.getByLabel("SQL query");
+}
+
+/** The SQL of the next request that Ctrl+Enter or a Run button sends. */
+async function sentSql(page: Page, trigger: () => Promise<void>): Promise<string> {
+  const request = page.waitForRequest("**/api/v1/query/execute");
+  await trigger();
+  return ((await request).postDataJSON() as { sql: string }).sql;
 }
 
 test.describe.serial("Calma Spec 01 M1–M2 Browser E2E QA", () => {
@@ -334,7 +353,7 @@ test.describe.serial("Calma Spec 01 M1–M2 Browser E2E QA", () => {
         "ORDER BY total_amount DESC",
       ].join("\n"),
     );
-    await page.getByRole("button", { name: "Run query" }).click();
+    await page.getByRole("button", { name: "Run", exact: true }).click();
 
     const resultTable = page.locator("table");
     await expect(resultTable).toBeVisible();
@@ -347,23 +366,24 @@ test.describe.serial("Calma Spec 01 M1–M2 Browser E2E QA", () => {
     await assertNoHorizontalOverflow(page);
 
     // 4. Verify row-cap enforcement & `Truncated at row limit` badge.
-    await page.getByLabel(/Max rows/i).fill("2");
-    await sqlInput.fill("SELECT order_id, amount FROM orders ORDER BY order_id");
-    await page.getByRole("button", { name: "Run query" }).click();
+    await page.getByLabel("Row limit").selectOption("100");
+    await sqlInput.fill("SELECT a.order_id FROM orders a, orders b, orders c");
+    await page.getByRole("button", { name: "Run", exact: true }).click();
 
-    await expect(page.getByText("Truncated at row limit")).toBeVisible();
-    await expect(page.locator("tbody tr")).toHaveCount(2);
+    await expect(page.getByText("Showing the first 100 rows. More rows exist.")).toBeVisible();
+    await expect(page.locator("tbody tr")).toHaveCount(100);
 
     // 5. Verify fail-closed SQL Guard rejections in UI (AC-7 & AC-13).
-    await page.getByLabel(/Max rows/i).fill("100");
     for (const forbiddenSql of [
       "DROP TABLE orders",
       "SELECT 1; SELECT 2",
       "EXPLAIN ANALYZE SELECT COUNT(*) FROM orders",
       "SELEC ??? FROM !!!",
     ]) {
+      // Running one statement of several is allowed now, so select everything.
       await sqlInput.fill(forbiddenSql);
-      await page.getByRole("button", { name: "Run query" }).click();
+      await sqlInput.press("Control+a");
+      await page.getByRole("button", { name: "Run selection" }).click();
       await expect(page.getByRole("alert")).toContainText("QUERY_NOT_READ_ONLY");
     }
 
@@ -425,11 +445,11 @@ test.describe.serial("Calma Spec 01 M1–M2 Browser E2E QA", () => {
     await page.getByRole("button", { name: "Query Console" }).click();
     const sqlInput = page.getByLabel("SQL query");
     await sqlInput.fill("SELECT COUNT(*) AS cnt FROM orders");
-    await page.getByRole("button", { name: "Run query" }).click();
+    await page.getByRole("button", { name: "Run", exact: true }).click();
     await expect(page.getByRole("alert")).toContainText("FORBIDDEN");
 
     await sqlInput.fill("SELECT COUNT(*) AS cnt FROM customers");
-    await page.getByRole("button", { name: "Run query" }).click();
+    await page.getByRole("button", { name: "Run", exact: true }).click();
     await expect(page.locator("tbody")).toContainText("5");
 
     // Editor signs out cleanly.
@@ -437,6 +457,240 @@ test.describe.serial("Calma Spec 01 M1–M2 Browser E2E QA", () => {
     await expect(page.getByRole("heading", { name: "Sign in to Calma" })).toBeVisible();
 
     expect(pageErrors).toEqual([]);
+  });
+
+  test("Spec 04 AC-1, AC-2, AC-3, AC-9: schema browser, alias completion, run statement or selection", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    const chunks: string[] = [];
+    let queries = 0;
+    page.on("request", (request) => {
+      if (/QueryConsole-.*\.js/.test(request.url())) chunks.push(request.url());
+      if (request.url().endsWith("/api/v1/query/execute")) queries += 1;
+    });
+
+    await page.goto(server.baseUrl);
+    await page.getByLabel("Email").fill(editorEmail);
+    await page.getByLabel("Password").fill(editorPassword);
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await expect(page.getByRole("heading", { name: "Welcome, QA Editor" })).toBeVisible();
+    expect(chunks).toEqual([]);
+    await page.getByRole("button", { name: "Query Console" }).click();
+    const sqlInput = page.getByLabel("SQL query");
+    await expect(sqlInput).toBeVisible();
+    expect(chunks).toHaveLength(1);
+
+    // AC-1: a click inserts the quoted name; a blocked table offers nothing.
+    const schema = page.getByRole("complementary", { name: "Schema" });
+    await expect(schema).toContainText("orders");
+    await expect(schema).toContainText("not available");
+    await expect(schema.getByRole("button", { name: "orders", exact: true })).toHaveCount(0);
+    await schema.getByRole("button", { name: "customers", exact: true }).click();
+    await expect(sqlInput).toHaveText('"customers"');
+    expect(queries).toBe(0);
+
+    // AC-2: columns after an alias, with text following the cursor.
+    await sqlInput.fill("SELECT o. FROM customers o");
+    await sqlInput.press("Home");
+    for (let i = 0; i < "SELECT o.".length; i += 1) await sqlInput.press("ArrowRight");
+    await sqlInput.press("Control+Space");
+    const completions = page.locator(".cm-tooltip-autocomplete");
+    await expect(completions).toContainText("customer_id");
+    await expect(completions).toContainText("city");
+    await sqlInput.press("Escape");
+
+    // AC-3: only the statement at the cursor, or only the selection.
+    await sqlInput.fill("SELECT 1 AS one; SELECT ';' AS s -- ; end");
+    expect(await sentSql(page, () => sqlInput.press("Control+Enter"))).toBe("SELECT ';' AS s");
+    await expect(page.locator("tbody")).toContainText(";");
+    await sqlInput.press("Home");
+    for (let i = 0; i < "SELECT 1 AS one".length; i += 1) await sqlInput.press("Shift+ArrowRight");
+    expect(
+      await sentSql(page, () => page.getByRole("button", { name: "Run selection" }).click()),
+    ).toBe("SELECT 1 AS one");
+    await expect(page.locator("thead")).toContainText("one");
+
+    await assertNoHorizontalOverflow(page);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("Spec 04 AC-5, AC-9: the draft survives tabs and reload, not sign-out", async ({ page }) => {
+    const sqlInput = await openConsole(page, server.baseUrl, editorEmail, editorPassword);
+    await sqlInput.fill("SELECT city FROM customers -- not run");
+    await page.getByLabel("Row limit").selectOption("10000");
+
+    await page.getByRole("button", { name: "Connectors" }).click();
+    await page.getByRole("button", { name: "Query Console" }).click();
+    await expect(sqlInput).toHaveText("SELECT city FROM customers -- not run");
+
+    await page.reload();
+    await page.getByRole("button", { name: "Query Console" }).click();
+    await expect(sqlInput).toHaveText("SELECT city FROM customers -- not run");
+    await expect(page.getByLabel("Row limit")).toHaveValue("10000");
+
+    // Keyboard only: Esc then Tab leaves the editor (WCAG 2.1.2).
+    await sqlInput.focus();
+    await sqlInput.press("Escape");
+    await page.keyboard.press("Tab");
+    await expect(sqlInput).not.toBeFocused();
+
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await expect(page.getByRole("heading", { name: "Sign in to Calma" })).toBeVisible();
+    const again = await openConsole(page, server.baseUrl, editorEmail, editorPassword);
+    await expect(page.getByText("Nothing has run yet.")).toBeVisible();
+    await expect(again).toHaveText("");
+    await expect(page.getByLabel("Row limit")).toHaveValue("1000");
+  });
+
+  test("Spec 04 AC-4, AC-6: error position, cancel, network loss and expired session", async ({
+    page,
+  }) => {
+    const sqlInput = await openConsole(page, server.baseUrl, editorEmail, editorPassword);
+
+    // AC-6: the selection starts on line 3 and is wrong on its own second line.
+    await sqlInput.fill("SELECT 1;\n\nSELECT *\nFORM customers");
+    await sqlInput.press("Control+End");
+    await sqlInput.press("Shift+ArrowUp");
+    await sqlInput.press("Shift+Home");
+    await page.getByRole("button", { name: "Run selection" }).click();
+    await expect(page.getByRole("alert")).toContainText("Marked at line 4, column 1.");
+    await expect(page.locator(".cm-line").nth(3)).toHaveClass(/cm-errorLine/);
+    await sqlInput.press("Control+End");
+    await sqlInput.press("x");
+    await expect(page.locator(".cm-errorLine")).toHaveCount(0);
+    await expect(page.getByRole("alert")).not.toContainText("Marked at");
+
+    // AC-4: the cancelled state shows at once, while the request is still open.
+    const pattern = "**/api/v1/query/execute";
+    await page.route(pattern, () => {});
+    await sqlInput.fill("SELECT 1");
+    await page.getByRole("button", { name: "Run", exact: true }).click();
+    await expect(page.getByText(/Running… 00:0/)).toBeVisible();
+    await page.getByRole("button", { name: "Cancel" }).click();
+    await expect(page.getByText("Calma stopped waiting.")).toBeVisible();
+    await page.unroute(pattern);
+
+    // EC-7: a lost connection offers to run again.
+    await page.route(pattern, (route) => route.abort());
+    await page.getByRole("button", { name: "Run", exact: true }).click();
+    await expect(page.getByRole("alert")).toContainText("NETWORK_ERROR");
+    await page.unroute(pattern);
+    await page.getByRole("button", { name: "Run again" }).click();
+    await expect(page.locator("tbody")).toContainText("1");
+
+    // A result cut below the chosen limit is blamed on the server, not on it.
+    await page.route(pattern, (route) =>
+      route.fulfill({
+        json: { columns: [{ name: "x", arrowType: "Int64" }], rows: [[1]], rowCount: 1, truncated: true, elapsedMs: 1 },
+      }),
+    );
+    await page.getByRole("button", { name: "Run", exact: true }).click();
+    await expect(page.getByText("A server limit cut this result below the 1,000 you chose.")).toBeVisible();
+    await page.unroute(pattern);
+
+    // EC-6: an expired session shows the sign-in screen and keeps the draft.
+    await page.route(pattern, (route) =>
+      route.fulfill({ status: 401, json: { error: { code: "UNAUTHORIZED", message: "expired" } } }),
+    );
+    await page.getByRole("button", { name: "Run", exact: true }).click();
+    await expect(page.getByText("Your session expired.")).toBeVisible();
+    await page.unroute(pattern);
+    await page.getByLabel("Email").fill(editorEmail);
+    await page.getByLabel("Password").fill(editorPassword);
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await page.getByRole("button", { name: "Query Console" }).click();
+    await expect(page.getByLabel("SQL query")).toHaveText("SELECT 1");
+  });
+
+  test("Spec 04 AC-7, AC-8, NFR-4, NFR-7: large result, safe CSV and large catalog", async ({ page }) => {
+    const sqlInput = await openConsole(page, server.baseUrl, adminEmail, adminPassword);
+
+    // AC-8
+    await sqlInput.fill(
+      "SELECT '=1+1' AS t, CONCAT('a,\"b\"', CHR(10), 'c') AS q, CAST(NULL AS VARCHAR) AS n, -5 AS d",
+    );
+    await page.getByRole("button", { name: "Run", exact: true }).click();
+    await expect(page.locator("tbody tr")).toHaveCount(1);
+    const download = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Download CSV" }).click();
+    const file = await (await download).path();
+    expect(fs.readFileSync(file, "utf8")).toBe('t,q,n,d\r\n\'=1+1,"a,""b""\nc",,-5\r\n');
+    await page.locator("tbody td").first().press("Enter");
+    await expect(page.getByRole("dialog", { name: "Cell value" })).toContainText("=1+1");
+    await page.getByRole("button", { name: "Close" }).click();
+
+    // AC-7: 7^6 = 117,649 source rows, 10 columns, limit 50,000.
+    await page.getByLabel("Row limit").selectOption("50000");
+    const columns = Array.from({ length: 10 }, (_, i) => `a.amount + ${i} AS c${i}`).join(", ");
+    await sqlInput.fill(`SELECT ${columns} FROM orders a, orders b, orders c, orders d, orders e, orders f`);
+    await page.getByRole("button", { name: "Run", exact: true }).click();
+    await expect(page.getByText("Showing the first 50,000 rows. More rows exist.")).toBeVisible();
+    await expect(page.locator("tbody tr")).toHaveCount(100);
+
+    const timed = async (name: string, action: () => Promise<unknown>) => {
+      const start = Date.now();
+      await action();
+      const elapsed = Date.now() - start;
+      console.log(`${name}: ${elapsed} ms`);
+      return elapsed;
+    };
+    const paging = await timed("next page", async () => {
+      await page.getByRole("button", { name: "Next page" }).click();
+      await expect(page.getByText("Rows 101–200 of 50,000")).toBeVisible();
+    });
+    const sorting = await timed("sort", async () => {
+      await page.getByRole("button", { name: /^c0/ }).click();
+      await expect(page.getByText("Sorted loaded rows only")).toBeVisible();
+      await expect(page.getByText("Rows 1–100 of 50,000")).toBeVisible();
+    });
+    const typing = await timed("typing 20 characters", async () => {
+      await sqlInput.press("Control+End");
+      await page.keyboard.type(" -- abcdefghij klmno");
+    });
+    // Spec 04 budgets hold on a developer machine; shared CI runners get slack.
+    const slack = process.env.CI ? 3 : 1;
+    expect(paging).toBeLessThan(500 * slack);
+    expect(sorting).toBeLessThan(500 * slack);
+    expect(typing / 20).toBeLessThan(100 * slack);
+
+    // NFR-7: 500 tables and 5,000 columns.
+    const tables = Array.from({ length: 500 }, (_, i) => ({
+      id: `t${i}`,
+      schemaName: "public",
+      name: `table_${i}`,
+      tableType: "table",
+      isQueryable: true,
+      rowCount: null,
+      columns: Array.from({ length: 10 }, (_, c) => ({
+        name: `column_${c}`,
+        dataType: "text",
+        nullable: true,
+        isPrimaryKey: false,
+      })),
+    }));
+    await page.route("**/api/v1/connectors", async (route) => {
+      const response = await route.fetch();
+      const body = (await response.json()) as { tables: unknown[] }[];
+      await route.fulfill({ response, json: body.map((connector) => ({ ...connector, tables })) });
+    });
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "Configured connectors (1)" })).toBeVisible();
+    await timed("first open, editor download included", async () => {
+      await page.getByRole("button", { name: "Query Console" }).click();
+      await expect(page.getByText("500 table(s)")).toBeVisible();
+    });
+    await page.getByRole("button", { name: "Connectors" }).click();
+    // The first visit also downloads the editor; NFR-7 is about the catalog.
+    await page.getByRole("button", { name: "Query Console" }).click();
+    await expect(page.getByText("500 table(s)")).toBeVisible();
+    await page.getByRole("button", { name: "Connectors" }).click();
+    const opening = await timed("open schema browser", async () => {
+      await page.getByRole("button", { name: "Query Console" }).click();
+      await expect(page.getByText("500 table(s)")).toBeVisible();
+    });
+    expect(opening).toBeLessThan(500 * slack);
   });
 
   test("FR-11 & NFR-8: Sync Pipelines tab RBAC, hard-delete notice, and structured validation error", async ({

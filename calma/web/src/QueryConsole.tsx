@@ -1,221 +1,360 @@
-import { useState } from "react";
-import type { FormEvent, KeyboardEvent } from "react";
+// Query Console: guarded read-only SQL with a schema browser (Spec 04, QC-1).
+// Loaded lazily by `App.tsx`, so the editor is not in the initial bundle.
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { ApiError, executeQuery } from "./api";
 import type { ConnectorDto, QueryExecuteResponse } from "./api";
+import { loadDraft, ROW_LIMITS, saveDraft } from "./console/draft.ts";
+import { ResultGrid } from "./console/ResultGrid";
+import { SchemaBrowser } from "./console/SchemaBrowser";
+import { SqlEditor } from "./console/SqlEditor";
+import type { SqlEditorHandle } from "./console/SqlEditor";
+import { completionConfig, dialectFor, errorOffset, runTarget, tableReference } from "./console/sqlText.ts";
 
-function formatCell(value: unknown): string {
-  if (value === null || value === undefined) {
-    return "NULL";
-  }
-  if (typeof value === "object") {
-    return JSON.stringify(value);
-  }
-  return String(value);
+type RunState =
+  | { kind: "idle" }
+  | { kind: "running"; isSelection: boolean; startedAt: number; timeoutSeconds: number }
+  | { kind: "done"; result: QueryExecuteResponse; limit: number; run: number }
+  | { kind: "error"; code: string; message: string; position: string | null }
+  | { kind: "cancelled"; timeoutSeconds: number };
+
+const control = "rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900";
+const NETWORK_ERROR = "NETWORK_ERROR";
+
+function Elapsed({ since }: { since: number }): React.JSX.Element {
+  const [now, setNow] = useState(since);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const seconds = Math.max(0, Math.round((now - since) / 1_000));
+  return <>{`${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`}</>;
 }
 
 export function QueryConsole({
   connectors,
+  loading,
+  userId,
+  isAdmin,
+  onSessionExpired,
 }: {
   connectors: ConnectorDto[];
+  loading: boolean;
+  userId: string;
+  isAdmin: boolean;
+  onSessionExpired: () => void;
 }): React.JSX.Element {
   const connected = connectors.filter((c) => c.status === "connected");
-  const [selectedId, setSelectedId] = useState<string>("");
-  const effectiveConnectorId =
-    selectedId && connected.some((c) => c.id === selectedId)
-      ? selectedId
-      : (connected[0]?.id ?? "");
+  const [draft, setDraft] = useState(() => loadDraft(userId));
+  const [kept, setKept] = useState(true);
+  const [state, setState] = useState<RunState>({ kind: "idle" });
+  const [hasSelection, setHasSelection] = useState(false);
 
-  const [sql, setSql] = useState("SELECT 1 AS ok");
-  const [maxRows, setMaxRows] = useState("1000");
-  const [timeoutMs, setTimeoutMs] = useState("30000");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<{ code: string; message: string } | null>(null);
-  const [result, setResult] = useState<QueryExecuteResponse | null>(null);
+  // The stored connector is not replaced when it is gone, so its text is not
+  // run against another source by accident (EC-1).
+  const draftKey = draft.connectorId || (connected[0]?.id ?? "");
+  const selected = connected.find((c) => c.id === draftKey);
+  const text = draft.sql[draftKey] ?? "";
+  const dialect = dialectFor(selected?.type ?? "");
+  const completion = useMemo(
+    () =>
+      completionConfig(
+        selected?.tables ?? [],
+        selected ?? { type: "", database: null, schema: null },
+        isAdmin,
+      ),
+    [selected, isAdmin],
+  );
 
-  async function runQuery(): Promise<void> {
-    if (!effectiveConnectorId) {
+  const editor = useRef<SqlEditorHandle>(null);
+  const running = useRef<AbortController | null>(null);
+  const latestText = useRef(text);
+  latestText.current = text;
+  const runs = useRef(0);
+
+  useEffect(() => setKept(saveDraft(userId, draft)), [userId, draft]);
+  // Leaving the console stops waiting for the answer.
+  useEffect(() => () => running.current?.abort(), []);
+
+  const setText = (value: string): void => {
+    setDraft((d) => ({ ...d, connectorId: draftKey, sql: { ...d.sql, [draftKey]: value } }));
+    // The editor drops its mark on any change, so the message must not point to it.
+    setState((s) => (s.kind === "error" && s.position !== null ? { ...s, position: null } : s));
+  };
+  const insert = useCallback((value: string) => editor.current?.insert(value), []);
+
+  function selectConnector(id: string): void {
+    running.current?.abort();
+    running.current = null;
+    setState({ kind: "idle" });
+    setDraft((d) => ({ ...d, connectorId: id, sql: { ...d.sql, [id]: d.sql[id] ?? text } }));
+  }
+
+  async function run(): Promise<void> {
+    if (running.current !== null || selected === undefined || editor.current === null) {
       return;
     }
-    setBusy(true);
-    setError(null);
+    const { from, to } = editor.current.selection();
+    const target = runTarget(text, from, to, dialect);
+    if (target === null) {
+      return;
+    }
+    const controller = new AbortController();
+    running.current = controller;
+    const limit = draft.maxRows;
+    const timeoutSeconds = draft.timeoutSeconds;
+    setState({ kind: "running", isSelection: target.isSelection, startedAt: Date.now(), timeoutSeconds });
     try {
-      const parsedRows = Number.parseInt(maxRows, 10);
-      const parsedTimeout = Number.parseInt(timeoutMs, 10);
-      const response = await executeQuery({
-        connectorId: effectiveConnectorId,
-        sql,
-        maxRows: Number.isFinite(parsedRows) && parsedRows > 0 ? parsedRows : undefined,
-        timeoutMs: Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : undefined,
-      });
-      setResult(response);
-    } catch (cause) {
-      setResult(null);
-      if (cause instanceof ApiError) {
-        setError({ code: cause.code, message: cause.message });
-      } else if (cause instanceof Error) {
-        setError({ code: "ERROR", message: cause.message });
-      } else {
-        setError({ code: "ERROR", message: "unexpected error" });
+      const result = await executeQuery(
+        { connectorId: selected.id, sql: target.text, maxRows: limit, timeoutMs: timeoutSeconds * 1_000 },
+        controller.signal,
+      );
+      if (running.current === controller) {
+        setState({ kind: "done", result, limit, run: ++runs.current });
       }
+    } catch (cause) {
+      if (running.current !== controller) {
+        return;
+      }
+      if (cause instanceof ApiError && cause.status === 401) {
+        onSessionExpired();
+        return;
+      }
+      if (!(cause instanceof ApiError)) {
+        setState({ kind: "error", code: NETWORK_ERROR, message: "The server could not be reached.", position: null });
+        return;
+      }
+      let position: string | null = null;
+      const offset = errorOffset(cause.message, target.text);
+      // Mark only when the text is still the one that was sent.
+      if (offset !== null && latestText.current === text) {
+        const at = target.from + offset;
+        editor.current?.markError(at);
+        const before = text.slice(0, at).split("\n");
+        position = `line ${before.length}, column ${Array.from(before[before.length - 1] ?? "").length + 1}`;
+      }
+      setState({ kind: "error", code: cause.code, message: cause.message, position });
     } finally {
-      setBusy(false);
+      if (running.current === controller) {
+        running.current = null;
+      }
     }
   }
 
-  function onSubmit(event: FormEvent<HTMLFormElement>): void {
-    event.preventDefault();
-    void runQuery();
+  function cancel(timeoutSeconds: number): void {
+    running.current?.abort();
+    running.current = null;
+    setState({ kind: "cancelled", timeoutSeconds });
   }
 
-  function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>): void {
-    if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
-      event.preventDefault();
-      void runQuery();
-    }
+  if (connected.length === 0) {
+    return (
+      <section className="rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
+        <h2 className="text-base font-semibold text-slate-900">Read-only SQL Query Console</h2>
+        <p className="mt-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">
+          {loading
+            ? "Loading connectors…"
+            : "No connected connectors available. Test a PostgreSQL/ClickHouse connector or upload a CSV/Parquet dataset in the Connectors tab first."}
+        </p>
+      </section>
+    );
   }
+
+  const example = selected?.tables.find((t) => isAdmin || t.isQueryable);
+  const exampleSql = example && selected ? `SELECT *\nFROM ${tableReference(example, selected)}\nLIMIT 10` : "SELECT 1 AS ok";
 
   return (
     <section className="flex flex-col gap-4 rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h2 className="text-base font-semibold text-slate-900">Read-only SQL Query Console</h2>
-          <p className="text-xs text-slate-500">
-            Statements are verified by the fail-closed SQL AST guard before execution. Press
-            Ctrl+Enter to run.
-          </p>
-        </div>
+      <div>
+        <h2 className="text-base font-semibold text-slate-900">Read-only SQL Query Console</h2>
+        <p id="sql-editor-help" className="text-xs text-slate-500">
+          Ctrl+Enter runs the selection, or the statement at the cursor. Tab indents; press Esc then Tab to leave the
+          editor.
+        </p>
       </div>
 
-      {connected.length === 0 ? (
-        <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">
-          No connected connectors available. Test a PostgreSQL/ClickHouse connector or upload a
-          CSV/Parquet dataset in the Connectors tab first.
-        </p>
-      ) : (
-        <form className="flex flex-col gap-3" onSubmit={onSubmit}>
-          <div className="flex flex-wrap items-end gap-3">
-            <label className="flex min-w-60 flex-1 flex-col gap-1 text-xs font-medium text-slate-700">
-              Connector
-              <select
-                value={effectiveConnectorId}
-                onChange={(e) => setSelectedId(e.target.value)}
-                className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900"
-              >
-                {connected.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name} ({c.type})
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="flex w-32 flex-col gap-1 text-xs font-medium text-slate-700">
-              Max rows (≤ 50,000)
-              <input
-                type="number"
-                min={1}
-                max={50000}
-                value={maxRows}
-                onChange={(e) => setMaxRows(e.target.value)}
-                className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900"
-              />
-            </label>
-            <label className="flex w-36 flex-col gap-1 text-xs font-medium text-slate-700">
-              Timeout ms (≤ 60,000)
-              <input
-                type="number"
-                min={100}
-                max={60000}
-                value={timeoutMs}
-                onChange={(e) => setTimeoutMs(e.target.value)}
-                className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900"
-              />
-            </label>
-            <button
-              type="submit"
-              disabled={busy}
-              className="rounded-md bg-indigo-600 px-4 py-1.5 text-sm font-semibold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-60"
-            >
-              {busy ? "Running…" : "Run query"}
-            </button>
-          </div>
-
-          <textarea
-            rows={6}
-            value={sql}
-            onChange={(e) => setSql(e.target.value)}
-            onKeyDown={onKeyDown}
-            spellCheck={false}
-            aria-label="SQL query"
-            className="w-full rounded-md border border-slate-300 bg-slate-950 p-3 font-mono text-sm text-slate-100 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-200"
+      <div className="flex flex-col gap-4 md:flex-row">
+        {selected !== undefined && (
+          <SchemaBrowser
+            key={selected.id}
+            tables={selected.tables}
+            connector={selected}
+            isAdmin={isAdmin}
+            onInsert={insert}
           />
-        </form>
-      )}
+        )}
 
-      {error !== null && (
-        <div
-          role="alert"
-          aria-live="assertive"
-          className="rounded-md border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-800"
-        >
-          <span className="mr-2 rounded bg-red-100 px-1.5 py-0.5 font-mono text-xs font-semibold text-red-900">
-            {error.code}
-          </span>
-          <span>{error.message}</span>
-        </div>
-      )}
-
-      {result !== null && (
-        <div className="flex flex-col gap-2">
-          <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
-            <span>
-              <strong>{result.rowCount.toLocaleString()}</strong> row(s)
-            </span>
-            <span>·</span>
-            <span>
-              <strong>{result.elapsedMs}</strong> ms
-            </span>
-            {result.truncated && (
-              <span className="rounded bg-amber-100 px-2 py-0.5 font-medium text-amber-800">
-                Truncated at row limit
-              </span>
+        <div className="flex min-w-0 flex-1 flex-col gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Connector"
+              value={selected?.id ?? ""}
+              onChange={(e) => selectConnector(e.target.value)}
+              className={control}
+            >
+              {selected === undefined && <option value="">Choose a connector…</option>}
+              {connected.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} ({c.type})
+                </option>
+              ))}
+            </select>
+            <span className="flex-1" />
+            <select
+              aria-label="Row limit"
+              value={draft.maxRows}
+              onChange={(e) => setDraft((d) => ({ ...d, maxRows: Number(e.target.value) }))}
+              className={control}
+            >
+              {ROW_LIMITS.map((limit) => (
+                <option key={limit} value={limit}>
+                  Limit {limit.toLocaleString("en-US")}
+                </option>
+              ))}
+            </select>
+            <details className="relative">
+              <summary className={`${control} cursor-pointer list-none`}>Options ▾</summary>
+              <div className="absolute right-0 z-10 mt-1 w-64 rounded-md border border-slate-300 bg-white p-3 text-xs text-slate-700 shadow-lg">
+                <label className="flex flex-col gap-1 font-medium">
+                  Timeout (seconds)
+                  <input
+                    type="number"
+                    min={1}
+                    max={60}
+                    value={draft.timeoutSeconds}
+                    onChange={(e) =>
+                      setDraft((d) => ({ ...d, timeoutSeconds: Math.min(60, Math.max(1, Number(e.target.value) || 30)) }))
+                    }
+                    className={control}
+                  />
+                </label>
+                <p className="mt-2 text-slate-500">The server may enforce a lower limit.</p>
+              </div>
+            </details>
+            {state.kind === "running" ? (
+              <button
+                type="button"
+                onClick={() => cancel(state.timeoutSeconds)}
+                className="rounded-md border border-red-300 bg-white px-4 py-1.5 text-sm font-semibold text-red-700 hover:bg-red-50"
+              >
+                Cancel
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void run()}
+                disabled={selected === undefined || text.trim() === ""}
+                className="rounded-md bg-indigo-600 px-4 py-1.5 text-sm font-semibold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-60"
+              >
+                {hasSelection ? "Run selection" : "Run"}
+              </button>
             )}
           </div>
 
-          <div className="max-h-96 overflow-auto rounded-md border border-slate-200">
-            <table className="w-full border-collapse text-left text-xs">
-              <thead className="sticky top-0 bg-slate-50">
-                <tr className="border-b border-slate-200">
-                  {result.columns.map((col, idx) => (
-                    <th key={`${col.name}-${idx}`} className="px-3 py-2 font-semibold text-slate-800">
-                      <div>{col.name}</div>
-                      <div className="font-mono text-[10px] font-normal text-slate-500">
-                        {col.arrowType}
-                      </div>
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {result.rows.map((row, rowIdx) => (
-                  <tr key={rowIdx} className="border-b border-slate-100 last:border-0">
-                    {row.map((cell, colIdx) => (
-                      <td
-                        key={colIdx}
-                        className={`whitespace-nowrap px-3 py-1.5 font-mono ${
-                          cell === null ? "italic text-slate-400" : "text-slate-800"
-                        }`}
-                      >
-                        {formatCell(cell)}
-                      </td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          {selected === undefined && (
+            <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">
+              The connector of this draft is not connected. Choose another connector; your text is kept.
+            </p>
+          )}
+          {!kept && (
+            <p className="text-xs text-amber-800">Your draft will not be kept: browser storage is unavailable.</p>
+          )}
+
+          <SqlEditor
+            ref={editor}
+            value={text}
+            dialect={dialect}
+            completion={completion}
+            onChange={setText}
+            onSelection={setHasSelection}
+            onRun={() => void run()}
+          />
+
+          {state.kind === "idle" && (
+            <div className="flex flex-col items-center gap-2 rounded-md border border-dashed border-slate-300 p-8 text-center text-sm text-slate-600">
+              <p>Nothing has run yet.</p>
+              {text.trim() === "" && (
+                <>
+                  <pre className="rounded bg-slate-50 px-3 py-2 text-left font-mono text-xs text-slate-800">{exampleSql}</pre>
+                  <button type="button" onClick={() => setText(exampleSql)} className={control}>
+                    Use this example
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+
+          {state.kind === "running" && (
+            <div role="status" className="rounded-md border border-dashed border-slate-300 p-8 text-center text-sm">
+              <p className="font-semibold text-slate-900">
+                {state.isSelection ? "Running selection…" : "Running…"} <Elapsed since={state.startedAt} />
+              </p>
+              <p className="mt-1 text-slate-500">
+                Cancel stops waiting. The database stops the query after {state.timeoutSeconds} s at the latest.
+              </p>
+            </div>
+          )}
+
+          {state.kind === "cancelled" && (
+            <div role="status" className="rounded-md border border-slate-200 bg-slate-50 p-4 text-sm text-slate-700">
+              <strong>Cancelled.</strong> Calma stopped waiting. The database stops the query after{" "}
+              {state.timeoutSeconds} s at the latest.
+            </div>
+          )}
+
+          {state.kind === "error" && (
+            <div
+              role="alert"
+              aria-live="assertive"
+              className="rounded-md border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-800"
+            >
+              <span className="mr-2 rounded bg-red-100 px-1.5 py-0.5 font-mono text-xs font-semibold text-red-900">
+                {state.code}
+              </span>
+              <span className="break-words">{state.message}</span>
+              {state.position !== null && <p className="mt-1 font-semibold">Marked at {state.position}.</p>}
+              {state.code === "BYTE_LIMIT_EXCEEDED" && (
+                <p className="mt-1">Select fewer columns or use a smaller row limit.</p>
+              )}
+              {state.code === NETWORK_ERROR && (
+                <button type="button" onClick={() => void run()} className={`mt-2 block ${control}`}>
+                  Run again
+                </button>
+              )}
+            </div>
+          )}
+
+          {state.kind === "done" && (
+            <>
+              {state.result.truncated && (
+                <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">
+                  Showing the first <strong>{state.result.rowCount.toLocaleString("en-US")}</strong> rows. More rows
+                  exist.
+                  {state.result.rowCount < state.limit &&
+                    ` A server limit cut this result below the ${state.limit.toLocaleString("en-US")} you chose.`}
+                </p>
+              )}
+              <div role="status" className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
+                <span
+                  className={`rounded px-2 py-0.5 font-semibold ${
+                    state.result.truncated ? "bg-amber-100 text-amber-800" : "bg-green-100 text-green-800"
+                  }`}
+                >
+                  {state.result.truncated ? "Truncated" : "Success"}
+                </span>
+                <span>
+                  <strong>{state.result.rowCount.toLocaleString("en-US")}</strong> row(s)
+                </span>
+                <span>{state.result.elapsedMs} ms</span>
+              </div>
+              {state.result.rowCount === 0 && (
+                <p className="text-sm text-slate-600">The query ran and returned no rows.</p>
+              )}
+              <ResultGrid key={state.run} result={state.result} />
+            </>
+          )}
         </div>
-      )}
+      </div>
     </section>
   );
 }

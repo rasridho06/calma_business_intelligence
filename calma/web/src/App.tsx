@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import type { FormEvent } from "react";
 
 import {
@@ -27,7 +27,8 @@ import { BiStudioPanel } from "./BiStudioPanel";
 import { ConnectorsPanel } from "./ConnectorsPanel";
 import { LineagePanel } from "./LineagePanel";
 import { PublishedDashboardsView } from "./PublishedDashboardsView";
-import { QueryConsole } from "./QueryConsole";
+import { clearDraft } from "./console/draft.ts";
+import { LoadBoundary } from "./console/LoadBoundary";
 import { SyncPipelinesPanel } from "./SyncPipelinesPanel";
 
 /** How often the health probe is refreshed (milliseconds). */
@@ -417,6 +418,9 @@ function UsersPanel({ user }: { user: UserDto }): React.JSX.Element {
 }
 
 /** The application shell. */
+// The query console brings the code editor, so it is loaded on first use (NFR-3).
+const QueryConsole = lazy(() => import("./QueryConsole").then((m) => ({ default: m.QueryConsole })));
+
 export function App(): React.JSX.Element {
   const [sessionState, setSessionState] = useState<SessionState>("loading");
   const [user, setUser] = useState<UserDto | null>(null);
@@ -451,6 +455,12 @@ export function App(): React.JSX.Element {
       setActiveTab("dashboards");
     }
   }, [user, canWrite, activeTab]);
+
+  const onSessionExpired = useCallback(() => {
+    setUser(null);
+    setSessionState("anonymous");
+    setSessionError("Your session expired. Sign in again. Your query draft is kept.");
+  }, []);
 
   const showActivity = (target: ActivityTarget) => {
     setActivityTarget(target);
@@ -529,6 +539,7 @@ export function App(): React.JSX.Element {
     } catch (cause) {
       if (cause instanceof ApiError && cause.status === 401) {
         // The server already considers the session absent or expired.
+        clearDraft(user?.id ?? "");
         setUser(null);
         setSessionState("anonymous");
         return;
@@ -539,6 +550,7 @@ export function App(): React.JSX.Element {
       setSignOutError(errorMessage(cause));
       return;
     }
+    clearDraft(user?.id ?? "");
     setUser(null);
     setSessionState("anonymous");
   }
@@ -596,6 +608,7 @@ export function App(): React.JSX.Element {
               <SignInForm
                 onSignedIn={(signedIn) => {
                   setSignOutError(null);
+                  setSessionError(null);
                   setUser(signedIn);
                   setSessionState("authenticated");
                 }}
@@ -808,7 +821,19 @@ export function App(): React.JSX.Element {
             onRefresh={refreshConnectors}
           />
         )}
-        {canWrite && activeTab === "query" && <QueryConsole connectors={connectors} />}
+        {canWrite && activeTab === "query" && (
+          <LoadBoundary>
+            <Suspense fallback={<p className="text-sm text-slate-600">Loading the query console…</p>}>
+              <QueryConsole
+                connectors={connectors}
+                loading={connectorsLoading}
+                userId={user.id}
+                isAdmin={user.role === "admin"}
+                onSessionExpired={onSessionExpired}
+              />
+            </Suspense>
+          </LoadBoundary>
+        )}
         {canWrite && activeTab === "pipelines" && (
           <SyncPipelinesPanel
             user={user}

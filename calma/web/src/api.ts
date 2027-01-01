@@ -484,7 +484,10 @@ export function toggleTableQueryable(
 }
 
 /** `POST /api/v1/query/execute` → execute a guarded read-only SQL query. */
-export function executeQuery(payload: QueryExecuteRequest): Promise<QueryExecuteResponse> {
+export function executeQuery(
+  payload: QueryExecuteRequest,
+  signal?: AbortSignal,
+): Promise<QueryExecuteResponse> {
   const timeoutMs = Math.min(
     (payload.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS) + 5_000,
     LONG_REQUEST_TIMEOUT_MS,
@@ -494,6 +497,7 @@ export function executeQuery(payload: QueryExecuteRequest): Promise<QueryExecute
     {
       method: "POST",
       body: JSON.stringify(payload),
+      ...(signal ? { signal } : {}),
     },
     timeoutMs,
   );
