@@ -360,24 +360,28 @@ async fn ac_5_ac_7_ac_13_real_clickhouse_24_8_discovery_and_guarded_queries() {
     assert_eq!(outcome.row_count, 1);
     assert_eq!(outcome.rows[0][0], serde_json::json!(2));
 
-    // EC-5: rows that are larger inside ClickHouse than on the wire must not end
-    // early at the byte cap without a word.
-    let small = QueryCaps::new(10_000, 200_000, 600_000);
-    match engine
+    // EC-5: ClickHouse counts a result in memory, where it is larger than in the
+    // response, and ends it at its own byte cap without a word. That cap must
+    // not hide rows of a result that fits.
+    let fits = QueryCaps::new(10_000, 50_000, 300_000);
+    let numbers = engine
         .execute(
             &ctx,
-            "SELECT materialize('') AS s FROM numbers(100000) SETTINGS max_block_size = 1000",
-            &small,
+            "SELECT number AS v FROM numbers(40000) SETTINGS max_block_size = 1000",
+            &fits,
         )
         .await
-    {
-        Ok(outcome) => assert!(
-            outcome.truncated || outcome.row_count == 100_000,
-            "a partial result of {} rows looks complete",
-            outcome.row_count
-        ),
-        Err(error) => assert!(matches!(error, EngineError::ByteLimitExceeded), "{error:?}"),
-    }
+        .expect("269 KB fit");
+    assert_eq!((numbers.row_count, numbers.truncated), (40_000, false));
+    let error = engine
+        .execute(
+            &ctx,
+            "SELECT materialize(toUInt256(0)) AS v FROM numbers(50000) SETTINGS max_block_size = 1000",
+            &QueryCaps::new(10_000, 50_000, 100_000),
+        )
+        .await
+        .expect_err("more than 100 KB");
+    assert!(matches!(error, EngineError::ByteLimitExceeded), "{error:?}");
 
     // AC-13: SSRF table function `url(...)` and unparsable SQL rejected before forwarding.
     for bad_sql in [
