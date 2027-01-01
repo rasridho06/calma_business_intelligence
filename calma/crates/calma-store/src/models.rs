@@ -1226,3 +1226,55 @@ pub enum AlertResult {
     Retry { error: String, at: String },
     Failed { error: String },
 }
+
+/// One row of `query_history` (`Spec 04 FR-13`).
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct QueryHistoryEntry {
+    pub id: String,
+    pub user_id: String,
+    pub connector_id: Option<String>,
+    pub sql: String,
+    pub status: String,
+    pub error_code: Option<String>,
+    pub elapsed_ms: i64,
+    pub row_count: Option<i64>,
+    pub truncated: bool,
+    pub started_at: String,
+}
+
+/// Filter for listing query history (`Spec 04 FR-15`, `FR-16`).
+#[derive(Debug, Clone, Default)]
+pub struct QueryHistoryFilter {
+    /// When `Some`, restricts rows to this user (always set for non-admins).
+    pub user_id: Option<String>,
+    pub connector_id: Option<String>,
+    pub status: Option<String>,
+    /// Keyset cursor formatted as `<started_at>|<id>`.
+    pub cursor: Option<(String, String)>,
+    pub limit: i64,
+}
+
+/// One row of `saved_queries` (`Spec 04 FR-17`–`FR-19`).
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct SavedQuery {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub connector_id: Option<String>,
+    pub sql: String,
+    pub owner_id: String,
+    pub version: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Fields to update an existing saved query with optimistic concurrency (`FR-18`).
+#[derive(Debug, Clone)]
+pub struct SavedQueryUpdate {
+    pub name: String,
+    pub description: String,
+    pub connector_id: Option<String>,
+    pub sql: String,
+    pub version: i64,
+    pub updated_at: String,
+}

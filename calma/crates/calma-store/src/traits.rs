@@ -13,8 +13,9 @@ use crate::models::{
     ContractTargetType, DbtNodeColumnRecord, DbtNodeRecord, DbtProjectRecord, DbtProjectSummary,
     DbtRunCompletion, DbtRunNodeResultRecord, DbtRunRecord, DiscoveredTable, DueAlert, FireFilter,
     FireRow, MaterializedAssetRow, NewDbtRun, NewWorkspaceCommit, PublishedDashboardSummary,
-    RunFilter, RunRow, Schedule, Session, SyncPipeline, SyncRun, SyncRunCompletion, TreeEntry,
-    User, WorkspaceCommitRecord,
+    QueryHistoryEntry, QueryHistoryFilter, RunFilter, RunRow, SavedQuery, SavedQueryUpdate,
+    Schedule, Session, SyncPipeline, SyncRun, SyncRunCompletion, TreeEntry, User,
+    WorkspaceCommitRecord,
 };
 
 /// CRUD access to the `users` table.
@@ -601,4 +602,49 @@ pub trait AlertRepo {
 
     /// Deletes deliveries that ended more than 90 days ago (`NFR-5`).
     async fn delete_old_alerts(&self, now: &str) -> Result<(), ApiError>;
+}
+
+/// Access to `query_history` and `saved_queries` (`Spec 04 QC-2`).
+#[async_trait]
+pub trait QueryConsoleRepo {
+    /// Stores one query history row and applies retention for that user
+    /// (90 days globally, at most 1,000 entries for `entry.user_id`).
+    async fn record_query_history(&self, entry: &QueryHistoryEntry) -> Result<(), ApiError>;
+
+    /// Lists query history newest first with keyset pagination.
+    async fn list_query_history(
+        &self,
+        filter: &QueryHistoryFilter,
+    ) -> Result<(Vec<QueryHistoryEntry>, Option<String>), ApiError>;
+
+    /// Removes history older than 90 days relative to `now` and caps each user
+    /// at the 1,000 newest entries (`OD-2`).
+    async fn prune_query_history(&self, now: &str) -> Result<(), ApiError>;
+
+    /// Lists all saved queries visible to writers (`OD-5`).
+    async fn list_saved_queries(&self) -> Result<Vec<SavedQuery>, ApiError>;
+
+    async fn get_saved_query(&self, id: &str) -> Result<Option<SavedQuery>, ApiError>;
+
+    /// Creates a saved query and writes an audit event without the SQL text (`FR-19`).
+    async fn create_saved_query(&self, query: &SavedQuery) -> Result<(), ApiError>;
+
+    /// Updates a saved query if `update.version` matches and caller is owner or admin.
+    /// Writes an audit event without the SQL text (`FR-18`, `FR-19`).
+    async fn update_saved_query(
+        &self,
+        id: &str,
+        update: &SavedQueryUpdate,
+        actor_id: &str,
+        is_admin: bool,
+    ) -> Result<SavedQuery, ApiError>;
+
+    /// Deletes a saved query if caller is owner or admin.
+    /// Writes an audit event without the SQL text (`FR-19`).
+    async fn delete_saved_query(
+        &self,
+        id: &str,
+        actor_id: &str,
+        is_admin: bool,
+    ) -> Result<(), ApiError>;
 }

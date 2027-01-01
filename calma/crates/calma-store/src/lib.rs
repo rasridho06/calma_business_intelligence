@@ -5,6 +5,7 @@ mod activity;
 mod alerts;
 mod history;
 pub mod models;
+mod query_console;
 mod schedule;
 pub mod sqlite;
 pub mod traits;
@@ -19,13 +20,13 @@ pub use models::{
     DbtRunCompletion, DbtRunNodeResultRecord, DbtRunRecord, DbtRunStatus, DbtSourceMode,
     DiscoveredColumn, DiscoveredTable, DueAlert, FireFilter, FireRow, FireRunRow,
     MaterializedAssetRow, NewDbtRun, NewWorkspaceCommit, PreparedAssetChange,
-    PublishedDashboardSummary, RunFilter, RunKind, RunRow, RunSchedule, Schedule,
-    ScheduleDbtTarget, ScheduleTargets, SchemaPolicy, Session, SyncErrorClass, SyncMode,
-    SyncPipeline, SyncRun, SyncRunCompletion, SyncRunStatus, TreeEntry, User, UserRole,
-    WorkspaceCommitRecord,
+    PublishedDashboardSummary, QueryHistoryEntry, QueryHistoryFilter, RunFilter, RunKind, RunRow,
+    RunSchedule, SavedQuery, SavedQueryUpdate, Schedule, ScheduleDbtTarget, ScheduleTargets,
+    SchemaPolicy, Session, SyncErrorClass, SyncMode, SyncPipeline, SyncRun, SyncRunCompletion,
+    SyncRunStatus, TreeEntry, User, UserRole, WorkspaceCommitRecord,
 };
 pub use sqlite::SqliteStore;
 pub use traits::{
     ActivityRepo, AlertRepo, AuditRepo, ConnectorRepo, ContractRepo, DashboardReadRepo, DbtRepo,
-    ScheduleRepo, SessionRepo, SyncRepo, UserRepo, WorkspaceRepo,
+    QueryConsoleRepo, ScheduleRepo, SessionRepo, SyncRepo, UserRepo, WorkspaceRepo,
 };

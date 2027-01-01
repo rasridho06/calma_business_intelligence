@@ -3,7 +3,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { ApiError, executeQuery } from "./api";
-import type { ConnectorDto, QueryExecuteResponse } from "./api";
+import type { ConnectorDto, QueryExecuteResponse, SavedQueryDto } from "./api";
+import { HistoryDrawer, SavedQueriesDrawer, SaveQueryDialog } from "./console/ConsoleDrawers";
 import { isDraftRemoval, loadDraft, ROW_LIMITS, saveDraft, TIMEOUT_SECONDS } from "./console/draft.ts";
 import { ResultGrid } from "./console/ResultGrid";
 import { SchemaBrowser } from "./console/SchemaBrowser";
@@ -51,6 +52,13 @@ export function QueryConsole({
   const [state, setState] = useState<RunState>({ kind: "idle" });
   const [hasSelection, setHasSelection] = useState(false);
   const [signedOut, setSignedOut] = useState(false);
+  const [drawer, setDrawer] = useState<"history" | "saved" | null>(null);
+  const [saveOpen, setSaveOpen] = useState(false);
+  const [savedRefresh, setSavedRefresh] = useState(0);
+  const [activeSaved, setActiveSaved] = useState<SavedQueryDto | null>(null);
+  const [lastSavedSql, setLastSavedSql] = useState<string | null>(null);
+  const [docVersion, setDocVersion] = useState(0);
+  const [notice, setNotice] = useState<string | null>(null);
 
   // The stored connector is not replaced when it is gone, so its text is not
   // run against another source by accident (EC-1).
@@ -87,6 +95,45 @@ export function QueryConsole({
   }, [userId]);
   // Leaving the console stops waiting for the answer.
   useEffect(() => () => running.current?.abort(), []);
+  // Ctrl/Cmd+S opens the Save dialog from anywhere in the console (FR-17).
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        if (connected.length > 0 && latestText.current.trim() !== "") {
+          setSaveOpen(true);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [connected.length]);
+
+  const hasUnsavedDraft = useCallback(
+    (incomingSql: string): boolean =>
+      text.trim() !== "" && text !== incomingSql && text !== lastSavedSql,
+    [text, lastSavedSql],
+  );
+
+  const loadSqlIntoEditor = useCallback(
+    (sql: string, connectorId: string | null, saved: SavedQueryDto | null): void => {
+      const targetConnector =
+        connectorId !== null && connected.some((c) => c.id === connectorId) ? connectorId : draftKey;
+      if (connectorId !== null && targetConnector !== connectorId) {
+        setNotice("The connector of this query is not connected. Loaded into the current connector.");
+      } else {
+        setNotice(saved !== null ? `Opened saved query “${saved.name}” (v${saved.version}).` : "Loaded query from history.");
+      }
+      setDraft((d) => ({ ...d, connectorId: targetConnector, sql: { ...d.sql, [targetConnector]: sql } }));
+      setActiveSaved(saved);
+      setLastSavedSql(saved !== null ? sql : null);
+      setDocVersion((v) => v + 1);
+      setDrawer(null);
+      setState({ kind: "idle" });
+      setHasSelection(false);
+    },
+    [connected, draftKey],
+  );
 
   const setText = (value: string): void => {
     setDraft((d) => ({ ...d, connectorId: draftKey, sql: { ...d.sql, [draftKey]: value } }));
@@ -209,12 +256,40 @@ export function QueryConsole({
 
   return (
     <section className="flex flex-col gap-4 rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
-      <div>
-        <h2 className="text-base font-semibold text-slate-900">Read-only SQL Query Console</h2>
-        <p id="sql-editor-help" className="text-xs text-slate-500">
-          Ctrl+Enter runs the selection, or the statement at the cursor. Tab indents; press Esc then Tab to leave the
-          editor.
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <h2 className="text-base font-semibold text-slate-900">Read-only SQL Query Console</h2>
+          <p id="sql-editor-help" className="text-xs text-slate-500">
+            Ctrl+Enter runs the selection, or the statement at the cursor. Ctrl+S saves. Tab indents; press Esc then Tab
+            to leave the editor.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            aria-pressed={drawer === "history"}
+            onClick={() => setDrawer((d) => (d === "history" ? null : "history"))}
+            className={control}
+          >
+            History
+          </button>
+          <button
+            type="button"
+            aria-pressed={drawer === "saved"}
+            onClick={() => setDrawer((d) => (d === "saved" ? null : "saved"))}
+            className={control}
+          >
+            Saved queries
+          </button>
+          <button
+            type="button"
+            onClick={() => setSaveOpen(true)}
+            disabled={text.trim() === ""}
+            className={`${control} disabled:opacity-50`}
+          >
+            Save
+          </button>
+        </div>
       </div>
 
       <div className="flex flex-col gap-4 md:flex-row">
@@ -321,9 +396,40 @@ export function QueryConsole({
           {!kept && (
             <p className="text-xs text-amber-800">Your draft will not be kept: browser storage is unavailable.</p>
           )}
+          {notice !== null && (
+            <p role="status" className="rounded-md border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs text-indigo-900">
+              {notice}
+            </p>
+          )}
+
+          {drawer === "history" && (
+            <HistoryDrawer
+              connectors={connectors}
+              hasUnsavedDraft={hasUnsavedDraft}
+              onLoad={(sql, connectorId) => loadSqlIntoEditor(sql, connectorId, null)}
+              onClose={() => setDrawer(null)}
+            />
+          )}
+          {drawer === "saved" && (
+            <SavedQueriesDrawer
+              connectors={connectors}
+              userId={userId}
+              isAdmin={isAdmin}
+              refreshKey={savedRefresh}
+              hasUnsavedDraft={hasUnsavedDraft}
+              onOpen={(saved) => loadSqlIntoEditor(saved.sql, saved.connectorId, saved)}
+              onDeleted={(id) => {
+                if (activeSaved?.id === id) {
+                  setActiveSaved(null);
+                  setLastSavedSql(null);
+                }
+              }}
+              onClose={() => setDrawer(null)}
+            />
+          )}
 
           <SqlEditor
-            key={draftKey}
+            key={`${draftKey}:${docVersion}`}
             ref={editor}
             value={text}
             dialect={dialect}
@@ -331,6 +437,7 @@ export function QueryConsole({
             onChange={setText}
             onSelection={setHasSelection}
             onRun={() => void run()}
+            onSave={() => setSaveOpen(true)}
           />
 
           {state.kind === "idle" && (
@@ -421,6 +528,25 @@ export function QueryConsole({
           )}
         </div>
       </div>
+
+      {saveOpen && (
+        <SaveQueryDialog
+          open={saveOpen}
+          sql={text}
+          connectorId={selected?.id ?? null}
+          connectors={connectors}
+          existing={activeSaved}
+          canUpdateExisting={activeSaved !== null && (isAdmin || activeSaved.ownerId === userId)}
+          onSaved={(saved) => {
+            setActiveSaved(saved);
+            setLastSavedSql(saved.sql);
+            setSavedRefresh((r) => r + 1);
+            setSaveOpen(false);
+            setNotice(`Saved “${saved.name}” (v${saved.version}).`);
+          }}
+          onClose={() => setSaveOpen(false)}
+        />
+      )}
     </section>
   );
 }

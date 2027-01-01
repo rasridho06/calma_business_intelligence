@@ -1641,4 +1641,50 @@ test.describe("Calma Spec 04 review fixes", () => {
     const theirs = await open(page, editor);
     await expect(theirs).toHaveText("");
   });
+
+  test("Spec 04 QC-2: save, reopen without running, history filter, and unsaved draft warning", async ({
+    page,
+  }) => {
+    const sqlInput = await open(page, admin);
+    const savedSql = "SELECT 42 AS qc2_answer";
+    await sqlInput.fill(savedSql);
+
+    // Run once so History has a real success entry.
+    await runButton(page).click();
+    await expect(page.getByText("Success", { exact: true })).toBeVisible();
+
+    // Save via Ctrl+S / dialog (FR-17).
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Save query" });
+    await expect(dialog).toBeVisible();
+    await dialog.getByLabel("Name").fill("QC2 Answer");
+    await dialog.getByLabel("Description (optional)").fill("Smoke check");
+    await dialog.getByRole("button", { name: "Save" }).click();
+    await expect(dialog).toBeHidden();
+    await expect(page.getByRole("status").first()).toContainText("QC2 Answer");
+
+    // Type an unsaved draft and try loading from History -> warns before replacing (FR-15).
+    await sqlInput.fill("SELECT 'unsaved_work'");
+    let executed = 0;
+    page.on("request", (req) => {
+      if (req.url().endsWith("/api/v1/query/execute")) executed++;
+    });
+
+    await page.getByRole("button", { name: "History" }).click();
+    const hist = page.getByRole("complementary", { name: "Query history" });
+    await expect(hist).toContainText(savedSql);
+    await hist.getByRole("button", { name: new RegExp(savedSql) }).first().click();
+    await expect(hist.getByRole("alert")).toContainText("Replace your current draft");
+    await hist.getByRole("button", { name: "Replace draft" }).click();
+    await expect(sqlInput).toHaveText(savedSql);
+    expect(executed).toBe(0);
+
+    // Open Saved queries drawer, verify entry appears, then delete it cleanly.
+    await page.getByRole("button", { name: "Saved queries" }).click();
+    const saved = page.getByRole("complementary", { name: "Saved queries" });
+    await expect(saved).toContainText("QC2 Answer");
+    await saved.getByRole("button", { name: "Delete" }).first().click();
+    await saved.getByRole("button", { name: "Confirm delete" }).click();
+    await expect(saved).toContainText("No saved queries yet");
+  });
 });

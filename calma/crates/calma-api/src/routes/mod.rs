@@ -19,7 +19,7 @@ pub mod workspace;
 use axum::extract::DefaultBodyLimit;
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{get, patch, post, put};
 use axum::Router;
 use calma_core::{ApiError, ErrorCode};
 use calma_store::User;
@@ -114,6 +114,15 @@ pub fn build_api_router(state: AppState) -> Router {
         )
         .route("/v1/connectors/{id}/test", post(connectors::test_connector))
         .route("/v1/query/execute", post(query::execute_query))
+        .route("/v1/query/history", get(query::list_query_history))
+        .route(
+            "/v1/saved-queries",
+            get(query::list_saved_queries).post(query::create_saved_query),
+        )
+        .route(
+            "/v1/saved-queries/{id}",
+            put(query::update_saved_query).delete(query::delete_saved_query),
+        )
         .route("/v1/owners", get(activity::list_owners))
         .route("/v1/activity/changes", get(activity::list_changes))
         .route("/v1/activity/runs", get(activity::list_runs))
