@@ -3,8 +3,9 @@
 - **Author:** rasridho06 (with Claude)
 - **Date:** 2026-12-27
 - **Status:** Approved (owner, 2027-01-01; OD-1 to OD-5 as recommended)
+- **Amended:** 2027-01-01, after the review of QC-1 (FR-2, FR-5, FR-7 to FR-9, FR-11, EC-1, EC-6, EC-11, API Contracts)
 - **Reviewers:** rasridho06 (approved)
-- **Research:** `docs/research/reports/Query console Calma yang mudah dipakai.md`
+- **Research:** `docs/research/reports/Calma query console usability.md`
 - **Mockups:** `docs/design/query-console/` (`01` to `07`, PNG)
 
 ---
@@ -25,7 +26,7 @@ Calma's purpose is that data work is documented and tracked. Ad-hoc queries curr
 
 | Milestone | Content | Backend change | Requirements |
 |---|---|---|---|
-| **QC-1** Write and run comfortably | Editor, schema browser, autocomplete, run selection, cancel, draft, error position, limits, export, pagination | None | FR-1 to FR-12 |
+| **QC-1** Write and run comfortably | Editor, schema browser, autocomplete, run selection, cancel, draft, error position, limits, export, pagination | Large integers as text | FR-1 to FR-12 |
 | **QC-2** Keep a record | Query history and saved queries | Migration `0008`, new endpoints | FR-13 to FR-19 |
 
 Each milestone is one pull request and is usable on its own.
@@ -36,7 +37,7 @@ Each has a recommended default. Approving the spec approves the defaults unless 
 
 | # | Question | Recommended default |
 |---|---|---|
-| OD-1 | Add `codemirror` and `@codemirror/lang-sql` (MIT, about 150 KB gzip, loaded only on the console)? | Yes |
+| OD-1 | Add `codemirror` and `@codemirror/lang-sql` (MIT, about 150 KB gzip, loaded only on the console)? The CodeMirror packages that the code imports are listed as direct dependencies too. | Yes |
 | OD-2 | How long to keep query history? | 90 days and at most 1,000 entries per user |
 | OD-3 | Who reads history? | Each user their own; admins read all |
 | OD-4 | Saved queries in a simple table, or as a versioned workspace asset (commit, publish, rollback)? | Simple table now. Versioning is a later spec. |
@@ -48,19 +49,19 @@ Each has a recommended default. Approving the spec approves the defaults unless 
 
 ### QC-1: Editor
 - FR-1: The console MUST use a code editor with SQL highlighting and line numbers. It MUST use the PostgreSQL dialect for `postgres` connectors and a standard SQL dialect with added keywords for `clickhouse` and `local_file`.
-- FR-2: A schema browser MUST list the selected connector's schemas, tables and columns with type and primary-key mark, with a search box over table and column names. Clicking a name MUST insert the quoted identifier at the cursor and MUST NOT run a query. Quoting MUST use backticks for ClickHouse and double quotes otherwise, and MUST escape the quote character.
+- FR-2: A schema browser MUST list the selected connector's schemas, tables and columns with type and primary-key mark, with a search box over table and column names. Clicking a name MUST insert the quoted identifier at the cursor and MUST NOT run a query. Quoting MUST use backticks for ClickHouse and double quotes otherwise, and MUST escape the quote character. The schema MUST be added when the table is outside the default schema or when another schema has a table with the same name. For `local_file` the table name MUST be inserted in lower case, because DataFusion registers it so.
 - FR-3: For a non-admin, tables with `isQueryable = false` MUST be shown as not available and MUST NOT be offered by autocomplete.
 - FR-4: Autocomplete MUST offer keywords, table names and column names from the catalog, including columns after a table alias. It MUST also work when text follows the cursor.
-- FR-5: `Ctrl/Cmd+Enter` MUST run the selection when there is one, otherwise the statement at the cursor. The button label MUST say which ("Run selection" or "Run"). `;` inside strings, quoted identifiers and comments MUST NOT split a statement.
+- FR-5: `Ctrl/Cmd+Enter` MUST run the selection when there is one, otherwise the statement at the cursor. The button label MUST say which ("Run selection" or "Run"). `;` inside strings (also `$$…$$`), quoted identifiers and comments MUST NOT split a statement. With the cursor in a comment line or in the indent before a statement, that statement MUST run. When there is no statement, the console MUST say so.
 
 ### QC-1: Running and Results
 - FR-6: While a query runs, the console MUST show elapsed time and a "Cancel" button. Cancel MUST abort the request and MUST say only what is known: that Calma stopped waiting and that the database stops the query at the timeout at the latest.
-- FR-7: The draft SQL, selected connector and row limit MUST survive switching tabs and reloading the page, stored per user. Signing out MUST remove them.
-- FR-8: An error MUST stay next to the editor with the server's `code` and `message`. When the message contains a line and column, the editor MUST mark that position, corrected for leading whitespace and for the offset of the selection or statement. When it does not, no position MUST be marked.
-- FR-9: The row limit MUST be visible on the run control (default 1,000; choices 100, 1,000, 10,000, 50,000). A truncated result MUST say how many rows are shown and that more exist. When fewer rows than chosen arrive, it MUST say that a server limit cut the result. The timeout MUST move to an "Options" menu (default 30 s, maximum 60 s) that says the server may enforce a lower one.
+- FR-7: The draft SQL, selected connector and row limit MUST survive switching tabs and reloading the page, stored per user. Signing out MUST remove them, also in other open tabs. Each connector has its own draft; choosing a connector without one starts from the current text. Changing the connector MUST cancel a running query and clear the result, so a result is never shown under another connector.
+- FR-8: An error MUST stay next to the editor with the server's `code` and `message`. When the message contains a line and column, the editor MUST mark that position, corrected for leading whitespace and for the offset of the selection or statement. When it does not, no position MUST be marked. A new run or an edit MUST remove the earlier mark. Recognised formats are `at Line: n, Column: m` (parser) and `(line n, col m)` (ClickHouse).
+- FR-9: The row limit MUST be visible on the run control (default 1,000; choices 100, 1,000, 10,000, 50,000). A truncated result MUST say how many rows are shown and that more exist. When fewer rows than chosen arrive, it MUST say that a server limit cut the result. The timeout MUST move to an "Options" menu (choices 5, 10, 30 and 60 s, default 30 s) that says the server may enforce a lower one.
 - FR-10: The result table MUST show 100 rows per page, keep the header visible, and allow sorting the loaded rows by one column. When the result is truncated, the sort MUST be labelled as covering loaded rows only. Clicking a cell MUST show its full value with a copy action.
-- FR-11: The user MUST be able to download the loaded rows as CSV (RFC 4180, UTF-8) and copy them as tab-separated text. Text cells that start with `=`, `+`, `-`, `@`, tab or carriage return MUST be prefixed with `'`. Numbers MUST NOT be changed.
-- FR-12: The result area MUST have distinct states for not yet run (with an example query), running, zero rows, error, cancelled and truncated.
+- FR-11: The user MUST be able to download the loaded rows as CSV (RFC 4180, UTF-8) and copy them as tab-separated text. Text cells that start with `=`, `+`, `-`, `@`, tab or carriage return MUST be prefixed with `'`. Numbers MUST NOT be changed, including integers beyond 2^53. For a truncated result the console MUST say that both contain only the loaded rows.
+- FR-12: The result area MUST have distinct states for not yet run (with an example query while the editor is empty), running, zero rows, error, cancelled and truncated.
 
 ### QC-2: History
 - FR-13: Every call to `POST /api/v1/query/execute` by an authenticated writer for an existing connector MUST create one history entry: user, connector, SQL text, status (`success`, `failed`, `rejected`, `abandoned`), error code, duration, row count, truncated and start time. Result rows MUST NOT be stored.
@@ -153,22 +154,23 @@ Each has a recommended default. Approving the spec approves the defaults unless 
 
 ## Edge Cases
 
-- EC-1: The connector is disconnected or deleted while its draft is open → keep the SQL, ask to choose another connector, run nothing.
+- EC-1: The connector is disconnected or deleted while its draft is open → keep the SQL, ask to choose another connector, run nothing. When the chosen connector already has a draft, the kept SQL is added below it.
 - EC-2: The connector has no discovered tables → the schema browser says how to run "Test & discover"; the editor still works.
 - EC-3: A table or column name has spaces, quotes or non-ASCII characters → it is quoted and escaped (FR-2).
 - EC-4: Two columns share a name → the grid and CSV keep both, by position.
 - EC-5: `localStorage` is full or blocked → the console works and says the draft will not be kept.
-- EC-6: The session expires during a run → the draft is kept and the sign-in screen is shown.
+- EC-6: The session expires during a run → the draft is kept and the sign-in screen is shown. When BI Studio has uncommitted changes, the page stays open and asks to sign in in another tab, because those changes live only in memory.
 - EC-7: The network drops during a run → an error state with "Run again"; no automatic retry.
 - EC-8: The client disconnects before the server finishes (QC-2) → the entry is `abandoned`, not `success`.
 - EC-9: The response exceeds the byte cap → the server returns `BYTE_LIMIT_EXCEEDED` with no rows; the console MUST suggest fewer columns or a smaller row limit.
 - EC-10: The server restarts during a run → the request fails and the draft is kept.
+- EC-11: An integer is beyond 2^53 → the API sends it as a string, and the grid, sort and CSV use its exact digits.
 
 ---
 
 ## API Contracts
 
-QC-1 changes no API. QC-2 adds these, all under `guard_writer` with `require_role` in each handler.
+QC-1 adds no endpoint. It changes one detail of `QueryExecuteResponse`, dataset previews and chart data: integers beyond ±(2^53 − 1) are JSON strings, because a browser would round them. QC-2 adds these, all under `guard_writer` with `require_role` in each handler.
 
 ```ts
 interface QueryHistoryEntry {
@@ -220,7 +222,7 @@ Migration `0008_spec04_query_console.sql`. Existing migrations are not changed.
 |---|---|---|
 | `id` | TEXT | primary key |
 | `user_id` | TEXT | not null, references `users` |
-| `connector_id` | TEXT | null when the connector is deleted |
+| `connector_id` | TEXT | nullable, references `connectors`, `ON DELETE SET NULL` |
 | `sql` | TEXT | not null |
 | `status` | TEXT | check in the four statuses |
 | `error_code` | TEXT | nullable |
