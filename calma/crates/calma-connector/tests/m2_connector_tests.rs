@@ -360,6 +360,25 @@ async fn ac_5_ac_7_ac_13_real_clickhouse_24_8_discovery_and_guarded_queries() {
     assert_eq!(outcome.row_count, 1);
     assert_eq!(outcome.rows[0][0], serde_json::json!(2));
 
+    // EC-5: rows that are larger inside ClickHouse than on the wire must not end
+    // early at the byte cap without a word.
+    let small = QueryCaps::new(10_000, 200_000, 600_000);
+    match engine
+        .execute(
+            &ctx,
+            "SELECT materialize('') AS s FROM numbers(100000) SETTINGS max_block_size = 1000",
+            &small,
+        )
+        .await
+    {
+        Ok(outcome) => assert!(
+            outcome.truncated || outcome.row_count == 100_000,
+            "a partial result of {} rows looks complete",
+            outcome.row_count
+        ),
+        Err(error) => assert!(matches!(error, EngineError::ByteLimitExceeded), "{error:?}"),
+    }
+
     // AC-13: SSRF table function `url(...)` and unparsable SQL rejected before forwarding.
     for bad_sql in [
         "SELECT * FROM url('http://169.254.169.254/latest/meta-data', 'TSV', 'x String')",

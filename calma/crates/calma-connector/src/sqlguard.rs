@@ -533,42 +533,46 @@ fn resolve_table_parts(
         state.referenced_tables.push(reference);
     }
 
-    let matched = state.known_tables.iter().find(|t| {
-        let name_ok = t.name.eq_ignore_ascii_case(table_name);
-        let schema_ok = match schema_opt {
-            Some(s) => t.schema_name.eq_ignore_ascii_case(s),
-            None => true,
-        };
-        name_ok && schema_ok
-    });
+    // The name can fit several tables: another schema, or another case. The
+    // database picks one by rules the guard does not know (`search_path`), so
+    // every one of them must be queryable.
+    let known_tables = state.known_tables;
+    let matched: Vec<&DiscoveredTable> = known_tables
+        .iter()
+        .filter(|t| {
+            t.name.eq_ignore_ascii_case(table_name)
+                && schema_opt.is_none_or(|s| t.schema_name.eq_ignore_ascii_case(s))
+        })
+        .collect();
 
     let display = match schema_opt {
         Some(s) => format!("{s}.{table_name}"),
         None => table_name.to_string(),
     };
 
-    match matched {
-        Some(tbl) => {
-            if !tbl.is_queryable && !state.is_admin {
-                return Err(GuardError::TableNotQueryable(format!(
-                    "table '{display}' is marked as not queryable"
-                )));
-            }
-            if !state.referenced_table_ids.contains(&tbl.id) {
-                state.referenced_table_ids.push(tbl.id.clone());
-            }
-            Ok(())
+    if !state.is_admin {
+        if matched.is_empty() {
+            return Err(GuardError::TableNotQueryable(format!(
+                "table '{display}' is not in the connector's discovered table list"
+            )));
         }
-        None => {
-            if state.is_admin {
-                Ok(())
+        if matched.iter().any(|t| !t.is_queryable) {
+            let hint = if matched.iter().any(|t| t.is_queryable) {
+                "; another table has the same name, so write the schema and the exact name"
             } else {
-                Err(GuardError::TableNotQueryable(format!(
-                    "table '{display}' is not in the connector's discovered table list"
-                )))
-            }
+                ""
+            };
+            return Err(GuardError::TableNotQueryable(format!(
+                "table '{display}' is marked as not queryable{hint}"
+            )));
         }
     }
+    for table in matched {
+        if !state.referenced_table_ids.contains(&table.id) {
+            state.referenced_table_ids.push(table.id.clone());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -588,6 +592,29 @@ mod tests {
             columns: Vec::new(),
             updated_at: "2026-12-21T00:00:00Z".to_string(),
         }
+    }
+
+    /// The database decides which twin an unqualified or differently cased name
+    /// means, so one blocked twin blocks the name.
+    #[test]
+    fn a_name_shared_with_a_blocked_table_needs_its_schema() {
+        let tables = vec![
+            table("t1", "archive", "orders", true),
+            table("t2", "public", "orders", false),
+            table("t3", "sales", "Items", true),
+            table("t4", "sales", "items", false),
+        ];
+        let run = |sql: &str, is_admin| guard(sql, SqlDialect::Postgres, &tables, is_admin);
+
+        for sql in ["SELECT * FROM orders", "SELECT * FROM sales.items"] {
+            assert!(
+                matches!(run(sql, false), Err(GuardError::TableNotQueryable(_))),
+                "{sql}"
+            );
+            run(sql, true).expect("an admin may read both");
+        }
+        run("SELECT * FROM archive.orders", false).expect("the schema names one table");
+        assert!(run("SELECT * FROM public.orders", false).is_err());
     }
 
     #[test]
