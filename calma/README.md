@@ -11,8 +11,8 @@ runtime dependency on Node.js. Spec 02 adds dbt projects and data contracts
 (section 8d); only *running* dbt needs Python.
 
 This document is the operator/developer guide for Spec 01 (Milestones M1–M4),
-Spec 02 (Milestones M1–M3a), Spec 03, and Spec 04 (QC-1, QC-2). The dbt view in the SPA (M3b) and column
-lineage (M3c) are planned but **not implemented**.
+Spec 02 (Milestones M1–M3b), Spec 03, and Spec 04 (QC-1, QC-2). Column
+lineage (M3c) is planned but **not implemented**.
 
 ---
 

@@ -1361,3 +1361,307 @@ export function getLineageImpact(nodeId: string): Promise<ImpactAnalysisDto> {
   const query = new URLSearchParams({ nodeId, maxDepth: LINEAGE_MAX_DEPTH });
   return request<ImpactAnalysisDto>(`/lineage/impact?${query.toString()}`, { method: "GET" });
 }
+
+// ---------------------------------------------------------------------------
+// Spec 02 M3b — dbt Projects, Runs, Nodes & Warehouse Data Contracts
+// ---------------------------------------------------------------------------
+
+export type DbtSourceMode = "managed_bundle" | "local_path";
+export type DbtCommand =
+  | "parse"
+  | "compile"
+  | "run"
+  | "test"
+  | "build"
+  | "seed"
+  | "artifact_import";
+export type DbtRunStatus = "queued" | "running" | "success" | "failed" | "cancelled";
+export type DbtRuntimeMode = "preprovisioned_python" | "managed_uv" | "unavailable";
+
+export interface DbtRuntimeStatusDto {
+  available: boolean;
+  mode: DbtRuntimeMode;
+  offlineMode: boolean;
+  pythonVersion: string | null;
+  dbtCoreVersion: string | null;
+  installedAdapters: string[];
+  lastError: string | null;
+}
+
+export interface DbtProjectDto extends DbtProjectRefDto {
+  sourceMode: DbtSourceMode;
+  localPath: string | null;
+  bundleHash: string | null;
+  dbtProjectName: string | null;
+  targetConnectorId: string;
+  targetConnectorType: string;
+  targetSchema: string;
+  threads: number;
+  timeoutSecs: number;
+  allowNetworkPackages: boolean;
+  description: string;
+  owner: UserRefDto;
+  nodeCount: number;
+  lastManifestAt: string | null;
+  lastRunStatus: DbtRunStatus | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateDbtProjectRequest {
+  name: string;
+  sourceMode: DbtSourceMode;
+  localPath?: string;
+  targetConnectorId: string;
+  targetSchema: string;
+  threads?: number;
+  timeoutSecs?: number;
+  allowNetworkPackages?: boolean;
+  description?: string;
+}
+
+export interface UpdateDbtProjectRequest {
+  name?: string;
+  localPath?: string;
+  targetConnectorId?: string;
+  targetSchema?: string;
+  threads?: number;
+  timeoutSecs?: number;
+  allowNetworkPackages?: boolean;
+  description?: string;
+}
+
+export interface DbtNodeColumnDto {
+  name: string;
+  dataType: string | null;
+  description: string | null;
+  notNull: boolean;
+  unique: boolean;
+  acceptedValues: string[] | null;
+}
+
+export interface DbtNodeLastResultDto {
+  status: string;
+  executionTimeMs: number;
+  rowsAffected: number | null;
+  failures: number | null;
+  message: string | null;
+}
+
+export interface DbtNodeDto {
+  uniqueId: string;
+  resourceType: "model" | "source" | "seed" | "snapshot" | "test";
+  packageName: string;
+  name: string;
+  databaseName: string | null;
+  schemaName: string;
+  relationName: string;
+  materialization: string | null;
+  description: string | null;
+  tags: string[];
+  contractEnforced: boolean;
+  dependsOn: string[];
+  compiledSql: string | null;
+  rawSql: string | null;
+  columns: DbtNodeColumnDto[];
+  lastResult: DbtNodeLastResultDto | null;
+}
+
+export interface DbtRunSummaryDto {
+  id: string;
+  projectId: string;
+  runSeq: number;
+  command: DbtCommand;
+  status: DbtRunStatus;
+  modelsSucceeded: number;
+  modelsFailed: number;
+  testsPassed: number;
+  testsFailed: number;
+  errorSummary: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  createdAt: string;
+}
+
+export interface DbtRunNodeResultDto {
+  uniqueId: string;
+  resourceType: string;
+  status: string;
+  executionTimeMs: number;
+  rowsAffected: number | null;
+  failures: number | null;
+  message: string | null;
+}
+
+export interface DbtRunDetailDto extends DbtRunSummaryDto {
+  selectExpr: string | null;
+  excludeExpr: string | null;
+  fullRefresh: boolean;
+  logTail: string;
+  nodeResults: DbtRunNodeResultDto[];
+}
+
+export interface TriggerDbtRunRequest {
+  command: Exclude<DbtCommand, "artifact_import">;
+  select?: string;
+  exclude?: string;
+  fullRefresh?: boolean;
+  timeoutSecs?: number;
+}
+
+export type ContractTargetType = "dataset" | "dbt_model";
+
+export interface ContractViolationDto {
+  column: string | null;
+  rule: string;
+  expected: string;
+  actual: string;
+  violationCount: number;
+}
+
+export interface ContractCheckRunDto {
+  id: string;
+  targetType: ContractTargetType;
+  targetId: string;
+  passed: boolean;
+  rowCountChecked: number;
+  violations: ContractViolationDto[];
+  elapsedMs: number;
+  checkedBy: string;
+  checkedAt: string;
+}
+
+/** `GET /api/v1/dbt/runtime` */
+export function getDbtRuntime(): Promise<DbtRuntimeStatusDto> {
+  return request<DbtRuntimeStatusDto>("/dbt/runtime", { method: "GET" });
+}
+
+/** `GET /api/v1/dbt-projects` (full project DTOs for the dbt screen). */
+export async function listDbtProjectDetails(): Promise<DbtProjectDto[]> {
+  const body = await request<{ projects: DbtProjectDto[] }>("/dbt-projects", { method: "GET" });
+  return body.projects;
+}
+
+/** `POST /api/v1/dbt-projects` */
+export function createDbtProject(payload: CreateDbtProjectRequest): Promise<DbtProjectDto> {
+  return request<DbtProjectDto>("/dbt-projects", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+/** `PATCH /api/v1/dbt-projects/:id` */
+export function updateDbtProject(
+  id: string,
+  payload: UpdateDbtProjectRequest,
+): Promise<DbtProjectDto> {
+  return request<DbtProjectDto>(`/dbt-projects/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+/** `DELETE /api/v1/dbt-projects/:id` */
+export function deleteDbtProject(id: string): Promise<void> {
+  return request<void>(`/dbt-projects/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+/** `POST /api/v1/dbt-projects/:id/bundle` */
+export function uploadDbtBundle(id: string, file: File): Promise<DbtProjectDto> {
+  const body = new FormData();
+  body.append("file", file);
+  return request<DbtProjectDto>(
+    `/dbt-projects/${encodeURIComponent(id)}/bundle`,
+    { method: "POST", body },
+    LONG_REQUEST_TIMEOUT_MS,
+  );
+}
+
+/** `POST /api/v1/dbt-projects/:id/artifacts` */
+export function importDbtArtifacts(
+  id: string,
+  manifest: File,
+  runResults?: File | null,
+): Promise<DbtRunSummaryDto> {
+  const body = new FormData();
+  body.append("manifest", manifest);
+  if (runResults) {
+    body.append("runResults", runResults);
+  }
+  return request<DbtRunSummaryDto>(
+    `/dbt-projects/${encodeURIComponent(id)}/artifacts`,
+    { method: "POST", body },
+    LONG_REQUEST_TIMEOUT_MS,
+  );
+}
+
+/** `GET /api/v1/dbt-projects/:id/nodes` */
+export async function listDbtNodes(id: string): Promise<DbtNodeDto[]> {
+  const body = await request<{ nodes: DbtNodeDto[] }>(
+    `/dbt-projects/${encodeURIComponent(id)}/nodes`,
+    { method: "GET" },
+  );
+  return body.nodes;
+}
+
+/** `POST /api/v1/dbt-projects/:id/runs` */
+export function triggerDbtRun(
+  id: string,
+  payload: TriggerDbtRunRequest,
+): Promise<DbtRunSummaryDto> {
+  return request<DbtRunSummaryDto>(`/dbt-projects/${encodeURIComponent(id)}/runs`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+/** `GET /api/v1/dbt-projects/:id/runs` */
+export async function listDbtRuns(id: string, limit = 20): Promise<DbtRunSummaryDto[]> {
+  const query = new URLSearchParams({ limit: String(limit) });
+  const body = await request<{ runs: DbtRunSummaryDto[] }>(
+    `/dbt-projects/${encodeURIComponent(id)}/runs?${query.toString()}`,
+    { method: "GET" },
+  );
+  return body.runs;
+}
+
+/** `GET /api/v1/dbt-runs/:runId` */
+export function getDbtRun(runId: string): Promise<DbtRunDetailDto> {
+  return request<DbtRunDetailDto>(`/dbt-runs/${encodeURIComponent(runId)}`, { method: "GET" });
+}
+
+/** `POST /api/v1/dbt-runs/:runId/cancel` */
+export function cancelDbtRun(runId: string): Promise<DbtRunSummaryDto> {
+  return request<DbtRunSummaryDto>(`/dbt-runs/${encodeURIComponent(runId)}/cancel`, {
+    method: "POST",
+  });
+}
+
+/** `POST /api/v1/contracts/check` */
+export function runContractCheck(
+  targetType: ContractTargetType,
+  targetId: string,
+): Promise<ContractCheckRunDto> {
+  return request<ContractCheckRunDto>(
+    "/contracts/check",
+    {
+      method: "POST",
+      body: JSON.stringify({ targetType, targetId }),
+    },
+    LONG_REQUEST_TIMEOUT_MS,
+  );
+}
+
+/** `GET /api/v1/contracts/checks` */
+export async function listContractChecks(
+  targetType: ContractTargetType,
+  targetId: string,
+  limit = 20,
+): Promise<ContractCheckRunDto[]> {
+  const query = new URLSearchParams({ targetType, targetId, limit: String(limit) });
+  const body = await request<{ runs: ContractCheckRunDto[] }>(
+    `/contracts/checks?${query.toString()}`,
+    { method: "GET" },
+  );
+  return body.runs;
+}

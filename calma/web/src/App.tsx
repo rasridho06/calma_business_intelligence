@@ -25,6 +25,7 @@ import { AlertsPanel } from "./AlertsPanel";
 import { SchedulesPanel } from "./SchedulesPanel";
 import { BiStudioPanel } from "./BiStudioPanel";
 import { ConnectorsPanel } from "./ConnectorsPanel";
+import { DbtPanel } from "./DbtPanel";
 import { LineagePanel } from "./LineagePanel";
 import { PublishedDashboardsView } from "./PublishedDashboardsView";
 import { clearDraft } from "./console/draft.ts";
@@ -429,7 +430,7 @@ export function App(): React.JSX.Element {
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [signOutError, setSignOutError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<
-    "dashboards" | "bi" | "connectors" | "query" | "pipelines" | "schedules" | "lineage" | "activity" | "alerts" | "users"
+    "dashboards" | "bi" | "connectors" | "dbt" | "query" | "pipelines" | "schedules" | "lineage" | "activity" | "alerts" | "users"
   >("connectors");
   const [activityTarget, setActivityTarget] = useState<ActivityTarget | null>(null);
   const [connectors, setConnectors] = useState<ConnectorDto[]>([]);
@@ -710,6 +711,18 @@ export function App(): React.JSX.Element {
                   </button>
                   <button
                     type="button"
+                    onClick={() => setActiveTab("dbt")}
+                    aria-current={activeTab === "dbt" ? "page" : undefined}
+                    className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
+                      activeTab === "dbt"
+                        ? "bg-indigo-600 text-white"
+                        : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                    }`}
+                  >
+                    dbt
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setActiveTab("query")}
                     aria-current={activeTab === "query" ? "page" : undefined}
                     className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
@@ -855,6 +868,13 @@ export function App(): React.JSX.Element {
         )}
         {canWrite && activeTab === "pipelines" && (
           <SyncPipelinesPanel
+            user={user}
+            connectors={connectors}
+            onShowActivity={showActivity}
+          />
+        )}
+        {canWrite && activeTab === "dbt" && (
+          <DbtPanel
             user={user}
             connectors={connectors}
             onShowActivity={showActivity}

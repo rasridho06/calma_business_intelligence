@@ -267,6 +267,7 @@ test.describe.serial("Calma Spec 01 M1–M2 Browser E2E QA", () => {
     ).toHaveText([
       "Connectors",
       "Sync Pipelines",
+      "dbt",
       "Query Console",
       "BI Studio",
       "Dashboards",
@@ -1385,6 +1386,118 @@ test.describe.serial("Calma Spec 01B process tracking", () => {
     await page.getByRole("button", { name: "Show everything" }).click();
     await expect(map.getByRole("button", { name: "Map dataset Dataset" })).toBeVisible();
     await page.screenshot({ path: test.info().outputPath("lineage.png") });
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("Spec 02 M3b: dbt screen, artifact import, run inspection, and contract check", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+    const login = await page.request.post(`${server.baseUrl}/api/v1/auth/login`, {
+      headers: { Origin: server.baseUrl },
+      data: { email: "track-admin@calma.local", password: "TrackPass!2026" },
+    });
+    expect(login.ok(), await login.text()).toBe(true);
+
+    await page.goto(server.baseUrl);
+    await page.getByRole("button", { name: "dbt", exact: true }).click();
+    const panel = page.getByRole("region", { name: "dbt projects" });
+    await expect(panel).toContainText("dbt runtime:");
+
+    // Create a managed_bundle dbt project targeting the existing ClickHouse connector.
+    await panel.getByRole("button", { name: "New dbt project" }).click();
+    await panel.getByLabel("Name").fill("Shop Transforms");
+    await panel.getByLabel("Target connector").selectOption({ label: "map target (clickhouse)" });
+    await panel.getByLabel("Target schema").fill("analytics");
+    await panel.getByRole("button", { name: "Create project" }).click();
+    await expect(panel.getByRole("table", { name: "dbt projects list" })).toContainText(
+      "Shop Transforms",
+    );
+
+    // Import valid v12 manifest.json and v6 run_results.json (works without Python, FR-8).
+    const manifest = JSON.stringify({
+      metadata: { dbt_schema_version: "https://schemas.getdbt.com/dbt/manifest/v12.json" },
+      sources: {},
+      nodes: {
+        "model.shop.fct_orders": {
+          unique_id: "model.shop.fct_orders",
+          resource_type: "model",
+          package_name: "shop",
+          name: "fct_orders",
+          schema: "analytics",
+          alias: "fct_orders",
+          config: { materialized: "table" },
+          columns: {
+            order_id: {
+              name: "order_id",
+              data_type: "Int64",
+              constraints: [{ type: "not_null" }, { type: "unique" }],
+            },
+          },
+          compiled_code: "SELECT order_id FROM analytics.raw_orders",
+        },
+      },
+    });
+    const runResults = JSON.stringify({
+      metadata: { dbt_schema_version: "https://schemas.getdbt.com/dbt/run-results/v6.json" },
+      results: [
+        {
+          unique_id: "model.shop.fct_orders",
+          status: "success",
+          execution_time: 0.25,
+          adapter_response: { rows_affected: 42 },
+        },
+      ],
+    });
+    await panel.getByLabel("manifest.json").setInputFiles({
+      name: "manifest.json",
+      mimeType: "application/json",
+      buffer: Buffer.from(manifest),
+    });
+    await panel.getByLabel("run_results.json (optional)").setInputFiles({
+      name: "run_results.json",
+      mimeType: "application/json",
+      buffer: Buffer.from(runResults),
+    });
+    await panel.getByRole("button", { name: "Import artifacts" }).click();
+    await expect(panel.getByRole("table", { name: "dbt runs" })).toContainText("artifact_import");
+
+    // Inspect the imported run -> shows redacted log output and per-node result.
+    await panel.getByRole("table", { name: "dbt runs" }).getByRole("button", { name: "Inspect" }).first().click();
+    await expect(panel.getByText("Log output (redacted)")).toBeVisible();
+    await expect(panel.getByRole("table", { name: "Run node results" })).toContainText(
+      "model.shop.fct_orders",
+    );
+
+    // Filter nodes, open model details, verify columns + compiled SQL, trigger real contract check.
+    await panel.getByRole("button", { name: "model", exact: true }).click();
+    const nodesTable = panel.getByRole("table", { name: "dbt catalog nodes" });
+    await nodesTable.getByRole("button", { name: "fct_orders" }).click();
+    await expect(panel.getByRole("table", { name: "Node columns" })).toContainText("order_id");
+    await expect(panel).toContainText("not_null, unique");
+    await expect(panel).toContainText("SELECT order_id FROM analytics.raw_orders");
+    await panel.getByRole("button", { name: "Check contract" }).click();
+    // Port 1 is unreachable -> Zero Simulation returns an explicit error alert.
+    await expect(panel.getByRole("alert")).toBeVisible();
+    await assertNoHorizontalOverflow(page);
+
+    // Lineage panel also exposes Check contract for dbt_model nodes.
+    await page.getByRole("button", { name: "Lineage", exact: true }).click();
+    const map = page.getByRole("group", { name: "Lineage map" });
+    await map.getByRole("button", { name: /fct_orders dbt model/ }).click();
+    await expect(
+      page.getByRole("region", { name: "Details of fct_orders" }).getByRole("button", { name: "Check contract" }),
+    ).toBeVisible();
+
+    // Clean up project via inline confirm delete.
+    await page.getByRole("button", { name: "dbt", exact: true }).click();
+    const projRow = panel.getByRole("table", { name: "dbt projects list" }).getByRole("row").filter({ hasText: "Shop Transforms" });
+    await projRow.getByRole("button", { name: "Delete" }).click();
+    await projRow.getByRole("button", { name: "Confirm delete" }).click();
+    await expect(
+      panel.getByRole("table", { name: "dbt projects list" }).getByRole("row").filter({ hasText: "Shop Transforms" }),
+    ).toHaveCount(0);
     expect(pageErrors).toEqual([]);
   });
 });
