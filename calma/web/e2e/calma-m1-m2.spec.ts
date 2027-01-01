@@ -242,6 +242,21 @@ test.describe.serial("Calma Spec 01 M1–M2 Browser E2E QA", () => {
     await expect(page.getByRole("heading", { name: "Configured connectors (0)" })).toBeVisible();
     await expect(page.getByText(/authentication required/i)).toHaveCount(0);
     await assertNoHorizontalOverflow(page);
+    // Menu follows the data flow (load, explore, model, show), then operations, then admin.
+    await expect(
+      page.getByRole("navigation", { name: "Workspace sections" }).getByRole("button"),
+    ).toHaveText([
+      "Connectors",
+      "Sync Pipelines",
+      "Query Console",
+      "BI Studio",
+      "Dashboards",
+      "Schedules",
+      "Lineage",
+      "Activity",
+      "Alerts",
+      "Users",
+    ]);
 
     // Reload verifies the real HttpOnly session cookie persists across navigations.
     await page.reload();
